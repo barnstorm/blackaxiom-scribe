@@ -26,6 +26,8 @@ that engine alone; no editor code is needed at run time. Nothing here is specifi
 **The engines are the authority.** Every edit is compiled and checked by the EDICT, OMEN and ANIMUS runtimes, not by
 a copy of their logic. Problems say whether the engine or an editor check reported them.
 
+The design rules this studio follows are in [AUTHORING_GUIDANCE.md](AUTHORING_GUIDANCE.md).
+
 ## Run
 
 ```powershell
