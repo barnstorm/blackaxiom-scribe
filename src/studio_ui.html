@@ -1,0 +1,601 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>BlackAxiom SCRIBE Studio</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #151b24; --panel2: #1c2430; --border: #2a3444;
+    --text: #e6edf7; --muted: #8b9bb4; --accent: #4c9aff; --ok: #38c172;
+    --warn: #f6ad55; --err: #f56565; --unk: #b794f4;
+  }
+  * { box-sizing: border-box; font-family: Inter, system-ui, -apple-system, sans-serif; }
+  body { margin: 0; background: var(--bg); color: var(--text); height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+  header {
+    height: 48px; background: #10151e; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 8px; padding: 0 12px; font-size: 13px;
+  }
+  .brand { font-weight: 800; letter-spacing: 0.08em; color: var(--accent); margin-right: 6px; }
+  .ws-bar { display: flex; gap: 4px; background: #0a0e14; padding: 3px; border-radius: 7px; border: 1px solid var(--border); }
+  .ws-btn {
+    background: transparent; border: none; color: var(--muted); padding: 5px 11px;
+    border-radius: 5px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .ws-btn:hover { color: var(--text); background: var(--panel2); }
+  .ws-btn.active { background: #1f3b63; color: #ffffff; }
+  .ws-btn.locked { opacity: 0.35; cursor: not-allowed; }
+  button, select, input, textarea {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 5px; padding: 5px 9px; font-size: 12px;
+  }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: #225496; border-color: var(--accent); font-weight: 600; }
+  .pill { font-size: 11px; padding: 3px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
+  .pill.ok { color: var(--ok); border-color: #22543d; }
+  .pill.err { color: var(--err); border-color: #742a2a; }
+  .spacer { flex: 1; }
+  .workspace { flex: 1; display: none; min-height: 0; }
+  .workspace.active { display: flex; }
+
+  /* OMEN Workspace */
+  .omen-grid { flex: 1; display: grid; grid-template-columns: 240px 1fr 320px; min-height: 0; }
+  aside { background: var(--panel); border-right: 1px solid var(--border); padding: 12px; overflow-y: auto; font-size: 12px; }
+  aside.right { border-right: none; border-left: 1px solid var(--border); }
+  .section-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin: 12px 0 6px; display: flex; justify-content: space-between; align-items: center; }
+  .section-title:first-child { margin-top: 0; }
+  .badge { font-size: 10px; padding: 1px 6px; border-radius: 4px; background: #263143; color: #9ec5fe; }
+  .list-item { padding: 7px 9px; border-radius: 6px; cursor: pointer; margin-bottom: 4px; display: flex; justify-content: space-between; align-items: center; }
+  .list-item:hover { background: var(--panel2); }
+  .list-item.active { background: #1f334d; border: 1px solid #355d91; }
+  #center { display: flex; flex-direction: column; min-height: 0; }
+  .canvas-toolbar { background: var(--panel); border-bottom: 1px solid var(--border); padding: 6px 10px; display: flex; gap: 6px; align-items: center; }
+  #canvas-wrap { flex: 1; position: relative; overflow: hidden; background: radial-gradient(circle at 1px 1px, #1f2735 1px, transparent 0) 0 0 / 24px 24px; }
+  svg#graph { width: 100%; height: 100%; display: block; cursor: grab; }
+  #dock { height: 190px; background: var(--panel); border-top: 1px solid var(--border); display: flex; flex-direction: column; }
+  .tabs { display: flex; border-bottom: 1px solid var(--border); padding: 0 8px; gap: 4px; }
+  .tab { padding: 6px 10px; font-size: 12px; color: var(--muted); cursor: pointer; border-bottom: 2px solid transparent; }
+  .tab.active { color: var(--text); border-bottom-color: var(--accent); }
+  #dock-body { flex: 1; padding: 8px 12px; overflow-y: auto; font-size: 12px; font-family: ui-monospace, Consolas, monospace; }
+
+  /* Card / Table Workspaces (Symbols, World, Agency, Simulate) */
+  .page { flex: 1; padding: 20px 26px; overflow-y: auto; max-width: 1180px; }
+  .page h2 { margin: 0 0 4px; font-size: 18px; }
+  .page p.sub { margin: 0 0 18px; color: var(--muted); font-size: 13px; }
+  .card-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; }
+  .card h3 { margin: 0 0 8px; font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; color: #9ec5fe; }
+  .tag-list { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  .tag { background: var(--panel2); border: 1px solid var(--border); border-radius: 5px; padding: 3px 8px; font-size: 12px; font-family: ui-monospace, Consolas, monospace; }
+  .row { display: flex; gap: 6px; }
+  .field { margin-bottom: 9px; }
+  .field label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+  .field input, .field select, .field textarea { width: 100%; }
+  .leaf-true { color: var(--ok); }
+  .leaf-false { color: var(--err); }
+  .leaf-unknown { color: var(--unk); }
+  .node-box { cursor: pointer; }
+  .node-rect { fill: #1c2432; stroke: #4c6484; stroke-width: 1.5; rx: 8; }
+  .node-box.selected .node-rect { stroke: #4c9aff; stroke-width: 2.5; fill: #202d42; }
+  .edge-line { stroke: #5a7191; stroke-width: 2; fill: none; }
+</style>
+</head>
+<body>
+<header>
+  <span class="brand">SCRIBE</span>
+  <div class="ws-bar">
+    <button class="ws-btn active" data-ws="omen">1. OMEN Graphs</button>
+    <button class="ws-btn" data-ws="symbols">2. Shared Symbols</button>
+    <button class="ws-btn" data-ws="world">3. EDICT World</button>
+    <button class="ws-btn" data-ws="agency">4. ORACLE / ANIMUS</button>
+    <button class="ws-btn" data-ws="simulate">5. Testbench</button>
+  </div>
+  <select id="profile-select" title="Select which BlackAxiom workspaces this project uses">
+    <option value="full">Profile: Full BlackAxiom</option>
+    <option value="omen_symbols">Profile: OMEN + Symbols</option>
+    <option value="omen_only">Profile: OMEN Standalone</option>
+  </select>
+  <select id="tmpl-select">
+    <option value="settlement">Pack: Settlement (3 Graphs)</option>
+    <option value="inquiry">Pack: Conditional Inquiry</option>
+    <option value="metroidvania">Pack: Metroidvania</option>
+    <option value="rts_campaign">Pack: RTS Campaign</option>
+    <option value="abstract_game">Pack: Abstract Game</option>
+    <option value="standalone_narrative">Pack: Standalone Narrative</option>
+  </select>
+  <button id="btn-load">Load</button>
+  <button id="btn-undo">Undo</button>
+  <button id="btn-redo">Redo</button>
+  <button id="btn-compile" class="primary">Compile .cngb</button>
+  <span class="spacer"></span>
+  <span id="hash-pill" class="pill">sem: —</span>
+  <span id="pkg-pill" class="pill ok">pkg: —</span>
+</header>
+
+<!-- WORKSPACE 1: OMEN PROGRESSION GRAPHS -->
+<div id="ws-omen" class="workspace active">
+  <div class="omen-grid">
+    <aside>
+      <div class="section-title">Graphs <span class="badge">OMEN</span></div>
+      <div id="graph-list"></div>
+      <div class="section-title">Quick Guide</div>
+      <div style="color:var(--muted);line-height:1.55;font-size:11px;">
+        1. Pick a graph above.<br/>
+        2. Click a node to edit its kind, policy, priority, or 3-valued eligibility.<br/>
+        3. Drag nodes to arrange layout (never changes <b>sem:</b> or <b>pkg:</b> hash).<br/>
+        4. Click <b>Compile .cngb</b> to export for Godot or any host.
+      </div>
+    </aside>
+
+    <section id="center">
+      <div class="canvas-toolbar">
+        <input id="new-node-id" placeholder="sim:new_node" style="width:160px;" />
+        <button id="btn-add-node">+ Add Node</button>
+        <select id="edge-src" style="width:140px;"></select>
+        <span style="color:var(--muted);font-size:11px;">→</span>
+        <select id="edge-dst" style="width:140px;"></select>
+        <select id="edge-kind" style="width:110px;">
+          <option value="requires">requires</option>
+          <option value="enables">enables</option>
+          <option value="excludes">excludes</option>
+          <option value="invalidates">invalidates</option>
+        </select>
+        <button id="btn-add-edge">+ Link Edge</button>
+      </div>
+      <div id="canvas-wrap">
+        <svg id="graph" viewBox="0 0 900 460">
+          <defs>
+            <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#5a7191" />
+            </marker>
+          </defs>
+          <g id="edges-layer"></g>
+          <g id="nodes-layer"></g>
+        </svg>
+      </div>
+      <div id="dock">
+        <div class="tabs">
+          <div class="tab active" data-tab="diag">Compiler & OMEN Diagnostics</div>
+          <div class="tab" data-tab="explain">Why Didn't It Fire? (3-Valued Preview)</div>
+          <div class="tab" data-tab="reach">Reachability Analysis</div>
+        </div>
+        <div id="dock-body"></div>
+      </div>
+    </section>
+
+    <aside class="right">
+      <div class="section-title">Node Inspector <span class="badge">OMEN</span></div>
+      <div id="inspector-body" style="color:var(--muted);">Select a node on the canvas to inspect or edit it.</div>
+    </aside>
+  </div>
+</div>
+
+<!-- WORKSPACE 2: SHARED SYMBOLS & CONTRACTS -->
+<div id="ws-symbols" class="workspace">
+  <div class="page">
+    <h2>Shared Symbol Table & Cross-Engine Contracts</h2>
+    <p class="sub">Define event types, resources, entity types, and capabilities once so OMEN conditions, EDICT rules, and ORACLE actions never drift out of sync.</p>
+    <div class="card-grid">
+      <div class="card">
+        <h3>Event Types</h3>
+        <div id="sym-events" class="tag-list"></div>
+        <div class="row">
+          <input id="in-sym-event" placeholder="sim:food_shortage" style="flex:1;" />
+          <button onclick="addSym('event_type','in-sym-event')">+ Add</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Resource Types</h3>
+        <div id="sym-resources" class="tag-list"></div>
+        <div class="row">
+          <input id="in-sym-res" placeholder="sim:iron" style="flex:1;" />
+          <button onclick="addSym('resource_type','in-sym-res')">+ Add</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Provider Capabilities</h3>
+        <div id="sym-caps" class="tag-list"></div>
+        <div class="row">
+          <input id="in-sym-cap" placeholder="branch.clone" style="flex:1;" />
+          <button onclick="addSym('capability','in-sym-cap')">+ Add</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Entity Types</h3>
+        <div id="sym-entities" class="tag-list"></div>
+        <div class="row">
+          <input id="in-sym-ent" placeholder="faction" style="flex:1;" />
+          <button onclick="addSym('entity_type','in-sym-ent')">+ Add</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- WORKSPACE 3: EDICT WORLD SCHEMA -->
+<div id="ws-world" class="workspace">
+  <div class="page">
+    <h2>EDICT World Workspace</h2>
+    <p class="sub">Authoritative world definitions (resources, locations, relationship dimensions, and rules). Only enabled when your Project Profile includes EDICT.</p>
+    <div class="card-grid">
+      <div class="card">
+        <h3>World Resources</h3>
+        <div id="world-res" class="tag-list"></div>
+        <div style="color:var(--muted);font-size:12px;">All balances are conserved through EDICT's transaction manager and checked invariants.</div>
+      </div>
+      <div class="card">
+        <h3>Domain Profile</h3>
+        <div class="field"><label>Active EDICT Profile</label>
+          <select><option>PersistentSociety (Settlement)</option><option>AbstractRules (Card / Turn Game)</option><option>Minimal (Generic Entities)</option></select>
+        </div>
+        <div style="color:var(--muted);font-size:12px;">Unused domain modules are inactive and reject calls with <code>MISSING_CAPABILITY</code>.</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- WORKSPACE 4: ORACLE / ANIMUS AGENCY -->
+<div id="ws-agency" class="workspace">
+  <div class="page">
+    <h2>ORACLE / ANIMUS Agency Workspace</h2>
+    <p class="sub">Decision providers, utility weights, GOAP actions, and persistent agent archetypes. Only enabled when your Project Profile includes ORACLE/ANIMUS.</p>
+    <div class="card-grid">
+      <div class="card">
+        <h3>Decision Providers</h3>
+        <div class="tag-list">
+          <span class="tag">native:utility</span>
+          <span class="tag">native:goap</span>
+          <span class="tag">host:callback</span>
+          <span class="tag">remote:endpoint</span>
+        </div>
+        <div style="color:var(--muted);font-size:12px;">Swap any decision stage without modifying EDICT world rules or OMEN graphs.</div>
+      </div>
+      <div class="card">
+        <h3>Agent Archetypes</h3>
+        <div class="tag-list">
+          <span class="tag">trader</span>
+          <span class="tag">forester</span>
+          <span class="tag">miner</span>
+        </div>
+        <div style="color:var(--muted);font-size:12px;">Agents perceive permitted world observations, update beliefs/needs, request ORACLE decisions, and adapt from committed outcomes.</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- WORKSPACE 5: SIMULATE / TESTBENCH -->
+<div id="ws-simulate" class="workspace">
+  <div class="page">
+    <h2>Scenario & Predicate Testbench</h2>
+    <p class="sub">Test OMEN progression against controllable world fixtures without opening a game engine. Inspect exact 3-valued predicate leaf evaluations.</p>
+    <div class="card-grid">
+      <div class="card">
+        <h3>Fixture World Inputs</h3>
+        <div class="field"><label>Target Graph</label><select id="sim-graph"></select></div>
+        <div class="field"><label>Target Node</label><select id="sim-node"></select></div>
+        <div class="field"><label>Injected World Event (optional)</label><input id="sim-event" value="sim:food_shortage" /></div>
+        <div class="field"><label>Trust (person:1 → person:2)</label><input id="sim-trust" type="number" value="550" /></div>
+        <div class="row">
+          <button id="btn-run-explain" class="primary" style="flex:1;">Evaluate 3-Valued Predicates</button>
+          <button id="btn-run-reach">Check Reachability</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Evaluation Result</h3>
+        <pre id="sim-output" style="margin:0;white-space:pre-wrap;font-size:12px;color:#cbd5e1;">Click "Evaluate 3-Valued Predicates" to inspect whether the node is eligible, blocked, or unknown under the fixture above.</pre>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+let STATE = null;
+let ACTIVE_WS = "omen";
+let ACTIVE_GRAPH = null;
+let ACTIVE_NODE = null;
+let ACTIVE_TAB = "diag";
+let LAST_EXPLAIN = null;
+let LAST_REACH = null;
+let DRAG = null;
+
+async function api(path, body) {
+  const opts = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
+  const res = await fetch(path, opts);
+  return await res.json();
+}
+
+function allowedWorkspaces() {
+  const p = document.getElementById("profile-select").value;
+  if (p === "omen_only") return ["omen", "simulate"];
+  if (p === "omen_symbols") return ["omen", "symbols", "simulate"];
+  return ["omen", "symbols", "world", "agency", "simulate"];
+}
+
+function switchWorkspace(ws) {
+  if (!allowedWorkspaces().includes(ws)) return;
+  ACTIVE_WS = ws;
+  document.querySelectorAll(".ws-btn").forEach(b => b.classList.toggle("active", b.dataset.ws === ws));
+  document.querySelectorAll(".workspace").forEach(w => w.classList.toggle("active", w.id === "ws-" + ws));
+  renderAll();
+}
+
+async function refresh() {
+  STATE = await api("/api/state");
+  const gids = Object.keys(STATE.graphs || {});
+  if (!ACTIVE_GRAPH || !STATE.graphs[ACTIVE_GRAPH]) ACTIVE_GRAPH = gids[0] || null;
+  renderAll();
+}
+
+function renderAll() {
+  if (!STATE) return;
+  const allowed = allowedWorkspaces();
+  document.querySelectorAll(".ws-btn").forEach(b => b.classList.toggle("locked", !allowed.includes(b.dataset.ws)));
+  if (!allowed.includes(ACTIVE_WS)) { switchWorkspace("omen"); return; }
+
+  document.getElementById("hash-pill").textContent = "sem: " + (STATE.semantic_hash || "").slice(0, 10);
+  const pkgPill = document.getElementById("pkg-pill");
+  if (STATE.package_hash) {
+    pkgPill.textContent = "pkg: " + STATE.package_hash.slice(0, 10);
+    pkgPill.className = "pill ok";
+  } else {
+    pkgPill.textContent = "INVALID (" + (STATE.diagnostics || []).length + ")";
+    pkgPill.className = "pill err";
+  }
+
+  // OMEN Graph list
+  const gl = document.getElementById("graph-list");
+  gl.innerHTML = "";
+  for (const [gid, g] of Object.entries(STATE.graphs || {})) {
+    const div = document.createElement("div");
+    div.className = "list-item" + (gid === ACTIVE_GRAPH ? " active" : "");
+    div.innerHTML = `<span>${gid}</span><span class="badge">${(g.nodes || []).length}n</span>`;
+    div.onclick = () => { ACTIVE_GRAPH = gid; ACTIVE_NODE = null; renderAll(); };
+    gl.appendChild(div);
+  }
+
+  // Symbols workspace
+  const syms = STATE.symbols || {};
+  const tags = (arr) => (arr || []).map(x => `<span class="tag">${x}</span>`).join("") || `<span style="color:var(--muted);">None</span>`;
+  document.getElementById("sym-events").innerHTML = tags(syms.events);
+  document.getElementById("sym-resources").innerHTML = tags(syms.resources);
+  document.getElementById("sym-caps").innerHTML = tags(syms.capabilities);
+  document.getElementById("sym-entities").innerHTML = tags(syms.entities);
+  document.getElementById("world-res").innerHTML = tags(syms.resources);
+
+  // Testbench selects
+  const sg = document.getElementById("sim-graph");
+  const prevG = sg.value;
+  sg.innerHTML = Object.keys(STATE.graphs || {}).map(g => `<option value="${g}">${g}</option>`).join("");
+  if (prevG && STATE.graphs[prevG]) sg.value = prevG;
+  else if (ACTIVE_GRAPH) sg.value = ACTIVE_GRAPH;
+  updateSimNodes();
+
+  renderCanvas();
+  renderInspector();
+  renderDock();
+}
+
+function updateSimNodes() {
+  const gid = document.getElementById("sim-graph").value;
+  const sn = document.getElementById("sim-node");
+  const prev = sn.value;
+  const nodes = (STATE.graphs[gid]?.nodes || []);
+  sn.innerHTML = nodes.map(n => `<option value="${n.id}">${n.id}</option>`).join("");
+  if (prev && nodes.some(n => n.id === prev)) sn.value = prev;
+}
+
+function getNodePos(nid, idx) {
+  const lp = (STATE.layout || {})[nid];
+  if (lp) return { x: lp[0], y: lp[1] };
+  return { x: 60 + (idx % 3) * 260, y: 60 + Math.floor(idx / 3) * 140 };
+}
+
+function renderCanvas() {
+  const el = document.getElementById("edges-layer");
+  const nl = document.getElementById("nodes-layer");
+  el.innerHTML = ""; nl.innerHTML = "";
+  if (!ACTIVE_GRAPH || !STATE.graphs[ACTIVE_GRAPH]) return;
+  const g = STATE.graphs[ACTIVE_GRAPH];
+  const nodes = g.nodes || [];
+
+  // Populate edge-link dropdowns
+  const opts = nodes.map(n => `<option value="${n.id}">${n.id}</option>`).join("");
+  document.getElementById("edge-src").innerHTML = opts;
+  document.getElementById("edge-dst").innerHTML = opts;
+
+  const posMap = {};
+  nodes.forEach((n, i) => { posMap[n.id] = getNodePos(n.id, i); });
+
+  for (const e of (g.edges || [])) {
+    const a = posMap[e.source], b = posMap[e.target];
+    if (!a || !b) continue;
+    const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+    line.setAttribute("x1", a.x + 180); line.setAttribute("y1", a.y + 32);
+    line.setAttribute("x2", b.x); line.setAttribute("y2", b.y + 32);
+    line.setAttribute("class", "edge-line");
+    line.setAttribute("marker-end", "url(#arrow)");
+    el.appendChild(line);
+    const lbl = document.createElementNS("http://www.w3.org/2000/svg", "text");
+    lbl.setAttribute("x", (a.x + 180 + b.x) / 2); lbl.setAttribute("y", (a.y + b.y) / 2 + 24);
+    lbl.setAttribute("fill", "#8b9bb4"); lbl.setAttribute("font-size", "11"); lbl.setAttribute("text-anchor", "middle");
+    lbl.textContent = e.kind;
+    el.appendChild(lbl);
+  }
+
+  nodes.forEach((n, i) => {
+    const p = posMap[n.id];
+    const grp = document.createElementNS("http://www.w3.org/2000/svg", "g");
+    grp.setAttribute("class", "node-box" + (n.id === ACTIVE_NODE ? " selected" : ""));
+    grp.setAttribute("transform", `translate(${p.x},${p.y})`);
+    grp.innerHTML = `
+      <rect class="node-rect" width="180" height="64"></rect>
+      <text x="10" y="22" fill="#e6edf7" font-size="12" font-weight="600">${n.id}</text>
+      <text x="10" y="40" fill="#8b9bb4" font-size="11">${n.kind || "narrative"} · prio ${n.priority ?? 10}</text>
+      <text x="10" y="55" fill="#63b3ed" font-size="10">${n.policy || "hybrid"}</text>
+    `;
+    grp.onmousedown = (ev) => {
+      ACTIVE_NODE = n.id;
+      DRAG = { id: n.id, startX: ev.clientX, startY: ev.clientY, origX: p.x, origY: p.y };
+      renderInspector();
+      renderCanvas();
+    };
+    nl.appendChild(grp);
+  });
+}
+
+window.onmousemove = (ev) => {
+  if (!DRAG) return;
+  const nx = Math.round(DRAG.origX + (ev.clientX - DRAG.startX));
+  const ny = Math.round(DRAG.origY + (ev.clientY - DRAG.startY));
+  STATE.layout[DRAG.id] = [nx, ny];
+  renderCanvas();
+};
+window.onmouseup = async () => {
+  if (!DRAG) return;
+  const d = DRAG; DRAG = null;
+  const [x, y] = STATE.layout[d.id];
+  STATE = await api("/api/layout", { node_id: d.id, x, y });
+  renderAll();
+};
+
+function renderInspector() {
+  const body = document.getElementById("inspector-body");
+  if (!ACTIVE_GRAPH || !ACTIVE_NODE) {
+    body.innerHTML = `<div style="color:var(--muted);">Click any node on the canvas to inspect and edit it.</div>`;
+    return;
+  }
+  const g = STATE.graphs[ACTIVE_GRAPH];
+  const n = (g.nodes || []).find(x => x.id === ACTIVE_NODE);
+  if (!n) return;
+  body.innerHTML = `
+    <div class="field"><label>Node ID</label><input value="${n.id}" disabled /></div>
+    <div class="field"><label>Kind</label>
+      <select id="ed-kind">
+        ${["observe","world_action","host_task","disclose","narrative"].map(k => `<option value="${k}" ${n.kind===k?"selected":""}>${k}</option>`).join("")}
+      </select>
+    </div>
+    <div class="field"><label>Control Policy</label>
+      <select id="ed-policy">
+        ${["observational","emergent","hybrid","directed","scripted"].map(k => `<option value="${k}" ${(n.policy||"hybrid")===k?"selected":""}>${k}</option>`).join("")}
+      </select>
+    </div>
+    <div class="field"><label>Priority</label><input id="ed-prio" type="number" value="${n.priority ?? 10}" /></div>
+    <div class="field"><label>Eligibility (Typed 3-Valued JSON)</label>
+      <textarea id="ed-elig" rows="6">${JSON.stringify(n.eligibility || {op:"lit",value:"true"}, null, 2)}</textarea>
+    </div>
+    <div class="row">
+      <button id="btn-save-node" class="primary" style="flex:1;">Apply Edit</button>
+      <button id="btn-explain-node">Explain</button>
+      <button id="btn-reach-node">Reachability</button>
+    </div>
+  `;
+  document.getElementById("btn-save-node").onclick = async () => {
+    let elig;
+    try { elig = JSON.parse(document.getElementById("ed-elig").value); } catch (e) { alert("Invalid JSON: " + e); return; }
+    STATE = await api("/api/edit_node", {
+      graph_id: ACTIVE_GRAPH, node_id: n.id,
+      kind: document.getElementById("ed-kind").value,
+      policy: document.getElementById("ed-policy").value,
+      priority: parseInt(document.getElementById("ed-prio").value, 10) || 0,
+      eligibility: elig
+    });
+    renderAll();
+  };
+  document.getElementById("btn-explain-node").onclick = async () => {
+    LAST_EXPLAIN = await api("/api/explain", { graph_id: ACTIVE_GRAPH, node_id: n.id, trust: 550 });
+    ACTIVE_TAB = "explain";
+    renderDock();
+  };
+  document.getElementById("btn-reach-node").onclick = async () => {
+    LAST_REACH = await api("/api/analyze", { graph_id: ACTIVE_GRAPH, target_node: n.id });
+    ACTIVE_TAB = "reach";
+    renderDock();
+  };
+}
+
+function renderDock() {
+  document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.dataset.tab === ACTIVE_TAB));
+  const db = document.getElementById("dock-body");
+  if (ACTIVE_TAB === "diag") {
+    const ds = STATE.diagnostics || [];
+    if (!ds.length) {
+      db.innerHTML = `<div class="leaf-true">✓ All validations passed (OMEN runtime validator + SCRIBE compiler). Package hash: ${STATE.package_hash}</div>`;
+    } else {
+      db.innerHTML = ds.map(d => `<div class="leaf-false">[${d.code}] ${d.definition_id}: ${d.message}</div>`).join("");
+    }
+  } else if (ACTIVE_TAB === "explain") {
+    if (!LAST_EXPLAIN) { db.innerHTML = "Click 'Explain' in the Node Inspector (or use the Testbench workspace) to preview 3-valued predicates."; return; }
+    const leaves = (LAST_EXPLAIN.leaves || []).map(l => `<div class="leaf-${l.value}">  • ${l.predicate} => ${l.value} (${l.reason})</div>`).join("");
+    db.innerHTML = `<div>Node <b>${LAST_EXPLAIN.node_id}</b> → status: <b>${LAST_EXPLAIN.status}</b> (${LAST_EXPLAIN.reason})</div>${leaves}`;
+  } else if (ACTIVE_TAB === "reach") {
+    if (!LAST_REACH) { db.innerHTML = "Click 'Reachability' in the Node Inspector to run bounded structural reachability."; return; }
+    db.innerHTML = `<div>Target: <b>${LAST_REACH.target_node}</b> | Classification: <b>${LAST_REACH.classification}</b> | States explored: ${LAST_REACH.states_explored}</div>
+                    <div>Witness path: ${(LAST_REACH.witness_path || []).join(" -> ") || "—"}</div>`;
+  }
+}
+
+async function addSym(kind, inputId) {
+  const val = document.getElementById(inputId).value.trim();
+  if (!val) return;
+  const body = {}; body[kind] = val;
+  STATE = await api("/api/symbols", body);
+  document.getElementById(inputId).value = "";
+  renderAll();
+}
+
+document.querySelectorAll(".ws-btn").forEach(b => b.onclick = () => switchWorkspace(b.dataset.ws));
+document.querySelectorAll(".tab").forEach(t => t.onclick = () => { ACTIVE_TAB = t.dataset.tab; renderDock(); });
+document.getElementById("profile-select").onchange = renderAll;
+document.getElementById("sim-graph").onchange = updateSimNodes;
+
+document.getElementById("btn-load").onclick = async () => {
+  STATE = await api("/api/load_template", { name: document.getElementById("tmpl-select").value });
+  ACTIVE_GRAPH = null; ACTIVE_NODE = null; LAST_EXPLAIN = null; LAST_REACH = null;
+  renderAll();
+};
+document.getElementById("btn-undo").onclick = async () => { STATE = await api("/api/undo", {}); renderAll(); };
+document.getElementById("btn-redo").onclick = async () => { STATE = await api("/api/redo", {}); renderAll(); };
+document.getElementById("btn-add-node").onclick = async () => {
+  const nid = document.getElementById("new-node-id").value.trim();
+  if (!nid || !ACTIVE_GRAPH) return;
+  STATE = await api("/api/add_node", { graph_id: ACTIVE_GRAPH, node_id: nid });
+  document.getElementById("new-node-id").value = "";
+  ACTIVE_NODE = nid;
+  renderAll();
+};
+document.getElementById("btn-add-edge").onclick = async () => {
+  if (!ACTIVE_GRAPH) return;
+  STATE = await api("/api/add_edge", {
+    graph_id: ACTIVE_GRAPH,
+    source: document.getElementById("edge-src").value,
+    target: document.getElementById("edge-dst").value,
+    kind: document.getElementById("edge-kind").value
+  });
+  renderAll();
+};
+document.getElementById("btn-compile").onclick = async () => {
+  const res = await api("/api/compile", { out_path: "../blackaxiom-game/packs/settlement.cngb" });
+  alert(res.ok ? ("Compiled .cngb OK!\nHash: " + res.package_hash + "\nBytes: " + res.bytes + "\nPath: " + res.out_path) : ("Compile failed: " + res.error));
+};
+document.getElementById("btn-run-explain").onclick = async () => {
+  const res = await api("/api/explain", {
+    graph_id: document.getElementById("sim-graph").value,
+    node_id: document.getElementById("sim-node").value,
+    event_type: document.getElementById("sim-event").value.trim(),
+    trust: parseInt(document.getElementById("sim-trust").value, 10) || 0
+  });
+  document.getElementById("sim-output").textContent = JSON.stringify(res, null, 2);
+};
+document.getElementById("btn-run-reach").onclick = async () => {
+  const res = await api("/api/analyze", {
+    graph_id: document.getElementById("sim-graph").value,
+    target_node: document.getElementById("sim-node").value
+  });
+  document.getElementById("sim-output").textContent = JSON.stringify(res, null, 2);
+};
+
+refresh();
+</script>
+</body>
+</html>

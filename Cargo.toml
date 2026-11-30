@@ -1,0 +1,17 @@
+[package]
+name = "blackaxiom-scribe"
+version = "0.1.0"
+edition = "2021"
+description = "SCRIBE: Conditional Narrative Graph Authoring Studio (authoring core, schema service, deterministic compiler, binary IR, analysis, scenario runner, debugger, and cng CLI)"
+
+[lib]
+name = "scribe"
+
+[[bin]]
+name = "cng"
+path = "src/bin/cng.rs"
+
+[dependencies]
+blackaxiom-nexus = { path = "../blackaxiom-nexus" }
+blackaxiom-omen = { path = "../blackaxiom-omen" }
+sha2 = "0.10"
