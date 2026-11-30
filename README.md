@@ -26,7 +26,7 @@ that engine alone; no editor code is needed at run time. Nothing here is specifi
 **The engines are the authority.** Every edit is compiled and checked by the EDICT, OMEN and ANIMUS runtimes, not by
 a copy of their logic. Problems say whether the engine or an editor check reported them.
 
-The design rules this studio follows are in [AUTHORING_GUIDANCE.md](AUTHORING_GUIDANCE.md).
+The design rules this studio follows are in [AUTHORING_GUIDANCE.md](AUTHORING_GUIDANCE.md). How the packages divide the work: [BlackAxiom architecture](https://github.com/barnstorm/blackaxiom-nexus/blob/main/ARCHITECTURE.md).
 
 ## Run
 
@@ -52,6 +52,8 @@ narrative-only `settlement`, `inquiry`, `metroidvania`, `rts_campaign`, `abstrac
 The older `cng` tool (`validate`, `compile`, `inspect`, `diff`, `analyze` on built-in templates) is unchanged.
 
 ## Not covered yet
+
+These are gaps in authoring, not in the engines. Something with no form here may still be specified and run by its engine; check the engine before concluding it is missing.
 
 - Actors: inference rules, groups, routines and collectives have no form; world events do not yet reach actors as observations (a run tells them facts, and confirms an action's expected result when it succeeds); actor actions do not yet feed narrative trials.
 - World: forms for society commands (editable as JSON), declarative actions, importing symbols from another project.
