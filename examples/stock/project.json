@@ -1,0 +1,535 @@
+{
+  "actions": [
+    {
+      "capabilities": [
+        "ordering"
+      ],
+      "cost": 2,
+      "duration_ticks": 1,
+      "id": "example:order_from_supplier",
+      "label": "Order from supplier",
+      "performs": {
+        "command": "core:transfer",
+        "params": {
+          "from": "account:supplier:acme",
+          "quantity": 10,
+          "resource": "example:widget",
+          "to": "$account"
+        }
+      },
+      "produces": {
+        "order.placed": true
+      },
+      "requires": {
+        "supplier.reachable": true
+      }
+    },
+    {
+      "capabilities": [],
+      "cost": 1,
+      "duration_ticks": 1,
+      "id": "example:shelve_delivery",
+      "label": "Shelve the delivery",
+      "produces": {
+        "store.stocked": true
+      },
+      "requires": {
+        "order.placed": true
+      },
+      "satisfies": {
+        "amount": 300,
+        "need": "example:restock_pressure"
+      }
+    },
+    {
+      "capabilities": [
+        "transfers"
+      ],
+      "cost": 6,
+      "duration_ticks": 2,
+      "id": "example:borrow_from_sister_store",
+      "label": "Borrow from the sister store",
+      "produces": {
+        "store.stocked": true
+      },
+      "requires": {
+        "sister.has_spare": true
+      },
+      "satisfies": {
+        "amount": 300,
+        "need": "example:restock_pressure"
+      }
+    }
+  ],
+  "actor_runs": [
+    {
+      "id": "run:supplier_outage",
+      "label": "Only the north manager hears the supplier is unreachable",
+      "steps": [
+        {
+          "fact": "supplier.reachable",
+          "id": "step:1",
+          "kind": "tell",
+          "tick": 2,
+          "to": "manager:north",
+          "value": false
+        }
+      ],
+      "until": 6
+    }
+  ],
+  "actors": [
+    {
+      "archetype": "example:store_manager",
+      "entity": "store:north",
+      "id": "manager:north",
+      "knows": {
+        "sister.has_spare": true,
+        "supplier.reachable": true
+      }
+    },
+    {
+      "archetype": "example:store_manager",
+      "entity": "store:south",
+      "id": "manager:south",
+      "knows": {
+        "sister.has_spare": true,
+        "supplier.reachable": true
+      }
+    }
+  ],
+  "archetypes": [
+    {
+      "capabilities": [
+        "ordering",
+        "transfers"
+      ],
+      "entity_type": "example:store",
+      "id": "example:store_manager",
+      "label": "Store manager",
+      "needs": {
+        "example:restock_pressure": 240
+      }
+    }
+  ],
+  "checks": [
+    {
+      "expr": {
+        "args": [
+          {
+            "args": [
+              {
+                "balance": {
+                  "account": "account:supplier:acme",
+                  "resource": "example:widget"
+                }
+              },
+              {
+                "args": [
+                  {
+                    "balance": {
+                      "account": "account:store:north",
+                      "resource": "example:widget"
+                    }
+                  },
+                  {
+                    "balance": {
+                      "account": "account:store:south",
+                      "resource": "example:widget"
+                    }
+                  }
+                ],
+                "op": "add"
+              }
+            ],
+            "op": "add"
+          },
+          115
+        ],
+        "op": "eq"
+      },
+      "id": "check:total_conserved",
+      "label": "Total widgets stay at 115"
+    }
+  ],
+  "entities": [
+    {
+      "attrs": {},
+      "balances": {
+        "example:widget": 100
+      },
+      "id": "supplier:acme",
+      "type": "example:supplier"
+    },
+    {
+      "attrs": {
+        "region": "north",
+        "reorder_point": 5
+      },
+      "balances": {
+        "example:widget": 12
+      },
+      "id": "store:north",
+      "type": "example:store"
+    },
+    {
+      "attrs": {
+        "region": "south",
+        "reorder_point": 5
+      },
+      "balances": {
+        "example:widget": 3
+      },
+      "id": "store:south",
+      "type": "example:store"
+    }
+  ],
+  "entity_types": [
+    {
+      "attributes": [
+        {
+          "key": "region",
+          "type": "string"
+        },
+        {
+          "key": "reorder_point",
+          "type": "int",
+          "unit": "each"
+        }
+      ],
+      "holds_resources": true,
+      "id": "example:store",
+      "label": "Store"
+    },
+    {
+      "attributes": [],
+      "holds_resources": true,
+      "id": "example:supplier",
+      "label": "Supplier"
+    }
+  ],
+  "event_types": [
+    {
+      "fields": [
+        {
+          "kind": "account",
+          "name": "account"
+        },
+        {
+          "kind": "integer",
+          "name": "balance"
+        }
+      ],
+      "id": "example:low_stock",
+      "label": "Low stock"
+    },
+    {
+      "fields": [
+        {
+          "kind": "account",
+          "name": "account"
+        }
+      ],
+      "id": "example:restocked",
+      "label": "Restocked"
+    }
+  ],
+  "format": "scribe.project",
+  "format_version": 1,
+  "goals": [
+    {
+      "estimated_cost": 50,
+      "expected_benefit": 200,
+      "id": "example:keep_shelves_stocked",
+      "interruptible": true,
+      "label": "Keep shelves stocked",
+      "min_commitment_ticks": 3,
+      "need": "example:restock_pressure",
+      "need_min": 300,
+      "obligation": 0,
+      "preference": 100,
+      "priority_class": 10,
+      "risk": 10,
+      "urgency": 400,
+      "wants": {
+        "store.stocked": true
+      }
+    }
+  ],
+  "graphs": [
+    {
+      "arcs": [
+        "incident"
+      ],
+      "edges": [
+        {
+          "id": "e:noticed_confirmed",
+          "kind": "requires",
+          "source": "example:shortage_noticed",
+          "source_outcome": "noticed",
+          "target": "example:restock_confirmed"
+        }
+      ],
+      "id": "example:supply_incident",
+      "label": "Supply incident",
+      "nodes": [
+        {
+          "arc_id": "incident",
+          "eligibility": {
+            "event_type": "example:low_stock",
+            "op": "event_occurred"
+          },
+          "id": "example:shortage_noticed",
+          "kind": "observe",
+          "label": "Shortage noticed",
+          "outcomes": [
+            {
+              "effects": [
+                {
+                  "perspective": "operations",
+                  "proposition": "example:shortage_open",
+                  "type": "establish_assertion"
+                }
+              ],
+              "id": "noticed",
+              "order": 1
+            }
+          ],
+          "policy": "observational",
+          "priority": 100
+        },
+        {
+          "arc_id": "incident",
+          "eligibility": {
+            "args": [
+              {
+                "op": "has_assertion",
+                "proposition": "example:shortage_open"
+              },
+              {
+                "event_type": "example:restocked",
+                "op": "event_occurred"
+              }
+            ],
+            "op": "all"
+          },
+          "id": "example:restock_confirmed",
+          "kind": "narrative",
+          "label": "Restock confirmed",
+          "outcomes": [
+            {
+              "effects": [
+                {
+                  "disposition": "restocked",
+                  "obligation": "example:restock_due",
+                  "status": "fulfilled",
+                  "type": "dispose_obligation"
+                }
+              ],
+              "id": "confirmed",
+              "order": 1
+            }
+          ],
+          "priority": 50
+        }
+      ],
+      "obligations": [
+        {
+          "closure_required": true,
+          "deadline_ticks": 5,
+          "id": "example:restock_due",
+          "label": "Restock is due",
+          "open_on": "example:shortage_noticed",
+          "permitted_dispositions": [
+            "restocked",
+            "escalated"
+          ]
+        }
+      ],
+      "version": 1
+    }
+  ],
+  "modules": {
+    "actors": true,
+    "narrative": true,
+    "world": true
+  },
+  "needs": [
+    {
+      "id": "example:restock_pressure",
+      "label": "Restock pressure",
+      "rate_per_tick": 30,
+      "threshold": 300
+    }
+  ],
+  "project": {
+    "id": "example:stock",
+    "label": "Stock ledger",
+    "profile": "minimal",
+    "seed": 1,
+    "version": "0.1.0",
+    "world_id": "stock"
+  },
+  "relationship_kinds": [
+    {
+      "from": "example:supplier",
+      "id": "example:supplies",
+      "label": "supplies",
+      "to": "example:store"
+    }
+  ],
+  "relationships": [
+    {
+      "from": "supplier:acme",
+      "id": "rel:acme_north",
+      "kind": "example:supplies",
+      "to": "store:north"
+    },
+    {
+      "from": "supplier:acme",
+      "id": "rel:acme_south",
+      "kind": "example:supplies",
+      "to": "store:south"
+    }
+  ],
+  "resources": [
+    {
+      "allow_debt": false,
+      "id": "example:widget",
+      "label": "Widget",
+      "max_per_account": null,
+      "precision": 1,
+      "unit": "each"
+    }
+  ],
+  "rules": [
+    {
+      "condition": {
+        "args": [
+          {
+            "event_field": "from_balance"
+          },
+          5
+        ],
+        "op": "lt"
+      },
+      "effects": [
+        {
+          "args": {
+            "event_type": "example:low_stock",
+            "payload": {
+              "map": {
+                "account": {
+                  "event_field": "from"
+                },
+                "balance": {
+                  "event_field": "from_balance"
+                }
+              }
+            }
+          },
+          "type": "core:emit"
+        }
+      ],
+      "id": "example:flag_low_stock",
+      "label": "Flag low stock",
+      "priority": 100,
+      "trigger": "resource.transferred"
+    },
+    {
+      "effects": [
+        {
+          "args": {
+            "from": "account:supplier:acme",
+            "quantity": 10,
+            "resource": "example:widget",
+            "to": {
+              "event_field": "account"
+            }
+          },
+          "type": "core:transfer"
+        },
+        {
+          "args": {
+            "event_type": "example:restocked",
+            "payload": {
+              "map": {
+                "account": {
+                  "event_field": "account"
+                }
+              }
+            }
+          },
+          "type": "core:emit"
+        }
+      ],
+      "id": "example:restock",
+      "label": "Restock from supplier",
+      "priority": 100,
+      "trigger": "example:low_stock"
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "scenario:transfers",
+      "label": "Transfers and a refused transfer",
+      "steps": [
+        {
+          "command": "core:transfer",
+          "expect": "completed",
+          "id": "step:1",
+          "label": "North sends 4 to South",
+          "params": {
+            "from": "account:store:north",
+            "quantity": 4,
+            "resource": "example:widget",
+            "to": "account:store:south"
+          },
+          "tick": 2
+        },
+        {
+          "command": "core:transfer",
+          "expect": "completed",
+          "id": "step:2",
+          "label": "North sends 5 more (drops below 5)",
+          "params": {
+            "from": "account:store:north",
+            "quantity": 5,
+            "resource": "example:widget",
+            "to": "account:store:south"
+          },
+          "tick": 3
+        },
+        {
+          "command": "core:transfer",
+          "expect": "failed",
+          "expect_code": "INSUFFICIENT_RESOURCE",
+          "id": "step:3",
+          "label": "South tries to send 50 it does not have",
+          "params": {
+            "from": "account:store:south",
+            "quantity": 50,
+            "resource": "example:widget",
+            "to": "account:store:north"
+          },
+          "tick": 4
+        }
+      ],
+      "until": 4
+    }
+  ],
+  "trials": [
+    {
+      "complete_requests": true,
+      "events": [],
+      "facts": [],
+      "graph": "example:supply_incident",
+      "id": "trial:incident",
+      "label": "Incident follows the world scenario",
+      "participants": [],
+      "source": "world",
+      "until": 5,
+      "world_scenario": "scenario:transfers"
+    }
+  ]
+}

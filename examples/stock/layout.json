@@ -1,0 +1,32 @@
+{
+  "actors": {
+    "example:keep_shelves_stocked": [
+      649,
+      42
+    ],
+    "example:order_from_supplier": [
+      -38,
+      -31
+    ],
+    "example:restock_pressure": [
+      644,
+      239
+    ],
+    "example:shelve_delivery": [
+      281,
+      -17
+    ]
+  },
+  "behaviour": {},
+  "narrative": {
+    "example:restock_confirmed": [
+      358,
+      136
+    ],
+    "example:shortage_noticed": [
+      0,
+      22
+    ]
+  },
+  "structure": {}
+}

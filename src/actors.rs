@@ -1,0 +1,529 @@
+//! Actor authoring for ANIMUS: compile the project's needs, goals, actions and actors to an agent package, and
+//! run it on the ANIMUS kernel.
+//!
+//! The kernel is the authority for what an actor decides: which goal it selects, which plan it makes from its
+//! own beliefs, and which action it starts. This module never decides for it. A run needs something to play
+//! the part of the host that carries actions out; here that is a stand-in host with simple, stated rules:
+//!
+//! - an action takes its authored duration, then completes;
+//! - if the action performs a world command and the project has a world, the command runs on a real EDICT
+//!   world and its receipt decides whether the action succeeded;
+//! - on success the actor is told that the action's predicted effects hold, and the need the action satisfies
+//!   is reduced; a run step can make a named action fail instead.
+//!
+//! Two parts of the report are derived by the studio and labelled so: the goal comparison table (computed
+//! with the kernel's own utility functions) and the explanation of why no plan was found.
+
+use crate::workspace::{account_id, list, text, uses};
+use crate::world::{Diagnostic, Severity};
+use animus::content::{split_fact, AgentPackage};
+use animus::motivation::plan_for_agent;
+use animus::{ActionOutcome, GoalDef, IntentStatus, Observation};
+use edict::WorldPackage;
+use nexus::{Intent, Status, Value};
+use oracle::algorithms::GoapOutcome;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const HOST_ISSUER: &str = "host:actors_run";
+
+#[derive(Clone, Debug)]
+pub struct ActorsCompiled {
+    pub diagnostics: Vec<Diagnostic>,
+    pub package: Option<AgentPackage>,
+}
+
+impl ActorsCompiled {
+    pub fn errors(&self) -> usize {
+        self.diagnostics.iter().filter(|d| d.severity == Severity::Error).count()
+    }
+}
+
+fn map_of(v: &Value, key: &str) -> Value {
+    match v.get(key) {
+        Some(Value::Map(m)) => Value::Map(m.clone()),
+        _ => Value::Map(BTreeMap::new()),
+    }
+}
+
+fn int(v: &Value, key: &str, default: i64) -> Value {
+    Value::Int(v.get(key).and_then(Value::as_int).unwrap_or(default))
+}
+
+fn strings(v: &Value, key: &str) -> Value {
+    Value::List(list(v, key).iter().filter(|x| x.as_str().is_some()).cloned().collect())
+}
+
+/// The agent package in the runtime's own format, built from the project's actor sections.
+fn package_value(doc: &Value) -> Value {
+    let project = doc.get("project").cloned().unwrap_or(Value::Null);
+    let need_rules = list(doc, "needs").iter().map(|n| Value::map([("need", text(n, "id").into()), ("rate_per_tick", int(n, "rate_per_tick", 0)), ("threshold", int(n, "threshold", 0))])).collect();
+    let goals = list(doc, "goals")
+        .iter()
+        .map(|g| {
+            let trigger = if text(g, "need").is_empty() { Value::Null } else { Value::map([("need", text(g, "need").into()), ("min", int(g, "need_min", 0))]) };
+            Value::map([
+                ("id", text(g, "id").into()),
+                ("priority_class", int(g, "priority_class", 0)),
+                ("urgency", int(g, "urgency", 0)),
+                ("preference", int(g, "preference", 0)),
+                ("obligation", int(g, "obligation", 0)),
+                ("expected_benefit", int(g, "expected_benefit", 0)),
+                ("estimated_cost", int(g, "estimated_cost", 0)),
+                ("risk", int(g, "risk", 0)),
+                ("desired_state", map_of(g, "wants")),
+                ("min_commitment_ticks", int(g, "min_commitment_ticks", 0)),
+                ("interruptible", g.get("interruptible").cloned().unwrap_or(Value::Bool(true))),
+                ("need_trigger", trigger),
+            ])
+        })
+        .collect();
+    let actions = list(doc, "actions")
+        .iter()
+        .map(|a| {
+            Value::map([
+                ("id", text(a, "id").into()),
+                ("preconditions", map_of(a, "requires")),
+                ("predicted_effects", map_of(a, "produces")),
+                ("cost", int(a, "cost", 1)),
+                ("duration_ticks", int(a, "duration_ticks", 1)),
+                ("required_capabilities", strings(a, "capabilities")),
+                ("required_reservations", Value::List(vec![])),
+                ("interruptible", a.get("interruptible").cloned().unwrap_or(Value::Bool(true))),
+            ])
+        })
+        .collect();
+    let agents = list(doc, "actors")
+        .iter()
+        .map(|actor| {
+            let archetype = list(doc, "archetypes").iter().find(|a| text(a, "id") == text(actor, "archetype")).cloned().unwrap_or(Value::Null);
+            let mut needs = map_of(&archetype, "needs").as_map().cloned().unwrap_or_default();
+            needs.extend(map_of(actor, "needs").as_map().cloned().unwrap_or_default());
+            let beliefs = map_of(actor, "knows")
+                .as_map()
+                .into_iter()
+                .flatten()
+                .filter_map(|(fact, value)| split_fact(fact).map(|(s, p)| Value::map([("subject", s.into()), ("predicate", p.into()), ("value", value.clone()), ("confidence", 1000.into())])))
+                .collect();
+            Value::map([
+                ("id", text(actor, "id").into()),
+                ("archetype", text(actor, "archetype").into()),
+                ("location", actor.get("location").filter(|l| l.as_str().is_some_and(|s| !s.is_empty())).cloned().unwrap_or(Value::Null)),
+                ("needs", Value::Map(needs)),
+                ("capabilities", strings(&archetype, "capabilities")),
+                ("memberships", strings(actor, "groups")),
+                ("beliefs", Value::List(beliefs)),
+            ])
+        })
+        .collect();
+    Value::map([
+        ("format", animus::content::PACKAGE_FORMAT.into()),
+        ("format_version", animus::content::PACKAGE_FORMAT_VERSION.into()),
+        ("package_id", text(&project, "id").into()),
+        ("version", text(&project, "version").into()),
+        ("seed", int(&project, "seed", 1)),
+        ("need_rules", Value::List(need_rules)),
+        ("goals", Value::List(goals)),
+        ("actions", Value::List(actions)),
+        ("agents", Value::List(agents)),
+    ])
+}
+
+/// Where a runtime issue belongs in the project document.
+fn doc_path(runtime_path: &str) -> String {
+    runtime_path
+        .replacen("agents/", "actors/", 1)
+        .replace("/desired_state", "/wants")
+        .replace("/need_trigger", "/need")
+        .replace("/preconditions", "/requires")
+        .replace("/predicted_effects", "/produces")
+        .replace("/required_capabilities", "/capabilities")
+}
+
+pub fn compile(doc: &Value) -> ActorsCompiled {
+    let mut diagnostics = Vec::new();
+    let mut push = |severity: Severity, source: &'static str, path: String, message: String| diagnostics.push(Diagnostic { severity, source, path, message });
+    let defined = |section: &str, id: &str| list(doc, section).iter().any(|d| text(d, "id") == id);
+
+    // Editor-level contracts: things the runtime has no notion of.
+    for section in ["needs", "goals", "actions", "archetypes", "actors"] {
+        for d in list(doc, section) {
+            if !text(d, "id").contains(':') {
+                push(Severity::Error, "editor", format!("{section}/{}", text(d, "id")), "identifier must look like namespace:name".into());
+            }
+        }
+    }
+    for a in list(doc, "archetypes") {
+        let path = format!("archetypes/{}", text(a, "id"));
+        let ty = text(a, "entity_type");
+        if !ty.is_empty() && !defined("entity_types", ty) {
+            push(Severity::Warning, "editor", path.clone(), format!("entity type {ty:?} is not declared in Shared symbols"));
+        }
+        for need in map_of(a, "needs").as_map().into_iter().flatten().map(|(k, _)| k) {
+            if !defined("needs", need) {
+                push(Severity::Warning, "editor", path.clone(), format!("starting level for {need:?}, which is not a defined need"));
+            }
+        }
+    }
+    for actor in list(doc, "actors") {
+        let path = format!("actors/{}", text(actor, "id"));
+        if !defined("archetypes", text(actor, "archetype")) {
+            push(Severity::Error, "editor", path.clone(), format!("archetype {:?} does not exist", text(actor, "archetype")));
+        }
+        let entity = text(actor, "entity");
+        if !entity.is_empty() && uses(doc, "world") && !defined("entities", entity) {
+            push(Severity::Warning, "editor", path.clone(), format!("{entity:?} is not an instance in the world's initial state"));
+        }
+        for fact in map_of(actor, "knows").as_map().into_iter().flatten().map(|(k, _)| k) {
+            if split_fact(fact).is_none() {
+                push(Severity::Error, "editor", format!("{path}/knows"), format!("fact {fact:?} must look like subject.predicate"));
+            }
+        }
+    }
+    for a in list(doc, "actions") {
+        let path = format!("actions/{}", text(a, "id"));
+        if let Some(s) = a.get("satisfies").filter(|s| !text(s, "need").is_empty()) {
+            if !defined("needs", text(s, "need")) {
+                push(Severity::Warning, "editor", format!("{path}/satisfies"), format!("need {:?} is not defined", text(s, "need")));
+            }
+        }
+        if let Some(p) = a.get("performs").filter(|p| !text(p, "command").is_empty()) {
+            let command = text(p, "command");
+            if !uses(doc, "world") {
+                push(Severity::Warning, "editor", format!("{path}/performs"), "the project does not use the world module, so the command is not run; the action simply succeeds".into());
+            } else if let Some(spec) = edict::schema::command(command) {
+                for param in spec.params.iter().filter(|p| p.required) {
+                    if p.get("params").and_then(|x| x.get(param.name)).is_none() {
+                        push(Severity::Warning, "editor", format!("{path}/performs"), format!("{command} needs {:?}", param.name));
+                    }
+                }
+            } else if !edict::ops::COMMAND_TYPES.contains(&command) {
+                push(Severity::Error, "editor", format!("{path}/performs"), format!("{command:?} is not a world command"));
+            }
+        }
+    }
+    for run in list(doc, "actor_runs") {
+        for st in list(run, "steps") {
+            let path = format!("actor_runs/{}/steps/{}", text(run, "id"), text(st, "id"));
+            let to = text(st, "to");
+            if !to.is_empty() && to != "*" && !defined("actors", to) {
+                push(Severity::Warning, "editor", path.clone(), format!("actor {to:?} does not exist"));
+            }
+            if text(st, "kind") == "fail" && !defined("actions", text(st, "action")) {
+                push(Severity::Warning, "editor", path.clone(), format!("action {:?} does not exist", text(st, "action")));
+            }
+            if text(st, "kind") != "fail" && split_fact(text(st, "fact")).is_none() {
+                push(Severity::Warning, "editor", path, format!("fact {:?} must look like subject.predicate", text(st, "fact")));
+            }
+        }
+    }
+
+    // The runtime parses and validates its own format.
+    let package = match AgentPackage::from_value(&package_value(doc)) {
+        Ok(p) => {
+            for issue in p.validate() {
+                push(if issue.error { Severity::Error } else { Severity::Warning }, "runtime", doc_path(&issue.path), issue.message);
+            }
+            Some(p)
+        }
+        Err(e) => {
+            push(Severity::Error, "runtime", "actors".into(), e.message);
+            None
+        }
+    };
+    let ok = !diagnostics.iter().any(|d| d.severity == Severity::Error);
+    // A package that validates must also start: the kernel is created once here.
+    let package = package.filter(|_| ok).and_then(|p| match p.instantiate() {
+        Ok(_) => Some(p),
+        Err(e) => {
+            diagnostics.push(Diagnostic { severity: Severity::Error, source: "runtime", path: "actors".into(), message: e.message });
+            None
+        }
+    });
+    ActorsCompiled { diagnostics, package }
+}
+
+/// What a host needs besides the agent package: what each action does when it is really carried out, and
+/// which world entity each actor stands for. The kernel does not hold these; a host does.
+pub fn bindings(doc: &Value) -> Value {
+    let actions = list(doc, "actions")
+        .iter()
+        .filter(|a| a.get("satisfies").is_some() || a.get("performs").is_some())
+        .map(|a| (text(a, "id").to_string(), Value::map([("satisfies", a.get("satisfies").cloned().unwrap_or(Value::Null)), ("performs", a.get("performs").cloned().unwrap_or(Value::Null))])))
+        .collect();
+    let actors = list(doc, "actors").iter().filter(|a| !text(a, "entity").is_empty()).map(|a| (text(a, "id").to_string(), Value::map([("entity", text(a, "entity").into())]))).collect();
+    Value::map([("format", "scribe.actor_bindings".into()), ("format_version", 1.into()), ("actions", Value::Map(actions)), ("actors", Value::Map(actors))])
+}
+
+// ------------------------------------------------------------------------------------------------------- run
+
+struct Pending {
+    intent_id: String,
+    actor: String,
+    action: String,
+    due: i64,
+}
+
+fn strs<'a>(items: impl IntoIterator<Item = &'a String>) -> Value {
+    Value::List(items.into_iter().map(|s| s.as_str().into()).collect())
+}
+
+/// Replaces `$actor` and `$account` in a command's parameters with the acting actor's world entity and account.
+fn substitute(v: &Value, entity: &str) -> Value {
+    match v {
+        Value::Str(s) if s == "$actor" => entity.into(),
+        Value::Str(s) if s == "$account" => account_id(entity).as_str().into(),
+        Value::Map(m) => Value::Map(m.iter().map(|(k, x)| (k.clone(), substitute(x, entity))).collect()),
+        Value::List(l) => Value::List(l.iter().map(|x| substitute(x, entity)).collect()),
+        other => other.clone(),
+    }
+}
+
+fn plan_value(kernel: &animus::AnimusKernel, actor: &str) -> Value {
+    match kernel.plans.get(actor) {
+        Some(p) => Value::map([("goal", p.goal_id.as_str().into()), ("steps", strs(&p.steps)), ("next", (p.next_step as i64).into()), ("cost", p.cost.into()), ("valid", p.valid.into())]),
+        None => Value::Null,
+    }
+}
+
+/// Why the kernel has no usable plan for the goal, in the author's terms. Derived by the studio: the planner's
+/// own verdict, then each wanted fact the actor does not believe and what stands in the way of each action
+/// that would produce it.
+fn explain_no_plan(kernel: &animus::AnimusKernel, actor: &str, goal: &GoalDef) -> Value {
+    let agent = &kernel.agents[actor];
+    let beliefs = &kernel.beliefs[actor];
+    let verdict = match plan_for_agent(agent, beliefs, goal, &kernel.actions, kernel.cfg.max_planning_expansions) {
+        Ok(Ok(p)) if p.steps.is_empty() => "the actor already believes the goal is met, so there is nothing to do",
+        Ok(Ok(_)) => "a plan exists",
+        Ok(Err(GoapOutcome::ProvenInfeasible { .. })) => "no sequence of this actor's actions reaches the goal from what it believes",
+        Ok(Err(_)) => "the planner ran out of its search budget before finding a plan",
+        Err(_) => "the planner could not run",
+    };
+    let believed = beliefs.to_symbolic_state();
+    let mut missing = Vec::new();
+    for (fact, want) in &goal.desired_state {
+        if believed.get(fact) == Some(want) {
+            continue;
+        }
+        let mut ways = Vec::new();
+        for a in kernel.actions.iter().filter(|a| a.predicted_effects.get(fact) == Some(want)) {
+            let lacks: Vec<String> = a.required_capabilities.iter().filter(|c| !agent.capabilities.contains(*c)).cloned().collect();
+            let unmet: Vec<Value> = a
+                .preconditions
+                .iter()
+                .filter(|(k, v)| believed.get(*k) != Some(*v))
+                .map(|(k, v)| Value::map([("fact", k.as_str().into()), ("needs", v.clone()), ("believes", believed.get(k).cloned().unwrap_or(Value::Unknown))]))
+                .collect();
+            ways.push(Value::map([("action", a.id.as_str().into()), ("lacks_capabilities", strs(&lacks)), ("unmet", Value::List(unmet))]));
+        }
+        missing.push(Value::map([("fact", fact.as_str().into()), ("wants", want.clone()), ("believes", believed.get(fact).cloned().unwrap_or(Value::Unknown)), ("ways", Value::List(ways))]));
+    }
+    Value::map([("verdict", verdict.into()), ("missing", Value::List(missing))])
+}
+
+/// Runs the actors on a fresh ANIMUS kernel for one authored run, tick by tick.
+pub fn run(package: &AgentPackage, doc: &Value, scenario: &Value, world_package: Option<&WorldPackage>) -> Result<Value, String> {
+    let until = scenario.get("until").and_then(Value::as_int).unwrap_or(1).max(1);
+    let mut kernel = package.instantiate().map_err(|e| e.message)?;
+    kernel.register_executor("executor:default");
+    let mut world = match world_package.filter(|_| uses(doc, "world")) {
+        Some(wp) => Some(wp.instantiate(false).map_err(|e| e.message)?),
+        None => None,
+    };
+    let action_doc = |id: &str| list(doc, "actions").iter().find(|a| text(a, "id") == id);
+    let entity_of = |actor: &str| list(doc, "actors").iter().find(|a| text(a, "id") == actor).map(|a| text(a, "entity")).filter(|e| !e.is_empty()).unwrap_or(actor).to_string();
+    let actor_ids: Vec<String> = kernel.agents.keys().cloned().collect();
+    let mut pending: Vec<Pending> = Vec::new();
+    let mut seen_intents: BTreeSet<String> = BTreeSet::new();
+    let mut failures_used: BTreeSet<String> = BTreeSet::new();
+    let (mut committed, mut failed) = (0i64, 0i64);
+    let mut ticks = Vec::new();
+    for tick in 1..=until {
+        let mut events: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        let mut world_commands = Vec::new();
+        let before_beliefs: BTreeMap<String, BTreeMap<String, Value>> = actor_ids.iter().map(|a| (a.clone(), kernel.beliefs[a].to_symbolic_state())).collect();
+        let before_goal: BTreeMap<String, Option<String>> = actor_ids.iter().map(|a| (a.clone(), kernel.agents[a].current_goal.clone())).collect();
+        let before_plan: BTreeMap<String, Value> = actor_ids.iter().map(|a| (a.clone(), plan_value(&kernel, a))).collect();
+
+        // 1. The stand-in host finishes the actions that are due.
+        let (due, rest): (Vec<Pending>, Vec<Pending>) = pending.into_iter().partition(|p| p.due <= tick);
+        pending = rest;
+        let mut submitted: Vec<(Pending, Option<String>)> = Vec::new();
+        for p in due {
+            let performs = action_doc(&p.action).and_then(|a| a.get("performs")).filter(|x| !text(x, "command").is_empty());
+            let op = match (performs, world.as_mut()) {
+                (Some(cmd), Some(w)) => {
+                    let op_id = format!("actors:{}", p.intent_id);
+                    let intent = Intent {
+                        operation_id: op_id.clone(),
+                        issuer_id: HOST_ISSUER.into(),
+                        actor_ref: None,
+                        action_type: text(cmd, "command").into(),
+                        schema_version: 1,
+                        effective_tick: Some(w.tick() + 1),
+                        expected_revision: None,
+                        execution_epoch: None,
+                        parameters: substitute(&cmd.get("params").cloned().unwrap_or(Value::Map(BTreeMap::new())), &entity_of(&p.actor)),
+                    };
+                    w.submit_command(&intent).map_err(|e| format!("{op_id}: {}", e.message))?;
+                    Some(op_id)
+                }
+                _ => None,
+            };
+            submitted.push((p, op));
+        }
+        if let Some(w) = world.as_mut() {
+            w.step().map_err(|e| format!("world tick: {}", e.message))?;
+        }
+        for (p, op) in submitted {
+            let forced = list(scenario, "steps").iter().find(|s| {
+                text(s, "kind") == "fail" && text(s, "action") == p.action && (text(s, "to").is_empty() || text(s, "to") == "*" || text(s, "to") == p.actor) && s.get("tick").and_then(Value::as_int).unwrap_or(0) <= tick && !failures_used.contains(text(s, "id"))
+            });
+            let (mut status, mut reason) = (IntentStatus::Committed, String::new());
+            if let (Some(op_id), Some(w)) = (&op, world.as_ref()) {
+                let r = w.command_status(op_id).map_err(|e| e.message)?;
+                let ok = r.status == Status::Completed;
+                if !ok {
+                    status = IntentStatus::Failed;
+                    reason = format!("the world refused it: {} {}", r.code.map_or("", |c| c.as_str()), r.message);
+                }
+                world_commands.push(Value::map([
+                    ("actor", p.actor.as_str().into()),
+                    ("action", p.action.as_str().into()),
+                    ("command", action_doc(&p.action).and_then(|a| a.get("performs")).map_or("", |c| text(c, "command")).into()),
+                    ("status", r.status.as_str().into()),
+                    ("code", r.code.map_or("", |c| c.as_str()).into()),
+                    ("message", r.message.as_str().into()),
+                ]));
+            }
+            if let Some(step) = forced {
+                failures_used.insert(text(step, "id").to_string());
+                status = IntentStatus::Failed;
+                reason = "this run makes the action fail here".into();
+            }
+            let satisfies = action_doc(&p.action).and_then(|a| a.get("satisfies")).filter(|s| !text(s, "need").is_empty());
+            let effects = match (status, satisfies) {
+                (IntentStatus::Committed, Some(s)) => Value::map([("satisfy_need", text(s, "need").into()), ("amount", int(s, "amount", 500))]),
+                _ => Value::Map(BTreeMap::new()),
+            };
+            kernel
+                .apply_outcome(ActionOutcome { intent_id: p.intent_id.clone(), outcome_id: format!("out:{}", p.intent_id), status, completion_tick: tick, effects, event_refs: vec![], reason_code: if status == IntentStatus::Committed { "OK".into() } else { "FAILED".into() } })
+                .map_err(|e| e.message)?;
+            if status == IntentStatus::Committed {
+                committed += 1;
+                // The actor sees that what it expected has happened.
+                let predicted = kernel.actions.iter().find(|a| a.id == p.action).map(|a| a.predicted_effects.clone()).unwrap_or_default();
+                for (fact, value) in predicted {
+                    if let Some((subject, predicate)) = split_fact(&fact) {
+                        let _ = kernel.push_observation(Observation { recipient: p.actor.clone(), subject: subject.into(), predicate: predicate.into(), value, tick, source: format!("outcome:{}", p.intent_id), confidence: 1000, expiry_tick: None });
+                    }
+                }
+            } else {
+                failed += 1;
+            }
+            if let Some(a) = kernel.agents.get_mut(&p.actor) {
+                a.next_decision_tick = tick;
+            }
+            events.entry(p.actor.clone()).or_default().push(Value::map([
+                ("kind", if status == IntentStatus::Committed { "finished" } else { "failed" }.into()),
+                ("action", p.action.as_str().into()),
+                ("reason", reason.as_str().into()),
+                ("satisfied", if status == IntentStatus::Committed { satisfies.cloned().unwrap_or(Value::Null) } else { Value::Null }),
+            ]));
+        }
+
+        // 2. What this run tells the actors now.
+        let mut told = Vec::new();
+        for st in list(scenario, "steps").iter().filter(|s| text(s, "kind") != "fail" && s.get("tick").and_then(Value::as_int) == Some(tick)) {
+            let Some((subject, predicate)) = split_fact(text(st, "fact")) else { continue };
+            let value = st.get("value").cloned().unwrap_or(Value::Bool(true));
+            let to = text(st, "to");
+            let recipients: Vec<String> = if to.is_empty() || to == "*" { actor_ids.clone() } else { actor_ids.iter().filter(|a| *a == to).cloned().collect() };
+            for r in &recipients {
+                kernel.push_observation(Observation { recipient: r.clone(), subject: subject.into(), predicate: predicate.into(), value: value.clone(), tick, source: format!("run:{}", text(st, "id")), confidence: 1000, expiry_tick: None }).map_err(|e| e.message)?;
+            }
+            told.push(Value::map([("to", strs(&recipients)), ("fact", text(st, "fact").into()), ("value", value)]));
+        }
+
+        // 3. The kernel decides.
+        kernel.step(tick, 100_000).map_err(|e| format!("tick {tick}: {}", e.message))?;
+
+        // 4. The stand-in host takes each newly started action and holds the actor until it is done.
+        let new_intents: Vec<(String, String, String)> = kernel.intents.values().filter(|i| !seen_intents.contains(&i.intent_id)).map(|i| (i.intent_id.clone(), i.agent_id.clone(), i.action_type.clone())).collect();
+        for (intent_id, actor, action) in new_intents {
+            seen_intents.insert(intent_id.clone());
+            let duration = kernel.actions.iter().find(|a| a.id == action).map_or(1, |a| a.duration_ticks).max(1);
+            if let Some(a) = kernel.agents.get_mut(&actor) {
+                a.next_decision_tick = tick + duration;
+            }
+            events.entry(actor.clone()).or_default().push(Value::map([("kind", "started".into()), ("action", action.as_str().into()), ("until", (tick + duration).into())]));
+            pending.push(Pending { intent_id, actor, action, due: tick + duration });
+        }
+
+        let mut actors = Vec::new();
+        for id in &actor_ids {
+            let agent = &kernel.agents[id];
+            let mut evs = events.remove(id).unwrap_or_default();
+            if agent.current_goal != before_goal[id] {
+                evs.insert(0, Value::map([("kind", "goal".into()), ("goal", agent.current_goal.as_deref().map_or(Value::Null, Value::from)), ("was", before_goal[id].as_deref().map_or(Value::Null, Value::from))]));
+            }
+            let plan = plan_value(&kernel, id);
+            let planned = plan != before_plan[id] && plan.get("steps") != before_plan[id].get("steps") || (before_plan[id].get("valid") == Some(&Value::Bool(false)) && plan.get("valid") == Some(&Value::Bool(true)));
+            if planned && plan != Value::Null {
+                // A plan is made before its first action starts, and after anything that finished this tick.
+                let at = evs.iter().position(|e| text(e, "kind") == "started").unwrap_or(evs.len());
+                evs.insert(at, Value::map([("kind", "plan".into()), ("steps", plan.get("steps").cloned().unwrap_or(Value::Null)), ("cost", plan.get("cost").cloned().unwrap_or(Value::Null)), ("replaces", before_plan[id].get("steps").cloned().unwrap_or(Value::Null))]));
+            }
+            let goal = agent.current_goal.as_ref().and_then(|g| kernel.goals.iter().find(|x| &x.id == g));
+            let waiting = pending.iter().any(|p| &p.actor == id);
+            let has_step = kernel.plans.get(id).is_some_and(|p| p.valid && p.goal_id == goal.map_or("", |g| g.id.as_str()) && !p.is_complete());
+            let blocked = match goal {
+                Some(g) if g.eligible(agent) && !waiting && !has_step => explain_no_plan(&kernel, id, g),
+                _ => Value::Null,
+            };
+            let after = kernel.beliefs[id].to_symbolic_state();
+            let keys: BTreeSet<&String> = before_beliefs[id].keys().chain(after.keys()).collect();
+            let learned: Vec<Value> = keys
+                .into_iter()
+                .filter(|k| before_beliefs[id].get(*k) != after.get(*k))
+                .map(|k| Value::map([("fact", k.as_str().into()), ("before", before_beliefs[id].get(k).cloned().unwrap_or(Value::Null)), ("after", after.get(k).cloned().unwrap_or(Value::Null))]))
+                .collect();
+            actors.push(Value::map([
+                ("id", id.as_str().into()),
+                ("needs", Value::Map(agent.needs.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect())),
+                ("goal", agent.current_goal.as_deref().map_or(Value::Null, Value::from)),
+                (
+                    "goals",
+                    Value::List(
+                        kernel
+                            .goals
+                            .iter()
+                            .map(|g| Value::map([("id", g.id.as_str().into()), ("eligible", g.eligible(agent).into()), ("utility", g.utility(agent).into()), ("priority_class", g.priority_class.into())]))
+                            .collect(),
+                    ),
+                ),
+                ("plan", plan),
+                ("doing", pending.iter().find(|p| &p.actor == id).map_or(Value::Null, |p| Value::map([("action", p.action.as_str().into()), ("until", p.due.into())]))),
+                ("events", Value::List(evs)),
+                ("learned", Value::List(learned)),
+                ("blocked", blocked),
+            ]));
+        }
+        ticks.push(Value::map([("tick", tick.into()), ("told", Value::List(told)), ("actors", Value::List(actors)), ("world", Value::List(world_commands)), ("state_hash", kernel.state_hash().into())]));
+    }
+    Ok(Value::map([
+        (
+            "manifest",
+            Value::map([
+                ("run_id", text(scenario, "id").into()),
+                ("until", until.into()),
+                ("package_hash", package.package_hash().into()),
+                ("runtime", "ANIMUS kernel, in process".into()),
+                ("host", "stand-in host: actions take their authored duration, then succeed unless the world or this run says otherwise".into()),
+                ("world", if world.is_some() { "world commands run on a fresh EDICT world" } else { "no world: actions that name a world command simply succeed" }.into()),
+                ("final_state_hash", kernel.state_hash().into()),
+            ]),
+        ),
+        ("summary", Value::map([("actions_finished", committed.into()), ("actions_failed", failed.into()), ("actors", (actor_ids.len() as i64).into())])),
+        ("ticks", Value::List(ticks)),
+    ]))
+}

@@ -1,0 +1,566 @@
+//! Compiles the world part of a project into an EDICT world package.
+//!
+//! Two kinds of diagnostics are produced and kept apart:
+//! - `runtime`: the EDICT runtime rejected a definition (rule parsing, resource definitions, setup commands
+//!   executed on a real world). The editor never re-implements these checks.
+//! - `editor`: authoring-level checks the runtime does not make, such as an instance attribute that its type
+//!   does not declare, or a rule that reads a resource nobody defined. The runtime would accept these and
+//!   quietly read `unknown` or `0`.
+//!
+//! Every diagnostic carries a path (`rules/<id>/condition`) so the studio can show it on the definition.
+
+use crate::workspace::{account_id, list, text};
+use edict::rules::{Expr, ResourceDef, Rule, RuleTrigger};
+use edict::{schema, DomainProfile, WorldPackage};
+use nexus::{json, Intent, QualifiedId, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const SETUP_ISSUER: &str = "host:package_setup";
+pub const SYMBOLS_FORMAT: &str = "blackaxiom.symbols";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub severity: Severity,
+    /// `runtime` or `editor`.
+    pub source: &'static str,
+    pub path: String,
+    pub message: String,
+}
+
+impl Diagnostic {
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("severity", if self.severity == Severity::Error { "error" } else { "warning" }.into()),
+            ("source", self.source.into()),
+            ("path", self.path.as_str().into()),
+            ("message", self.message.as_str().into()),
+        ])
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Compiled {
+    pub diagnostics: Vec<Diagnostic>,
+    /// Present only when there are no errors and the package reached its initial state on a real world.
+    pub package: Option<WorldPackage>,
+    /// Rule identifiers in the order the runtime evaluates them.
+    pub rule_order: Vec<String>,
+    /// Definitions this package owns, for other tools to import.
+    pub symbols: Value,
+}
+
+impl Compiled {
+    pub fn errors(&self) -> usize {
+        self.diagnostics.iter().filter(|d| d.severity == Severity::Error).count()
+    }
+}
+
+#[derive(Default)]
+struct Diags(Vec<Diagnostic>);
+
+impl Diags {
+    fn push(&mut self, severity: Severity, source: &'static str, path: &str, message: impl Into<String>) {
+        self.0.push(Diagnostic { severity, source, path: path.to_string(), message: message.into() });
+    }
+    fn error(&mut self, path: &str, message: impl Into<String>) {
+        self.push(Severity::Error, "editor", path, message);
+    }
+    fn warn(&mut self, path: &str, message: impl Into<String>) {
+        self.push(Severity::Warning, "editor", path, message);
+    }
+    fn runtime(&mut self, path: &str, message: impl Into<String>) {
+        self.push(Severity::Error, "runtime", path, message);
+    }
+    fn has_errors(&self) -> bool {
+        self.0.iter().any(|d| d.severity == Severity::Error)
+    }
+}
+
+/// What the document defines, for resolving references.
+struct Index<'a> {
+    types: BTreeMap<&'a str, &'a Value>,
+    resources: BTreeSet<&'a str>,
+    rel_kinds: BTreeMap<&'a str, &'a Value>,
+    events: BTreeMap<&'a str, &'a Value>,
+    entities: BTreeMap<&'a str, &'a Value>,
+    accounts: BTreeSet<String>,
+    relationships: BTreeSet<&'a str>,
+}
+
+fn intent(id: &str, ty: &str, p: Value) -> Intent {
+    Intent {
+        operation_id: id.into(),
+        issuer_id: SETUP_ISSUER.into(),
+        actor_ref: None,
+        action_type: ty.into(),
+        schema_version: 1,
+        effective_tick: None,
+        expected_revision: None,
+        execution_epoch: None,
+        parameters: p,
+    }
+}
+
+fn without(v: &Value, keys: &[&str]) -> Value {
+    match v {
+        Value::Map(m) => Value::Map(m.iter().filter(|(k, _)| !keys.contains(&k.as_str())).map(|(k, x)| (k.clone(), x.clone())).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Checks identifiers of a section and returns the definitions by id. Duplicates and malformed ids are errors.
+fn ids<'a>(doc: &'a Value, section: &str, d: &mut Diags) -> BTreeMap<&'a str, &'a Value> {
+    let mut out = BTreeMap::new();
+    for (i, v) in list(doc, section).iter().enumerate() {
+        let id = text(v, "id");
+        let path = format!("{section}/{}", if id.is_empty() { format!("#{i}") } else { id.to_string() });
+        if let Err(e) = QualifiedId::parse(id) {
+            d.error(&path, format!("identifier must look like namespace:name ({})", e.message));
+            continue;
+        }
+        if out.insert(id, v).is_some() {
+            d.error(&path, format!("{id} is defined more than once"));
+        }
+    }
+    out
+}
+
+pub fn compile(doc: &Value) -> Compiled {
+    let mut d = Diags::default();
+    let pkg = doc.get("project").cloned().unwrap_or(Value::Null);
+    let profile_name = text(&pkg, "profile");
+    let profile = DomainProfile::parse(profile_name);
+    if profile.is_none() {
+        d.error("project/profile", format!("unknown domain profile {profile_name:?}"));
+    }
+    let seed = pkg.get("seed").and_then(Value::as_int).filter(|s| *s >= 0);
+    if seed.is_none() {
+        d.error("project/seed", "seed must be a non-negative integer");
+    }
+    let package = match WorldPackage::new(
+        text(&pkg, "id"),
+        text(&pkg, "version"),
+        text(&pkg, "world_id"),
+        seed.unwrap_or(0) as u64,
+        profile.unwrap_or_default(),
+    ) {
+        Ok(p) => Some(p),
+        Err(e) => {
+            d.runtime("project", e.message);
+            None
+        }
+    };
+
+    let types = ids(doc, "entity_types", &mut d);
+    let resources = ids(doc, "resources", &mut d);
+    let rel_kinds = ids(doc, "relationship_kinds", &mut d);
+    let events = ids(doc, "event_types", &mut d);
+    let entities = ids(doc, "entities", &mut d);
+    let relationships = ids(doc, "relationships", &mut d);
+    ids(doc, "rules", &mut d);
+    ids(doc, "checks", &mut d);
+    ids(doc, "scenarios", &mut d);
+    let holding: BTreeSet<&str> =
+        types.iter().filter(|(_, t)| t.get("holds_resources").and_then(Value::as_bool).unwrap_or(false)).map(|(k, _)| *k).collect();
+    let holds = |ty: &str| holding.contains(ty);
+    let accounts: BTreeSet<String> = entities.iter().filter(|(_, e)| holds(text(e, "type"))).map(|(id, _)| account_id(id)).collect();
+    let ix = Index {
+        types,
+        resources: resources.keys().copied().collect(),
+        rel_kinds,
+        events,
+        entities,
+        accounts,
+        relationships: relationships.keys().copied().collect(),
+    };
+
+    check_types(&ix, &mut d);
+    for (id, e) in &ix.events {
+        if schema::event(id).is_some() {
+            d.error(&format!("event_types/{id}"), "this event type belongs to the engine and cannot be redefined");
+        }
+        field_names(e, "fields", "name", &format!("event_types/{id}"), &mut d);
+    }
+    let mut package = package;
+    if let Some(p) = &mut package {
+        for (id, r) in &resources {
+            let def = without(r, &["label", "note"]);
+            match ResourceDef::from_value(&def).and_then(|def| p.content.add_resource_def(def)) {
+                Ok(()) => {}
+                Err(e) => d.runtime(&format!("resources/{id}"), e.message),
+            }
+        }
+    }
+
+    // Initial state, as the setup commands the runtime executes at tick 1.
+    let mut setup: Vec<(Intent, String)> = Vec::new();
+    for e in list(doc, "entities") {
+        let id = text(e, "id");
+        if !ix.entities.contains_key(id) {
+            continue;
+        }
+        let path = format!("entities/{id}");
+        let ty = text(e, "type");
+        let attrs = e.get("attrs").and_then(Value::as_map).cloned().unwrap_or_default();
+        let attrs: BTreeMap<String, Value> = attrs.into_iter().filter(|(_, v)| *v != Value::Null).collect();
+        match ix.types.get(ty) {
+            None => d.error(&format!("{path}/type"), format!("entity type {ty:?} is not defined")),
+            Some(t) => check_attrs(t, &attrs, &path, &mut d),
+        }
+        setup.push((
+            intent(&format!("setup:entity:{id}"), "core:create_entity", Value::map([("id", id.into()), ("type", ty.into()), ("attrs", Value::Map(attrs))])),
+            path.clone(),
+        ));
+        let balances = e.get("balances").and_then(Value::as_map).cloned().unwrap_or_default();
+        let balances: Vec<(String, Value)> = balances.into_iter().filter(|(_, q)| !matches!(q, Value::Null | Value::Int(0))).collect();
+        if holds(ty) {
+            let acct = account_id(id);
+            setup.push((intent(&format!("setup:account:{id}"), "core:create_account", Value::map([("id", acct.as_str().into()), ("owner", id.into())])), path.clone()));
+            for (res, q) in balances {
+                let bpath = format!("{path}/balances/{res}");
+                if !ix.resources.contains(res.as_str()) {
+                    d.error(&bpath, format!("resource {res:?} is not defined"));
+                }
+                match q {
+                    Value::Int(q) if q > 0 => setup.push((
+                        intent(
+                            &format!("setup:balance:{id}:{res}"),
+                            "core:produce",
+                            Value::map([("account", acct.as_str().into()), ("resource", res.as_str().into()), ("quantity", q.into())]),
+                        ),
+                        bpath,
+                    )),
+                    _ => d.error(&bpath, "an opening balance must be a non-negative whole number"),
+                }
+            }
+        } else if !balances.is_empty() {
+            d.error(&format!("{path}/balances"), format!("{ty} does not hold resources, so {id} cannot have opening balances"));
+        }
+    }
+    for r in list(doc, "relationships") {
+        let id = text(r, "id");
+        if !ix.relationships.contains(id) {
+            continue;
+        }
+        let path = format!("relationships/{id}");
+        let (kind, from, to) = (text(r, "kind"), text(r, "from"), text(r, "to"));
+        match ix.rel_kinds.get(kind) {
+            None => d.error(&format!("{path}/kind"), format!("relationship kind {kind:?} is not defined")),
+            Some(k) => {
+                for (end, ent) in [("from", from), ("to", to)] {
+                    match ix.entities.get(ent) {
+                        None => d.error(&format!("{path}/{end}"), format!("entity {ent:?} is not defined")),
+                        Some(e) if text(e, "type") != text(k, end) => d.error(
+                            &format!("{path}/{end}"),
+                            format!("{kind} runs {} → {}, but {ent} is a {}", text(k, "from"), text(k, "to"), text(e, "type")),
+                        ),
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        setup.push((
+            intent(&format!("setup:relationship:{id}"), "core:relate", Value::map([("id", id.into()), ("kind", kind.into()), ("from", from.into()), ("to", to.into())])),
+            path,
+        ));
+    }
+
+    // Rules go through the runtime parser first; reference checks follow on what it accepted.
+    if let Some(p) = &mut package {
+        for r in list(doc, "rules") {
+            let id = text(r, "id");
+            let path = format!("rules/{id}");
+            match p.content.add_rule(&without(r, &["label", "note"])) {
+                Err(e) => d.runtime(&path, e.message),
+                Ok(()) => {
+                    let rule = p.content.rules.iter().find(|x| x.id == id).expect("rule just added");
+                    check_rule(rule, &ix, &path, &mut d);
+                }
+            }
+        }
+    }
+    for c in list(doc, "checks") {
+        let path = format!("checks/{}", text(c, "id"));
+        match Expr::parse(c.get("expr").unwrap_or(&Value::Null)) {
+            Err(e) => d.runtime(&format!("{path}/expr"), e.message),
+            Ok(x) => check_expr(&x, &ExprCtx { fields: None, in_event: false, strict: true }, &ix, &format!("{path}/expr"), &mut d),
+        }
+    }
+    check_scenarios(doc, &ix, profile.unwrap_or_default(), &mut d);
+
+    let rule_order = package.as_ref().map(|p| p.content.rules.iter().map(|r| r.id.clone()).collect()).unwrap_or_default();
+    let mut out_package = None;
+    if let Some(mut p) = package {
+        let paths: BTreeMap<String, String> = setup.iter().map(|(i, path)| (i.operation_id.clone(), path.clone())).collect();
+        p.setup = setup.into_iter().map(|(i, _)| i).collect();
+        if !d.has_errors() {
+            // The initial state is only valid if a real world reaches it.
+            match p.instantiate(false) {
+                Ok(w) => match w.check_invariants() {
+                    Ok(()) => out_package = Some(p),
+                    Err(e) => d.runtime("entities", format!("initial state violates an engine invariant: {}", e.message)),
+                },
+                Err(e) => {
+                    let op = e.details.get("operation_id").and_then(Value::as_str).unwrap_or("");
+                    d.runtime(paths.get(op).map(String::as_str).unwrap_or("entities"), e.message);
+                }
+            }
+        }
+    }
+    let symbols = symbols(doc, out_package.as_ref());
+    Compiled { diagnostics: d.0, package: out_package, rule_order, symbols }
+}
+
+fn field_names(v: &Value, list_key: &str, name_key: &str, path: &str, d: &mut Diags) {
+    let mut seen = BTreeSet::new();
+    for f in list(v, list_key) {
+        let n = text(f, name_key);
+        if n.is_empty() || n.chars().any(char::is_whitespace) {
+            d.error(path, format!("{list_key} need a name without spaces"));
+        } else if !seen.insert(n) {
+            d.error(path, format!("{n} is declared more than once"));
+        }
+    }
+}
+
+fn check_types(ix: &Index, d: &mut Diags) {
+    for (id, t) in &ix.types {
+        let path = format!("entity_types/{id}");
+        field_names(t, "attributes", "key", &path, d);
+        for a in list(t, "attributes") {
+            if !matches!(text(a, "type"), "string" | "int" | "bool") {
+                d.error(&path, format!("attribute {} must be a string, int or bool", text(a, "key")));
+            }
+        }
+    }
+    for (id, k) in &ix.rel_kinds {
+        for end in ["from", "to"] {
+            if !ix.types.contains_key(text(k, end)) {
+                d.error(&format!("relationship_kinds/{id}/{end}"), format!("entity type {:?} is not defined", text(k, end)));
+            }
+        }
+    }
+}
+
+fn check_attrs(ty: &Value, attrs: &BTreeMap<String, Value>, path: &str, d: &mut Diags) {
+    let declared: BTreeMap<&str, &str> = list(ty, "attributes").iter().map(|a| (text(a, "key"), text(a, "type"))).collect();
+    for (k, v) in attrs {
+        let apath = format!("{path}/attrs/{k}");
+        match declared.get(k.as_str()) {
+            // The runtime stores any attribute; the type schema is an authoring contract.
+            None => d.warn(&apath, format!("{} does not declare an attribute {k:?}", text(ty, "id"))),
+            Some(t) => {
+                let ok = matches!((*t, v), ("string", Value::Str(_)) | ("int", Value::Int(_)) | ("bool", Value::Bool(_)));
+                if !ok {
+                    d.error(&apath, format!("{k} must be {}", if *t == "int" { "a whole number" } else if *t == "bool" { "true or false" } else { "text" }));
+                }
+            }
+        }
+    }
+}
+
+struct ExprCtx {
+    /// Payload fields of the triggering event, when its type is known.
+    fields: Option<BTreeSet<String>>,
+    in_event: bool,
+    /// Checks have no event to read identifiers from, so literal references must resolve.
+    strict: bool,
+}
+
+fn literal(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Lit(Value::Str(s)) => Some(s),
+        _ => None,
+    }
+}
+
+fn check_expr(e: &Expr, cx: &ExprCtx, ix: &Index, path: &str, d: &mut Diags) {
+    let unresolved = |d: &mut Diags, what: &str, id: &str| {
+        let msg = format!("{what} {id:?} is not defined in this package");
+        if cx.strict {
+            d.error(path, msg)
+        } else {
+            d.warn(path, msg)
+        }
+    };
+    match e {
+        Expr::Lit(_) | Expr::Rand(..) => {}
+        Expr::EventField(p) => {
+            if !cx.in_event {
+                d.error(path, "an event field can only be read where an event triggers the evaluation");
+            } else if let Some(fields) = &cx.fields {
+                let head = p[0].as_str();
+                if !head.starts_with('$') && !fields.contains(head) {
+                    d.warn(path, format!("the triggering event has no field {head:?}; this reads as unknown"));
+                } else if head.starts_with('$') && !schema::EVENT_METADATA.iter().any(|(n, _)| *n == head) {
+                    d.warn(path, format!("{head} is not event metadata; this reads as unknown"));
+                }
+            }
+        }
+        Expr::Attr(ent, key) => {
+            check_expr(ent, cx, ix, path, d);
+            if let Some(id) = literal(ent) {
+                match ix.entities.get(id) {
+                    None => unresolved(d, "entity", id),
+                    Some(en) => {
+                        let declared = ix.types.get(text(en, "type")).map_or(false, |t| list(t, "attributes").iter().any(|a| text(a, "key") == key));
+                        if !declared {
+                            d.warn(path, format!("{} does not declare an attribute {key:?}; this reads as unknown", text(en, "type")));
+                        }
+                    }
+                }
+            }
+        }
+        Expr::Balance(acct, res) => {
+            check_expr(acct, cx, ix, path, d);
+            // The runtime reads the balance of an undefined resource as 0, so this must be caught here.
+            if !ix.resources.contains(res.as_str()) {
+                d.error(path, format!("resource {res:?} is not defined; the runtime would read its balance as 0"));
+            }
+            if let Some(id) = literal(acct) {
+                if !ix.accounts.contains(id) {
+                    unresolved(d, "account", id);
+                }
+            }
+        }
+        Expr::MapOf(m) => m.values().for_each(|x| check_expr(x, cx, ix, path, d)),
+        Expr::Call(_, args) => args.iter().for_each(|x| check_expr(x, cx, ix, path, d)),
+    }
+}
+
+/// Payload fields of an event type: engine events from the runtime catalog, package events from the document.
+fn event_fields(ty: &str, ix: &Index) -> Option<BTreeSet<String>> {
+    if let Some(e) = schema::event(ty) {
+        return Some(e.fields.iter().map(|(n, _)| n.to_string()).collect());
+    }
+    ix.events.get(ty).map(|e| list(e, "fields").iter().map(|f| text(f, "name").to_string()).collect())
+}
+
+fn check_rule(rule: &Rule, ix: &Index, path: &str, d: &mut Diags) {
+    let fields = match &rule.trigger_kind {
+        RuleTrigger::Event(t) | RuleTrigger::StateTransition { event_type: t } => {
+            let f = event_fields(t, ix);
+            if f.is_none() {
+                d.warn(&format!("{path}/trigger"), format!("no event type {t:?} is declared; this rule only runs if something emits it"));
+            }
+            f
+        }
+        RuleTrigger::Scheduled { .. } => Some(BTreeSet::from(["tick".to_string()])),
+        RuleTrigger::Host(_) => None,
+    };
+    let cx = ExprCtx { fields, in_event: true, strict: false };
+    if let Some(c) = &rule.condition {
+        check_expr(c, &cx, ix, &format!("{path}/condition"), d);
+    }
+    for (i, f) in rule.effects.iter().enumerate() {
+        let epath = format!("{path}/effects/{i}");
+        for x in f.args.values() {
+            check_expr(x, &cx, ix, &epath, d);
+        }
+        // Society commands have no catalog signature; the runtime validates them when the rule fires.
+        let Some(spec) = schema::command(&f.op_type) else { continue };
+        for p in spec.params.iter().filter(|p| p.required) {
+            if !f.args.contains_key(p.name) {
+                d.error(&epath, format!("{} needs {:?}", f.op_type, p.name));
+            }
+        }
+        for (name, x) in &f.args {
+            let Some(p) = spec.params.iter().find(|p| p.name == name) else {
+                d.warn(&epath, format!("{} has no parameter {name:?}", f.op_type));
+                continue;
+            };
+            let Some(lit) = literal(x) else { continue };
+            match p.kind {
+                "resource" if !ix.resources.contains(lit) => d.error(&epath, format!("resource {lit:?} is not defined")),
+                "account" if !ix.accounts.contains(lit) => d.warn(&epath, format!("account {lit:?} is not part of the initial state")),
+                "entity" if !ix.entities.contains_key(lit) => d.warn(&epath, format!("entity {lit:?} is not part of the initial state")),
+                "event_type" if event_fields(lit, ix).is_none() => d.warn(&epath, format!("event type {lit:?} is not declared in this package")),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn check_scenarios(doc: &Value, ix: &Index, profile: DomainProfile, d: &mut Diags) {
+    for s in list(doc, "scenarios") {
+        let spath = format!("scenarios/{}", text(s, "id"));
+        let until = s.get("until").and_then(Value::as_int).unwrap_or(0);
+        if until < 1 {
+            d.error(&spath, "a scenario must run to tick 1 or later");
+        }
+        let mut seen = BTreeSet::new();
+        for st in list(s, "steps") {
+            let sid = text(st, "id");
+            let path = format!("{spath}/steps/{sid}");
+            if sid.is_empty() || !seen.insert(sid) {
+                d.error(&path, "each step needs its own id");
+            }
+            // Tick 1 is where the package's own setup commands run.
+            match st.get("tick").and_then(Value::as_int) {
+                Some(t) if t >= 2 && t <= until => {}
+                Some(t) if t > until => d.error(&path, format!("this step is at tick {t} but the scenario stops at tick {until}")),
+                _ => d.error(&path, "a step runs at tick 2 or later; tick 1 is the initial state"),
+            }
+            if text(st, "kind") == "host_trigger" {
+                if text(st, "name").is_empty() {
+                    d.error(&path, "a host trigger needs a name");
+                }
+                continue;
+            }
+            let cmd = text(st, "command");
+            let params = st.get("params").cloned().unwrap_or(Value::Map(BTreeMap::new()));
+            if edict::domain::is_command(cmd) && !profile.supports_society() {
+                d.warn(&path, format!("profile {} does not activate {cmd}; the runtime will reject it", profile.as_str()));
+            }
+            // A step may be meant to be refused, so unresolved references are warnings, never errors.
+            if let Err(e) = edict::ops::Op::parse(cmd, &params) {
+                d.warn(&path, format!("the runtime will reject this as written: {}", e.message));
+                continue;
+            }
+            let Some(spec) = schema::command(cmd) else { continue };
+            for p in spec.params {
+                let Some(v) = params.get(p.name).and_then(Value::as_str) else { continue };
+                match p.kind {
+                    "resource" if !ix.resources.contains(v) => d.warn(&path, format!("resource {v:?} is not defined")),
+                    "account" if !ix.accounts.contains(v) => d.warn(&path, format!("account {v:?} is not part of the initial state")),
+                    "entity" if !ix.entities.contains_key(v) => d.warn(&path, format!("entity {v:?} is not part of the initial state")),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// The definitions this package owns, each with its identity, kind, owner, version and a content hash.
+fn symbols(doc: &Value, package: Option<&WorldPackage>) -> Value {
+    let pkg = doc.get("project").cloned().unwrap_or(Value::Null);
+    let (owner, version) = (text(&pkg, "id").to_string(), text(&pkg, "version").to_string());
+    let mut out = Vec::new();
+    for (section, kind) in [("entity_types", "entity_type"), ("resources", "resource"), ("relationship_kinds", "relationship_kind"), ("event_types", "event_type")] {
+        for def in list(doc, section) {
+            let definition = without(def, &["id", "note"]);
+            out.push(Value::map([
+                ("id", text(def, "id").into()),
+                ("kind", kind.into()),
+                ("owner", owner.as_str().into()),
+                ("version", version.as_str().into()),
+                ("hash", json::hash(&without(def, &["label", "note"])).into()),
+                ("definition", definition),
+            ]));
+        }
+    }
+    Value::map([
+        ("format", SYMBOLS_FORMAT.into()),
+        ("format_version", 1.into()),
+        ("package_id", owner.as_str().into()),
+        ("version", version.as_str().into()),
+        ("package_hash", package.map_or(Value::Null, |p| p.package_hash().into())),
+        ("symbols", Value::List(out)),
+    ])
+}

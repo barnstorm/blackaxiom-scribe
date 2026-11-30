@@ -54,22 +54,7 @@ fn run() -> Result<(), (i32, String)> {
             println!("{{\"target\":\"{}\",\"classification\":\"{:?}\",\"states\":{}}}", rep.target_node, rep.classification, rep.states_explored);
             Ok(())
         }
-        "studio" => {
-            let port: u16 = args
-                .iter()
-                .position(|a| a == "--port")
-                .and_then(|i| args.get(i + 1))
-                .and_then(|p| p.parse().ok())
-                .unwrap_or(7878);
-            let tmpl = args
-                .iter()
-                .position(|a| a == "--template")
-                .and_then(|i| args.get(i + 1))
-                .map(String::as_str)
-                .unwrap_or("settlement");
-            scribe::studio::serve(port, tmpl).map_err(|e| (3, e))?;
-            Ok(())
-        }
+        "studio" => Err((2, "the studio is now `scribe studio <project-dir> [--template NAME] [--port N]`".into())),
         _ => {
             println!("usage: cng studio [--port 7878] [--template settlement] | validate | compile | inspect | diff | analyze");
             Ok(())

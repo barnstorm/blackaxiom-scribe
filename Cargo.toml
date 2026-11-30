@@ -8,10 +8,17 @@ description = "SCRIBE: Conditional Narrative Graph Authoring Studio (authoring c
 name = "scribe"
 
 [[bin]]
+name = "scribe"
+path = "src/bin/scribe.rs"
+
+[[bin]]
 name = "cng"
 path = "src/bin/cng.rs"
 
 [dependencies]
 blackaxiom-nexus = { path = "../blackaxiom-nexus" }
 blackaxiom-omen = { path = "../blackaxiom-omen" }
+blackaxiom-edict = { path = "../blackaxiom-edict" }
+blackaxiom-animus = { path = "../blackaxiom-animus" }
+blackaxiom-oracle = { path = "../blackaxiom-oracle" }
 sha2 = "0.10"

@@ -1,0 +1,174 @@
+//! scribe new <dir> [--template NAME]     create a project
+//! scribe validate <dir>                         compile and list diagnostics
+//! scribe run <dir> [id] [--json]                 run world scenarios (EDICT), narrative trials (OMEN), actor runs (ANIMUS)
+//! scribe export <dir>                           write each used module's package and the symbol table to dist/
+//! scribe studio <dir> [--port N] [--template T] open the local web studio (creates the project if absent)
+//! scribe catalog                                print the EDICT command and event catalog
+
+use scribe::workspace::{list, pretty, text, Project, PROJECT_FILE};
+use scribe::world::Severity;
+use nexus::Value;
+use std::path::Path;
+
+fn arg(args: &[String], name: &str) -> Option<String> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
+}
+
+fn print_diagnostics(diagnostics: &[scribe::world::Diagnostic]) {
+    for d in diagnostics {
+        let sev = if d.severity == Severity::Error { "error" } else { "warning" };
+        println!("{sev} [{}] {}: {}", d.source, d.path, d.message);
+    }
+}
+
+fn run() -> Result<bool, String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = args.first().map(String::as_str).unwrap_or("");
+    let dir = || args.get(1).filter(|a| !a.starts_with("--")).map(|s| Path::new(s).to_path_buf()).ok_or("missing project directory");
+    match cmd {
+        "new" => {
+            let p = Project::create(&dir()?, &arg(&args, "--template").unwrap_or_else(|| "stock".into()))?;
+            println!("created {}", p.dir.join(PROJECT_FILE).display());
+            Ok(true)
+        }
+        "validate" => {
+            let p = Project::load(&dir()?)?;
+            let b = scribe::build(&p.doc);
+            print_diagnostics(&b.diagnostics());
+            if let Some(pkg) = b.world.as_ref().and_then(|w| w.package.as_ref()) {
+                println!("world valid, package {}", pkg.package_hash());
+            }
+            if let Some(pkg) = b.narrative.as_ref().and_then(|n| n.package.as_ref()) {
+                println!("narrative valid, package {}", pkg.package_hash);
+            }
+            if let Some(pkg) = b.actors.as_ref().and_then(|a| a.package.as_ref()) {
+                println!("actors valid, package {}", pkg.package_hash());
+            }
+            if b.errors() > 0 {
+                println!("{} error(s)", b.errors());
+            }
+            Ok(b.errors() == 0)
+        }
+        "run" => {
+            let p = Project::load(&dir()?)?;
+            let b = scribe::build(&p.doc);
+            if b.errors() > 0 {
+                print_diagnostics(&b.diagnostics());
+                return Err(format!("{} error(s) must be fixed before a run", b.errors()));
+            }
+            let wanted = args.get(2).filter(|a| !a.starts_with("--"));
+            let json = args.iter().any(|a| a == "--json");
+            let world_pkg = b.world.as_ref().and_then(|w| w.package.as_ref());
+            let mut all = true;
+            let mut ran = 0;
+            for s in list(&p.doc, "scenarios").iter().filter(|s| wanted.map_or(true, |w| text(s, "id") == w)) {
+                let Some(pkg) = world_pkg else { break };
+                ran += 1;
+                let report = scribe::world::run::run(pkg, &p.doc, s)?;
+                let ok = report.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                all &= ok;
+                if json {
+                    print!("{}", pretty(&report));
+                    continue;
+                }
+                println!("{} {} ({})", if ok { "PASS" } else { "FAIL" }, text(s, "id"), text(s, "label"));
+                for t in list(&report, "ticks") {
+                    for c in list(t, "commands") {
+                        let met = c.get("expect_met").and_then(Value::as_bool).unwrap_or(true);
+                        let why = if text(c, "message").is_empty() { String::new() } else { format!(" - {} {}", text(c, "code"), text(c, "message")) };
+                        println!("  tick {} {} {}{why}{}", t.get("tick").and_then(Value::as_int).unwrap_or(0), text(c, "step_id"), text(c, "status"), if met { "" } else { "  (not as expected)" });
+                    }
+                    for r in list(t, "rules").iter().filter(|r| text(r, "outcome") != "condition_false") {
+                        println!("    rule {} {} on {} {}", text(r, "rule_id"), text(r, "outcome"), text(r, "trigger_type"), text(r, "message"));
+                    }
+                    for c in list(t, "checks").iter().filter(|c| text(c, "result") != "pass") {
+                        println!("    check {} {} {}", text(c, "id"), text(c, "result"), text(c, "message"));
+                    }
+                }
+            }
+            for t in list(&p.doc, "trials").iter().filter(|t| wanted.map_or(true, |w| text(t, "id") == w)) {
+                let Some(pkg) = b.narrative.as_ref().and_then(|n| n.package.as_ref()) else { break };
+                ran += 1;
+                let report = scribe::narrative::run(pkg, &p.doc, t, world_pkg)?;
+                if json {
+                    print!("{}", pretty(&report));
+                    continue;
+                }
+                let summary = report.get("summary").cloned().unwrap_or(Value::Null);
+                println!("TRIAL {} ({}): graph {}", text(t, "id"), text(t, "label"), text(&summary, "instance_status"));
+                for tick in list(&report, "ticks") {
+                    for o in list(tick, "occurred") {
+                        println!("  tick {} {} {} {}", tick.get("tick").and_then(Value::as_int).unwrap_or(0), text(o, "node"), text(o, "status"), text(o, "outcome"));
+                    }
+                }
+            }
+            for r in list(&p.doc, "actor_runs").iter().filter(|r| wanted.map_or(true, |w| text(r, "id") == w)) {
+                let Some(pkg) = b.actors.as_ref().and_then(|a| a.package.as_ref()) else { break };
+                ran += 1;
+                let report = scribe::actors::run(pkg, &p.doc, r, world_pkg)?;
+                if json {
+                    print!("{}", pretty(&report));
+                    continue;
+                }
+                println!("ACTORS {} ({})", text(r, "id"), text(r, "label"));
+                for tick in list(&report, "ticks") {
+                    let n = tick.get("tick").and_then(Value::as_int).unwrap_or(0);
+                    for a in list(tick, "actors") {
+                        for e in list(a, "events") {
+                            let detail = match text(e, "kind") {
+                                "goal" => format!("goal {}", text(e, "goal")),
+                                "plan" => format!("plan {}", list(e, "steps").iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" > ")),
+                                kind => format!("{kind} {} {}", text(e, "action"), text(e, "reason")),
+                            };
+                            println!("  tick {n} {} {detail}", text(a, "id"));
+                        }
+                    }
+                    for w in list(tick, "world") {
+                        println!("    world {} {} {}", text(w, "command"), text(w, "status"), text(w, "message"));
+                    }
+                }
+            }
+            if ran == 0 {
+                return Err("no matching scenario, trial or actors run".into());
+            }
+            Ok(all)
+        }
+        "export" => {
+            let p = Project::load(&dir()?)?;
+            for f in scribe::export(&p.dir, &p.doc)? {
+                println!("wrote {}", f.display());
+            }
+            Ok(true)
+        }
+        "studio" => {
+            let d = dir()?;
+            let project = if d.join(PROJECT_FILE).exists() {
+                Project::load(&d)?
+            } else {
+                Project::create(&d, &arg(&args, "--template").unwrap_or_else(|| "stock".into()))?
+            };
+            let port = arg(&args, "--port").and_then(|p| p.parse().ok()).unwrap_or(7879);
+            scribe::studio::serve(port, project, arg(&args, "--ui"))?;
+            Ok(true)
+        }
+        "catalog" => {
+            print!("{}", pretty(&edict::schema::catalog()));
+            Ok(true)
+        }
+        _ => {
+            println!("usage: scribe new|validate|run|export|studio <dir> ...  |  scribe catalog");
+            Ok(false)
+        }
+    }
+}
+
+fn main() {
+    match run() {
+        Ok(true) => {}
+        Ok(false) => std::process::exit(1),
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    }
+}

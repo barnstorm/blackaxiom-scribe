@@ -1,339 +1,262 @@
-//! Local HTTP Studio server for SCRIBE (`cng studio`) — multi-workspace Option A UI
-//! backed directly by `AuthoringProject`, `Compiler`, `OmenDomain`, and `DebugAdapter`.
+//! Local web studio (`scribe studio <dir>`): a small HTTP server over one project directory.
+//!
+//! The browser edits the project document; every change is posted here, compiled against the engine runtimes,
+//! written to disk, and pushed onto an undo stack. Every view works on the same document, so a definition
+//! made in one view is immediately available in the others. Runs execute on fresh runtime instances.
 
-use crate::analysis::DebugAdapter;
-use crate::compiler::{Compiler, SchemaRegistry};
-use crate::project::AuthoringProject;
-use crate::templates;
+use crate::workspace::{list, text, Project, PROJECT_FORMAT, TEMPLATES};
+use crate::{build, Build};
 use nexus::{json, Value};
-use omen::domain::{DomainConfig, OmenDomain};
-use omen::provider::{ReferenceNarrativeWorld, WorldView};
-use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const STUDIO_HTML: &str = include_str!("studio_ui.html");
+const UNDO_LIMIT: usize = 200;
 
 pub struct StudioState {
-    pub project: AuthoringProject,
-    pub registry: SchemaRegistry,
+    pub project: Project,
+    built: Build,
+    undo: Vec<Value>,
+    redo: Vec<Value>,
+}
+
+fn err(message: impl Into<String>) -> (u16, Value) {
+    (400, Value::map([("error", message.into().as_str().into())]))
 }
 
 impl StudioState {
-    pub fn new(template_name: &str) -> Self {
-        let project = templates::by_name(template_name).unwrap_or_else(templates::settlement_project);
-        let mut registry = SchemaRegistry::reference_default();
-        registry.event_types.insert("sim:food_shortage".into());
-        registry.event_types.insert("resource.produced".into());
-        registry.event_types.insert("resource.transferred".into());
-        StudioState { project, registry }
+    pub fn new(project: Project) -> Self {
+        let built = build(&project.doc);
+        StudioState { project, built, undo: Vec::new(), redo: Vec::new() }
     }
 
     pub fn state_json(&self) -> Value {
-        let comp = Compiler::compile(&self.project, &self.registry);
-        let pkg_hash = comp.package.as_ref().map_or(Value::Null, |p| p.package_hash.as_str().into());
-        let diags: Vec<Value> = comp
-            .diagnostics
-            .iter()
-            .map(|d| {
-                Value::map([
-                    ("severity", d.severity.as_str().into()),
-                    ("code", d.code.as_str().into()),
-                    ("definition_id", d.definition_id.as_str().into()),
-                    ("message", d.message.as_str().into()),
-                ])
-            })
-            .collect();
-        let graphs: BTreeMap<String, Value> = self
-            .project
-            .documents
-            .iter()
-            .filter(|(_, d)| d.kind == "graph")
-            .map(|(k, d)| (k.clone(), d.body.clone()))
-            .collect();
-        let layout: BTreeMap<String, Value> = self
-            .project
-            .layout
-            .node_positions
-            .iter()
-            .map(|(k, (x, y))| (k.clone(), Value::List(vec![(*x).into(), (*y).into()])))
-            .collect();
-        let symbols = Value::map([
-            ("capabilities", Value::List(self.registry.capabilities.iter().map(|s| s.as_str().into()).collect())),
-            ("resources", Value::List(self.registry.resource_types.iter().map(|s| s.as_str().into()).collect())),
-            ("events", Value::List(self.registry.event_types.iter().map(|s| s.as_str().into()).collect())),
-            ("entities", Value::List(self.registry.entity_types.iter().map(|s| s.as_str().into()).collect())),
-        ]);
+        let world = self.built.world.as_ref();
+        let narrative = self.built.narrative.as_ref();
+        let actors = self.built.actors.as_ref();
         Value::map([
-            ("semantic_hash", self.project.semantic_hash().as_str().into()),
-            ("package_hash", pkg_hash),
-            ("diagnostics", Value::List(diags)),
-            ("graphs", Value::Map(graphs)),
-            ("layout", Value::Map(layout)),
-            ("symbols", symbols),
+            ("dir", self.project.dir.display().to_string().as_str().into()),
+            ("doc", self.project.doc.clone()),
+            ("layout", self.project.layout.clone()),
+            ("diagnostics", Value::List(self.built.diagnostics().iter().map(|d| d.to_value()).collect())),
+            ("package_hash", world.and_then(|w| w.package.as_ref()).map_or(Value::Null, |p| p.package_hash().into())),
+            ("narrative_hash", narrative.and_then(|n| n.package.as_ref()).map_or(Value::Null, |p| p.package_hash.as_str().into())),
+            ("actors_hash", actors.and_then(|a| a.package.as_ref()).map_or(Value::Null, |p| p.package_hash().into())),
+            ("rule_order", Value::List(world.iter().flat_map(|w| w.rule_order.iter()).map(|s| s.as_str().into()).collect())),
+            ("symbols", crate::symbols::index(&self.project.doc)),
+            ("catalog", edict::schema::catalog()),
+            ("can_undo", (!self.undo.is_empty()).into()),
+            ("can_redo", (!self.redo.is_empty()).into()),
+            ("templates", Value::List(TEMPLATES.iter().map(|t| Value::from(*t)).collect())),
         ])
     }
 
-    pub fn handle_api(&mut self, method: &str, path: &str, body: &str) -> Value {
-        let req = if body.trim().is_empty() { Value::map([]) } else { json::parse(body).unwrap_or_else(|_| Value::map([])) };
+    fn set_doc(&mut self, doc: Value) -> Result<(), String> {
+        self.project.doc = doc;
+        self.built = build(&self.project.doc);
+        self.project.save_doc()
+    }
+
+    fn find(&self, req: &Value, inline: &str, id_key: &str, section: &str) -> Result<Value, String> {
+        if let Some(v) = req.get(inline) {
+            return Ok(v.clone());
+        }
+        let id = req.get(id_key).and_then(Value::as_str).unwrap_or("");
+        list(&self.project.doc, section).iter().find(|s| text(s, "id") == id).cloned().ok_or_else(|| format!("no {inline} {id:?}"))
+    }
+
+    pub fn handle(&mut self, method: &str, path: &str, body: &str) -> (u16, Value) {
+        let req = if body.trim().is_empty() {
+            Value::map([])
+        } else {
+            match json::parse(body) {
+                Ok(v) => v,
+                Err(e) => return err(format!("request is not valid JSON: {}", e.message)),
+            }
+        };
         match (method, path) {
-            ("GET", "/api/state") => self.state_json(),
-            ("POST", "/api/load_template") => {
-                let name = req.get("name").and_then(Value::as_str).unwrap_or("settlement");
-                if let Some(p) = templates::by_name(name) {
-                    self.project = p;
+            ("GET", "/api/state") => (200, self.state_json()),
+            ("POST", "/api/doc") => {
+                let Some(doc) = req.get("doc").filter(|d| d.get("format").and_then(Value::as_str) == Some(PROJECT_FORMAT)) else {
+                    return err("doc must be a SCRIBE project document");
+                };
+                if *doc != self.project.doc {
+                    self.undo.push(self.project.doc.clone());
+                    if self.undo.len() > UNDO_LIMIT {
+                        self.undo.remove(0);
+                    }
+                    self.redo.clear();
+                    if let Err(e) = self.set_doc(doc.clone()) {
+                        return err(e);
+                    }
                 }
-                self.state_json()
+                (200, self.state_json())
+            }
+            ("POST", "/api/undo") | ("POST", "/api/redo") => {
+                let (from, to) = if path == "/api/undo" { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
+                if let Some(prev) = from.pop() {
+                    to.push(self.project.doc.clone());
+                    if let Err(e) = self.set_doc(prev) {
+                        return err(e);
+                    }
+                }
+                (200, self.state_json())
             }
             ("POST", "/api/layout") => {
-                if let (Some(nid), Some(x), Some(y)) = (
-                    req.get("node_id").and_then(Value::as_str),
-                    req.get("x").and_then(Value::as_int),
-                    req.get("y").and_then(Value::as_int),
-                ) {
-                    self.project.layout.move_node(nid, x, y);
-                }
-                self.state_json()
-            }
-            ("POST", "/api/add_node") => {
-                let gid = req.get("graph_id").and_then(Value::as_str).unwrap_or("");
-                let nid = req.get("node_id").and_then(Value::as_str).unwrap_or("");
-                if let Some(mut doc) = self.project.documents.get(gid).cloned() {
-                    if let Value::Map(gm) = &mut doc.body {
-                        let nodes = gm.entry("nodes".to_string()).or_insert_with(|| Value::List(vec![]));
-                        if let Value::List(list) = nodes {
-                            if !list.iter().any(|n| n.get("id").and_then(Value::as_str) == Some(nid)) {
-                                list.push(Value::map([
-                                    ("id", nid.into()),
-                                    ("kind", "narrative".into()),
-                                    ("policy", "hybrid".into()),
-                                    ("priority", 20.into()),
-                                    ("eligibility", Value::map([("op", "lit".into()), ("value", "true".into())])),
-                                    ("outcomes", Value::List(vec![Value::map([("id", "done".into()), ("order", 1.into())])])),
-                                ]));
-                            }
-                        }
-                    }
-                    doc.revision += 1;
-                    let mut updates = BTreeMap::new();
-                    updates.insert(gid.to_string(), Some(doc));
-                    let _ = self.project.apply_edit(&format!("add_node:{nid}"), updates);
-                }
-                self.state_json()
-            }
-            ("POST", "/api/add_edge") => {
-                let gid = req.get("graph_id").and_then(Value::as_str).unwrap_or("");
-                let src = req.get("source").and_then(Value::as_str).unwrap_or("");
-                let dst = req.get("target").and_then(Value::as_str).unwrap_or("");
-                let kind = req.get("kind").and_then(Value::as_str).unwrap_or("requires");
-                if !src.is_empty() && !dst.is_empty() && src != dst {
-                    if let Some(mut doc) = self.project.documents.get(gid).cloned() {
-                        if let Value::Map(gm) = &mut doc.body {
-                            let edges = gm.entry("edges".to_string()).or_insert_with(|| Value::List(vec![]));
-                            if let Value::List(list) = edges {
-                                let eid = format!("e:{src}->{dst}:{kind}");
-                                list.push(Value::map([
-                                    ("id", eid.as_str().into()),
-                                    ("source", src.into()),
-                                    ("target", dst.into()),
-                                    ("kind", kind.into()),
-                                ]));
-                            }
-                        }
-                        doc.revision += 1;
-                        let mut updates = BTreeMap::new();
-                        updates.insert(gid.to_string(), Some(doc));
-                        let _ = self.project.apply_edit(&format!("add_edge:{src}:{dst}"), updates);
-                    }
-                }
-                self.state_json()
-            }
-            ("POST", "/api/edit_node") => {
-                let gid = req.get("graph_id").and_then(Value::as_str).unwrap_or("");
-                let nid = req.get("node_id").and_then(Value::as_str).unwrap_or("");
-                if let Some(mut doc) = self.project.documents.get(gid).cloned() {
-                    if let Value::Map(gm) = &mut doc.body {
-                        if let Some(Value::List(nodes)) = gm.get_mut("nodes") {
-                            for n in nodes.iter_mut() {
-                                if n.get("id").and_then(Value::as_str) == Some(nid) {
-                                    if let Value::Map(nm) = n {
-                                        if let Some(k) = req.get("kind") { nm.insert("kind".into(), k.clone()); }
-                                        if let Some(p) = req.get("policy") { nm.insert("policy".into(), p.clone()); }
-                                        if let Some(pr) = req.get("priority") { nm.insert("priority".into(), pr.clone()); }
-                                        if let Some(el) = req.get("eligibility") { nm.insert("eligibility".into(), el.clone()); }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    doc.revision += 1;
-                    let mut updates = BTreeMap::new();
-                    updates.insert(gid.to_string(), Some(doc));
-                    let _ = self.project.apply_edit(&format!("edit:{nid}"), updates);
-                }
-                self.state_json()
-            }
-            ("POST", "/api/undo") => {
-                let _ = self.project.undo();
-                self.state_json()
-            }
-            ("POST", "/api/redo") => {
-                let _ = self.project.redo();
-                self.state_json()
-            }
-            ("POST", "/api/symbols") => {
-                if let Some(ev) = req.get("event_type").and_then(Value::as_str) {
-                    self.registry.event_types.insert(ev.into());
-                }
-                if let Some(r) = req.get("resource_type").and_then(Value::as_str) {
-                    self.registry.resource_types.insert(r.into());
-                }
-                if let Some(c) = req.get("capability").and_then(Value::as_str) {
-                    self.registry.capabilities.insert(c.into());
-                }
-                if let Some(e) = req.get("entity_type").and_then(Value::as_str) {
-                    self.registry.entity_types.insert(e.into());
-                }
-                self.state_json()
-            }
-            ("POST", "/api/compile") => {
-                let comp = Compiler::compile(&self.project, &self.registry);
-                match comp.package {
-                    Some(pkg) => {
-                        let bytes = pkg.encode_binary();
-                        let out_path = req.get("out_path").and_then(Value::as_str).unwrap_or("out.cngb");
-                        if let Some(parent) = std::path::Path::new(out_path).parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        match std::fs::write(out_path, &bytes) {
-                            Ok(()) => Value::map([
-                                ("ok", true.into()),
-                                ("package_hash", pkg.package_hash.as_str().into()),
-                                ("bytes", (bytes.len() as i64).into()),
-                                ("out_path", out_path.into()),
-                            ]),
-                            Err(e) => Value::map([("ok", false.into()), ("error", e.to_string().as_str().into())]),
-                        }
-                    }
-                    None => Value::map([("ok", false.into()), ("error", "validation failed".into())]),
-                }
-            }
-            ("POST", "/api/explain") => {
-                let gid = req.get("graph_id").and_then(Value::as_str).unwrap_or("");
-                let nid = req.get("node_id").and_then(Value::as_str).unwrap_or("");
-                let trust = req.get("trust").and_then(Value::as_int).unwrap_or(550);
-                let ev_type = req.get("event_type").and_then(Value::as_str).unwrap_or("");
-                let Some(pkg) = Compiler::compile(&self.project, &self.registry).package else {
-                    return Value::map([("error", "compile failed".into())]);
+                // Layout is not semantic: it is saved beside the document and never compiled or undone.
+                let Some(layout) = req.get("layout").filter(|l| l.as_map().is_some()) else {
+                    return err("layout must be an object");
                 };
-                let Ok(pack) = pkg.lower_to_omen() else {
-                    return Value::map([("error", "lower failed".into())]);
-                };
-                let mut world = ReferenceNarrativeWorld::new("preview");
-                world.add_entity("person:1", "individual", true);
-                world.add_entity("person:2", "individual", true);
-                world.set_relationship("person:1", "person:2", "trust", trust);
-                if !ev_type.is_empty() {
-                    world.emit_event(ev_type, Value::map([]));
-                }
-                let Ok(mut dom) = OmenDomain::create_domain(DomainConfig::new("prev", "preview", 1), pack, &world.capabilities()) else {
-                    return Value::map([("error", "domain init failed".into())]);
-                };
-                let Ok(iid) = dom.instantiate_graph(gid, BTreeMap::new(), "p:1") else {
-                    return Value::map([("error", "instantiate failed".into())]);
-                };
-                if !ev_type.is_empty() {
-                    let _ = dom.process_epoch(&world, 0);
-                    dom.instances.get_mut(&iid).unwrap().seen_event_types.insert(ev_type.into());
-                }
-                match DebugAdapter::explain_candidate(&dom, &iid, nid, &world) {
-                    Ok(ex) => Value::map([
-                        ("node_id", ex.node_id.as_str().into()),
-                        ("status", format!("{:?}", ex.status).to_lowercase().as_str().into()),
-                        ("reason", ex.reason.as_str().into()),
-                        (
-                            "leaves",
-                            Value::List(
-                                ex.eval
-                                    .leaves
-                                    .into_iter()
-                                    .map(|l| Value::map([("predicate", l.predicate.as_str().into()), ("value", l.value.as_str().into()), ("reason", l.reason.as_str().into())]))
-                                    .collect(),
-                            ),
-                        ),
-                    ]),
-                    Err(e) => Value::map([("error", e.message.as_str().into())]),
+                self.project.layout = layout.clone();
+                match self.project.save_layout() {
+                    Ok(()) => (200, Value::map([("ok", true.into())])),
+                    Err(e) => err(e),
                 }
             }
-            ("POST", "/api/analyze") => {
-                let gid = req.get("graph_id").and_then(Value::as_str).unwrap_or("");
-                let target = req.get("target_node").and_then(Value::as_str).unwrap_or("");
-                let Some(pkg) = Compiler::compile(&self.project, &self.registry).package else {
-                    return Value::map([("error", "compile failed".into())]);
+            ("POST", "/api/run") => {
+                let Some(world) = &self.built.world else { return err("this project does not use the world module") };
+                let Some(package) = &world.package else {
+                    return err(format!("Fix {} error(s) before running: the world does not compile.", world.errors()));
                 };
-                match DebugAdapter::analyze_reachability(&pkg, gid, target, 1000) {
-                    Ok(rep) => Value::map([
-                        ("target_node", rep.target_node.as_str().into()),
-                        ("classification", format!("{:?}", rep.classification).as_str().into()),
-                        ("states_explored", (rep.states_explored as i64).into()),
-                        ("witness_path", Value::List(rep.witness_path.into_iter().map(Value::from).collect())),
-                    ]),
-                    Err(e) => Value::map([("error", e.message.as_str().into())]),
+                let scenario = match self.find(&req, "scenario", "scenario_id", "scenarios") {
+                    Ok(s) => s,
+                    Err(e) => return err(e),
+                };
+                match crate::world::run::run(package, &self.project.doc, &scenario) {
+                    Ok(report) => (200, report),
+                    Err(e) => err(e),
                 }
             }
-            _ => Value::map([("error", "not found".into())]),
+            ("POST", "/api/trial") => {
+                let Some(narrative) = &self.built.narrative else { return err("this project does not use the narrative module") };
+                let Some(package) = &narrative.package else {
+                    return err(format!("Fix {} error(s) before running: the narrative does not compile.", narrative.errors()));
+                };
+                let trial = match self.find(&req, "trial", "trial_id", "trials") {
+                    Ok(t) => t,
+                    Err(e) => return err(e),
+                };
+                let world_package = self.built.world.as_ref().and_then(|w| w.package.as_ref());
+                match crate::narrative::run(package, &self.project.doc, &trial, world_package) {
+                    Ok(report) => (200, report),
+                    Err(e) => err(e),
+                }
+            }
+            ("POST", "/api/actors_run") => {
+                let Some(actors) = &self.built.actors else { return err("this project does not use the actors module") };
+                let Some(package) = &actors.package else {
+                    return err(format!("Fix {} error(s) before running: the actors do not compile.", actors.errors()));
+                };
+                let run = match self.find(&req, "run", "run_id", "actor_runs") {
+                    Ok(r) => r,
+                    Err(e) => return err(e),
+                };
+                let world_package = self.built.world.as_ref().and_then(|w| w.package.as_ref());
+                match crate::actors::run(package, &self.project.doc, &run, world_package) {
+                    Ok(report) => (200, report),
+                    Err(e) => err(e),
+                }
+            }
+            ("POST", "/api/reach") => {
+                let Some(package) = self.built.narrative.as_ref().and_then(|n| n.package.as_ref()) else {
+                    return err("the narrative does not compile");
+                };
+                let (graph, node) = (text(&req, "graph_id"), text(&req, "node_id"));
+                match crate::DebugAdapter::analyze_reachability(package, graph, node, 2000) {
+                    Ok(r) => (
+                        200,
+                        Value::map([
+                            ("node", r.target_node.as_str().into()),
+                            ("classification", format!("{:?}", r.classification).as_str().into()),
+                            ("witness_path", Value::List(r.witness_path.iter().map(|s| s.as_str().into()).collect())),
+                            ("states_explored", (r.states_explored as i64).into()),
+                        ]),
+                    ),
+                    Err(e) => err(e.message),
+                }
+            }
+            ("POST", "/api/export") => match crate::export(&self.project.dir, &self.project.doc) {
+                Ok(files) => (
+                    200,
+                    Value::map([("ok", true.into()), ("files", Value::List(files.iter().map(|f| f.display().to_string().as_str().into()).collect()))]),
+                ),
+                Err(e) => err(e),
+            },
+            _ => (404, Value::map([("error", "not found".into())])),
         }
     }
 }
 
-/// Runs the local SCRIBE Studio HTTP server on `127.0.0.1:<port>`.
-pub fn serve(port: u16, template_name: &str) -> std::result::Result<(), String> {
+fn respond(stream: &mut TcpStream, status: u16, ctype: &str, payload: &str) {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        _ => "Not Found",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(payload.as_bytes());
+    let _ = stream.flush();
+}
+
+fn handle_connection(mut stream: TcpStream, state: &Mutex<StudioState>, ui_path: Option<&str>) {
+    // Browsers open idle connections; a read timeout keeps one from tying up its thread.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let Ok(clone) = stream.try_clone() else { return };
+    let mut reader = BufReader::new(clone);
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).is_err() {
+        return;
+    }
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return;
+    }
+    let (method, path) = (parts[0], parts[1].split('?').next().unwrap_or(""));
+    let mut content_len = 0usize;
+    loop {
+        let mut h = String::new();
+        if reader.read_line(&mut h).is_err() || h.trim().is_empty() {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    if content_len > 16 * 1024 * 1024 {
+        return respond(&mut stream, 400, "text/plain", "request too large");
+    }
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 && reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    if method == "GET" && (path == "/" || path == "/index.html") {
+        let html = ui_path.and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_else(|| STUDIO_HTML.to_string());
+        return respond(&mut stream, 200, "text/html; charset=utf-8", &html);
+    }
+    let (status, value) = match state.lock() {
+        Ok(mut s) => s.handle(method, path, &String::from_utf8_lossy(&body)),
+        Err(_) => (400, Value::map([("error", "studio state is unavailable after an internal error; restart the studio".into())])),
+    };
+    respond(&mut stream, status, "application/json; charset=utf-8", &json::encode(&value));
+}
+
+/// Serves the studio on `127.0.0.1:<port>`. `ui_path` serves the page from a file instead of the built-in copy.
+pub fn serve(port: u16, project: Project, ui_path: Option<String>) -> Result<(), String> {
     let addr = format!("127.0.0.1:{port}");
     let listener = TcpListener::bind(&addr).map_err(|e| format!("bind {addr}: {e}"))?;
-    println!("BlackAxiom SCRIBE Studio running at http://{addr} (template: {template_name})");
-    let mut state = StudioState::new(template_name);
-
-    for stream in listener.incoming() {
-        let Ok(mut stream) = stream else { continue };
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut req_line = String::new();
-        if reader.read_line(&mut req_line).is_err() || req_line.is_empty() {
-            continue;
-        }
-        let parts: Vec<&str> = req_line.split_whitespace().collect();
-        if parts.len() < 2 {
-            continue;
-        }
-        let (method, path) = (parts[0], parts[1]);
-        let mut content_len = 0usize;
-        loop {
-            let mut h = String::new();
-            if reader.read_line(&mut h).is_err() || h.trim().is_empty() {
-                break;
-            }
-            if let Some((k, v)) = h.split_once(':') {
-                if k.eq_ignore_ascii_case("content-length") {
-                    content_len = v.trim().parse().unwrap_or(0);
-                }
-            }
-        }
-        let mut body_bytes = vec![0u8; content_len.min(1_048_576)];
-        if content_len > 0 {
-            let _ = reader.read_exact(&mut body_bytes);
-        }
-        let body = String::from_utf8_lossy(&body_bytes);
-
-        let (ctype, payload) = if method == "GET" && (path == "/" || path == "/index.html") {
-            ("text/html; charset=utf-8", STUDIO_HTML.to_string())
-        } else {
-            ("application/json; charset=utf-8", json::encode(&state.handle_api(method, path, &body)))
-        };
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-            payload.len()
-        );
-        let _ = stream.write_all(resp.as_bytes());
-        let _ = stream.flush();
+    println!("SCRIBE studio at http://{addr}  (project: {})", project.dir.display());
+    let state = Arc::new(Mutex::new(StudioState::new(project)));
+    for stream in listener.incoming().flatten() {
+        let (state, ui) = (Arc::clone(&state), ui_path.clone());
+        std::thread::spawn(move || handle_connection(stream, &state, ui.as_deref()));
     }
     Ok(())
 }
