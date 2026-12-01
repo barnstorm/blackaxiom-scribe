@@ -8,6 +8,7 @@
 //! - `run:brawl`: only those present know of an event; a bystander who saw it becomes an actor; the event reads as
 //!   news; the narrative and the world's setup each keep someone they need (G6, G7, G8).
 //! - `run:fade`: a belief fades at its authored rate (G4).
+//! - `run:rumour`: a witness tells someone who was not there, over a channel, and the one told believes it (G6).
 //! - `run:embodied`: a host watches one actor and plays another, gives it back, and a save in the middle loads to
 //!   the same state (G1).
 //! - `calibration:work`: the simulated outcomes of an action against the outcomes recorded in play (G5).
@@ -269,4 +270,27 @@ fn the_studio_runs_living_runs_and_calibrations_and_reports_mistakes_by_path() {
     let state = studio.state_json();
     assert!(diagnostics(&state).contains(&("warning".to_string(), "collectives/collective:lost".to_string())), "{:?}", diagnostics(&state));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Word of mouth through the whole runtime: the bystander promoted for seeing the brawl tells the captain over a
+/// channel, the world delivers it a tick later, and the captain's actor believes it through the link's world-belief
+/// sensor, at the confidence the channel carried and with the teller as its source.
+#[test]
+fn a_witness_passes_word_on_and_the_one_told_believes_it() {
+    let (p, b) = project();
+    let r = living(&p, &b, "run:rumour");
+    assert_all_pass(&r);
+    let events = |r: &Value, ty: &str| -> Vec<(i64, Value)> {
+        list(r, "ticks").iter().flat_map(|t| list(t, "events").iter().filter(|e| text(e, "type") == ty).map(|e| (t.get("tick").and_then(Value::as_int).unwrap_or(0), e.clone())).collect::<Vec<_>>()).collect()
+    };
+    let (sent, arrived) = (events(&r, "information.transmitted"), events(&r, "information.delivered"));
+    assert_eq!((sent.len(), arrived.len()), (1, 1));
+    assert!(arrived[0].0 > sent[0].0, "the channel takes a tick: sent {} arrived {}", sent[0].0, arrived[0].0);
+    let said = arrived[0].1.get("payload").unwrap();
+    assert_eq!((text(said, "sender"), text(said, "recipient"), text(said, "predicate")), ("individual:dee", "individual:eve", "brawl_by"));
+    assert_eq!(said.get("confidence"), Some(&Value::Int(720)), "sent at 900 over a channel that carries 800 in 1000");
+
+    // The world delivered it; the captain's actor holds it because the world says the captain was told.
+    let records = list(r.get("telemetry").unwrap(), "records").to_vec();
+    assert!(records.iter().any(|x| text(x, "actor") == "agent:dee" && text(x, "action") == "action:tell" && x.get("ok") == Some(&Value::Bool(true))), "{records:?}");
 }

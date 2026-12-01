@@ -11,7 +11,7 @@
   "event_types": [
     {"id": "example:trade", "label": "A trade at the stall", "fields": []},
     {"id": "example:patrol", "label": "A patrol", "fields": [{"name": "target", "kind": "entity"}]},
-    {"id": "example:brawl", "label": "A brawl", "witnessed": true, "fields": [{"name": "place", "kind": "value"}, {"name": "culprit", "kind": "value"}]}
+    {"id": "example:brawl", "label": "A brawl", "witnessed": true, "fields": [{"name": "place", "kind": "value"}, {"name": "culprit", "kind": "value"}, {"name": "record", "kind": "value"}]}
   ],
   "entities": [
     {"id": "site:north", "type": "example:site", "attrs": {"trouble": true}},
@@ -26,7 +26,8 @@
     {"id": "setup:cal", "command": "core:create_individual", "params": {"id": "individual:cal", "display_name": "Cal", "place": "place:yard"}},
     {"id": "setup:gil", "command": "core:create_individual", "params": {"id": "individual:gil", "display_name": "Gil", "place": "place:yard"}},
     {"id": "setup:dee", "command": "core:create_individual", "params": {"id": "individual:dee", "display_name": "Dee", "place": "place:market"}},
-    {"id": "setup:eve", "command": "core:create_individual", "params": {"id": "individual:eve", "display_name": "Eve", "place": "place:yard"}}
+    {"id": "setup:eve", "command": "core:create_individual", "params": {"id": "individual:eve", "display_name": "Eve", "place": "place:yard"}},
+    {"id": "setup:talk", "command": "core:create_channel", "params": {"id": "channel:talk", "delay": 1, "reliability": 800}}
   ],
   "offers": [
     {"id": "offer:stall", "label": "Work at the stall", "place": "place:market", "action": "example:trade", "capacity": 1}
@@ -66,7 +67,8 @@
   "goals": [
     {"id": "goal:trade", "label": "Do a day's trade", "wants": {"agent.traded": true}, "priority_class": 10, "urgency": 100},
     {"id": "goal:obey", "label": "Do what the watch orders", "wants": {"agent.duty_done": true}, "priority_class": 10, "urgency": 100},
-    {"id": "goal:rest", "label": "Rest", "wants": {"agent.rested": true}, "priority_class": 1, "urgency": 1}
+    {"id": "goal:rest", "label": "Rest", "wants": {"agent.rested": true}, "priority_class": 1, "urgency": 1},
+    {"id": "goal:tell", "label": "Pass on what you saw", "wants": {"agent.told": true}, "priority_class": 10, "urgency": 100}
   ],
   "actions": [
     {"id": "action:take_work", "label": "Take work that is offered here",
@@ -79,13 +81,17 @@
     {"id": "action:patrol", "label": "Patrol where ordered",
      "requires": {"{target}.ordered_to": true}, "produces": {"agent.duty_done": true},
      "targets": [{"name": "target", "believed": "ordered_to", "equals": true}],
-     "performs": {"command": "example:patrol", "params": {"target": "{target}"}}}
+     "performs": {"command": "example:patrol", "params": {"target": "{target}"}}},
+    {"id": "action:tell", "label": "Tell someone what you saw",
+     "requires": {"{news}.worth_telling": true}, "produces": {"agent.told": true},
+     "targets": [{"name": "news", "believed": "worth_telling", "equals": true}, {"name": "hearer", "believed": "hears_news", "equals": true}],
+     "performs": {"command": "core:transmit_information", "params": {"channel": "channel:talk", "sender": "$actor", "recipient": "{hearer}", "fact": "{news}", "confidence": 900}}}
   ],
   "archetypes": [
     {"id": "archetype:trader", "label": "Trader", "goals": ["goal:trade"], "actions": ["action:take_work", "action:trade"]},
     {"id": "archetype:guard", "label": "Guard", "goals": ["goal:obey"], "actions": ["action:patrol"]},
     {"id": "archetype:captain", "label": "Captain", "goals": ["goal:rest"], "actions": []},
-    {"id": "archetype:resident", "label": "Resident", "goals": ["goal:rest"], "actions": []}
+    {"id": "archetype:resident", "label": "Resident", "goals": ["goal:tell", "goal:rest"], "actions": ["action:tell"]}
   ],
   "actors": [
     {"id": "agent:ada", "archetype": "archetype:trader", "entity": "individual:ada", "knows": {}},
@@ -110,7 +116,11 @@
     {"id": "perception:patrolled", "label": "Knowing your duty is done", "event_type": "example:patrol",
      "subject": {"value": "agent"}, "predicate": {"value": "duty_done"}, "value": {"value": true}, "recipients": {"payload": "agents.actor_id"}},
     {"id": "perception:attribute", "label": "Seeing a change", "event_type": "entity.attribute_set",
-     "subject": {"payload": "entity"}, "predicate": {"payload": "key"}, "value": {"payload": "value"}}
+     "subject": {"payload": "entity"}, "predicate": {"payload": "key"}, "value": {"payload": "value"}},
+    {"id": "perception:news", "label": "Seeing something worth telling", "event_type": "example:brawl",
+     "subject": {"payload": "record"}, "predicate": {"value": "worth_telling"}, "value": {"value": true}},
+    {"id": "perception:told", "label": "Knowing you passed it on", "event_type": "information.transmitted",
+     "subject": {"value": "agent"}, "predicate": {"value": "told"}, "value": {"value": true}, "recipients": {"payload": "agents.sender"}}
   ],
   "belief_decay": [
     {"id": "decay:gossip", "label": "Who started a brawl is soon forgotten", "predicate": "brawl_by", "per_tick": 150, "forget_at": 300}
@@ -130,7 +140,7 @@
   "promotions": [
     {"id": "promotion:witness", "label": "Whoever sees a brawl is remembered", "event_type": "example:brawl", "individual": "$witnesses",
      "archetype": "archetype:resident", "agent_prefix": "agent", "cap": 2, "when_full": "refuse",
-     "beliefs": [{"subject": "agent", "predicate": "saw_trouble", "value": true}]}
+     "beliefs": [{"subject": "agent", "predicate": "saw_trouble", "value": true}, {"subject": "individual:eve", "predicate": "hears_news", "value": true}]}
   ],
   "living_runs": [
     {"id": "run:market", "label": "Two traders, one place at the stall", "until": 6, "graphs": [],
@@ -176,6 +186,17 @@
      "expect": [
        {"id": "forgotten", "label": "The culprit is forgotten", "kind": "belief", "actor": "agent:ada", "fact": "place:market.brawl_by", "absent": true},
        {"id": "kept", "label": "What does not fade is kept", "kind": "belief", "actor": "agent:dee", "fact": "agent.saw_trouble", "equals": true}
+     ]},
+    {"id": "run:rumour", "label": "A witness tells the captain, who was not there", "until": 7, "graphs": [],
+     "steps": [
+       {"tick": 3, "command": "core:assert_fact", "params": {"id": "fact:market_brawl", "subject": "place:market", "predicate": "brawl_by", "value": "individual:ben"}},
+       {"tick": 3, "command": "core:emit", "params": {"event_type": "example:brawl", "payload": {"place": "place:market", "culprit": "individual:ben", "record": "fact:market_brawl"}}}
+     ],
+     "expect": [
+       {"id": "told_once", "label": "The bystander who saw it tells the captain once", "kind": "intent_count", "actor": "agent:dee", "action": "action:tell", "status": "committed", "min": 1, "max": 1},
+       {"id": "carried", "label": "The world carries the word over the channel", "kind": "event_count", "event_type": "information.delivered", "min": 1, "max": 1},
+       {"id": "captain_hears", "label": "The captain, who was in the yard, now believes it", "kind": "belief", "actor": "agent:eve", "fact": "place:market.brawl_by", "equals": "individual:ben"},
+       {"id": "others_do_not", "label": "A guard nobody told does not", "kind": "belief", "actor": "agent:cal", "fact": "place:market.brawl_by", "absent": true}
      ]},
     {"id": "run:embodied", "label": "A host plays one trader and watches another", "until": 6, "graphs": [], "save_load_at": 4,
      "host": {"actions": {

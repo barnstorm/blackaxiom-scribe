@@ -54,7 +54,7 @@ The older `cng` tool (`validate`, `compile`, `inspect`, `diff`, `analyze` on bui
 
 ## Artificial life: what a project can say
 
-The example `examples\alife` uses every section below; `cargo run --bin scribe -- run examples\alife` runs its five
+The example `examples\alife` uses every section below; `cargo run --bin scribe -- run examples\alife` runs its six
 living runs and its calibration. Each section has a form in the studio. What each means at run-time is in
 `blackaxiom-nexus/A_LIFE_REVIEW.md`.
 
