@@ -49,6 +49,20 @@ fn run() -> Result<bool, String> {
             }
             Ok(b.errors() == 0)
         }
+        "bundle" => {
+            // The project as one runnable bundle for a host (the BlackAxiom Godot extension): scribe bundle <dir> <file>.
+            let p = Project::load(&dir()?)?;
+            let out = args.get(2).filter(|a| !a.starts_with("--")).ok_or("missing output file (scribe bundle <project> <file>)")?;
+            let b = scribe::build(&p.doc);
+            if b.errors() > 0 {
+                print_diagnostics(&b.diagnostics());
+                return Err(format!("{} error(s) must be fixed before an export", b.errors()));
+            }
+            let bundle = scribe::bundle::export(&b, &p.doc, None)?;
+            std::fs::write(out, nexus::json::encode(&bundle)).map_err(|e| format!("{out}: {e}"))?;
+            println!("exported {out}, bundle {}", bundle.get("hash").and_then(Value::as_str).unwrap_or(""));
+            Ok(true)
+        }
         "run" => {
             let p = Project::load(&dir()?)?;
             let b = scribe::build(&p.doc);

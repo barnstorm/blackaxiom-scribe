@@ -26,166 +26,106 @@
 use crate::workspace::{list, text, uses};
 use crate::Build;
 use edict::rules::Expr;
-use link::narrative::NarrativeLink;
-use link::{belief_perception, Link, LinkConfig};
-use nexus::{Intent, Value};
-use omen::{DomainConfig, OmenDomain};
-use std::collections::BTreeMap;
-
-const HOST: &str = "host:scribe";
+use link::living::Living;
+use nexus::Value;
 
 fn count_ok(e: &Value, n: i64) -> bool {
     e.get("min").and_then(Value::as_int).map_or(true, |m| n >= m) && e.get("max").and_then(Value::as_int).map_or(true, |m| n <= m)
 }
 
+/// Runs one living run: the project exported as a bundle (with the run's graphs) and opened in `link::living`, the
+/// runtime a game uses, with the studio as the host.
 pub fn run(build: &Build, doc: &Value, spec: &Value) -> Result<Value, String> {
     if !uses(doc, "world") {
         return Err("a living run needs the world module".into());
     }
-    let wp = build.world.as_ref().and_then(|w| w.package.as_ref()).ok_or("the world has errors, so it cannot run")?;
-    let mut world = wp.instantiate(false).map_err(|e| e.message)?;
     let until = spec.get("until").and_then(Value::as_int).unwrap_or(1).max(1);
-    let budget = spec.get("budget").and_then(Value::as_int).unwrap_or(1000).max(1) as usize;
-
-    // Actors: the project's package and bindings, with the world's belief channel as a sensor.
-    let mut kernel = match build.actors.as_ref().and_then(|a| a.package.as_ref()) {
-        Some(p) if uses(doc, "actors") => p.instantiate().map_err(|e| e.message)?,
-        _ => animus::AnimusKernel::new(animus::KernelConfig::new("scribe:no_actors", 1)),
-    };
-    if !kernel.perception_rules.iter().any(|r| r.id == belief_perception().id) {
-        kernel.perception_rules.push(belief_perception());
+    let graphs: Vec<String> = list(spec, "graphs").iter().filter_map(|g| g.as_str().map(str::to_string)).collect();
+    if !graphs.is_empty() && !uses(doc, "narrative") {
+        return Err("a living run with graphs needs the narrative module".into());
     }
-    if kernel.start().is_err() && kernel.state != animus::types::InstanceState::Running {
-        return Err("the actor kernel could not start".into());
-    }
-    let cfg = if uses(doc, "actors") { LinkConfig::from_bindings("provider:world", &crate::actors::bindings(doc)).map_err(|e| e.message)? } else { LinkConfig::new("provider:world") };
-    let mut actors = Link::attach(cfg, &mut world, &mut kernel).map_err(|e| e.message)?;
-
-    // Narrative: the listed graphs on the live world.
-    let mut omen = None;
-    if uses(doc, "narrative") && !list(spec, "graphs").is_empty() {
-        let pkg = build.narrative.as_ref().and_then(|n| n.package.as_ref()).ok_or("the narrative has errors, so it cannot run")?;
-        let pack = pkg.lower_to_omen().map_err(|e| e.message)?;
-        let view = link::narrative::EdictView(&world);
-        let seed = doc.get("project").and_then(|p| p.get("seed")).and_then(Value::as_int).unwrap_or(1).max(0) as u64;
-        let world_id = world.state().world_id.clone();
-        let mut dom = OmenDomain::create_domain(DomainConfig::new("scribe_living", &world_id, seed), pack, &omen::provider::WorldView::capabilities(&view)).map_err(|e| e.message)?;
-        for (i, g) in list(spec, "graphs").iter().enumerate() {
-            let gid = g.as_str().ok_or("graphs lists graph ids")?;
-            dom.instantiate_graph(gid, BTreeMap::new(), &format!("living:{i}")).map_err(|e| format!("{gid}: {}", e.message))?;
-        }
-        omen = Some(dom);
-    }
-    let mut narrative = NarrativeLink::new("omen:");
+    let bundle = crate::bundle::export(build, doc, Some(graphs))?;
+    let seed = doc.get("project").and_then(|p| p.get("seed")).and_then(Value::as_int).unwrap_or(1).max(0) as u64;
+    let mut l = Living::open(&bundle, seed).map_err(|e| e.message)?;
 
     let host = spec.get("host").cloned().unwrap_or(Value::Null);
     let intents_ok = text(&host, "intents") != "fail";
-    let requests_status = if text(&host, "requests").is_empty() { "completed" } else { text(&host, "requests") }.to_string();
+    let requests_ok = matches!(text(&host, "requests"), "" | "completed" | "complete");
     let mut intent_log: Vec<Value> = Vec::new();
     let mut ticks = Vec::new();
     let mut step_no = 0usize;
     // The world has run its setup by now; a step before the first tick the run steps would never happen.
-    let first = world.tick() + 1;
+    let first = l.tick() + 1;
     if let Some(early) = list(spec, "steps").iter().find(|s| s.get("tick").and_then(Value::as_int).map_or(true, |t| t < first)) {
         return Err(format!("a step at tick {} is before the run's first tick, {first} (the world's setup runs at tick 1)", early.get("tick").and_then(Value::as_int).unwrap_or(0)));
     }
     for _ in 0..until {
-        let tick = world.tick() + 1;
-        let mut submitted_steps: Vec<String> = Vec::new();
+        let tick = l.tick() + 1;
         for s in list(spec, "steps").iter().filter(|s| s.get("tick").and_then(Value::as_int) == Some(tick)) {
             step_no += 1;
-            let intent = Intent {
-                operation_id: format!("living:step:{step_no}"),
-                issuer_id: HOST.into(),
-                actor_ref: None,
-                action_type: text(s, "command").into(),
-                schema_version: 1,
-                effective_tick: None,
-                expected_revision: None,
-                execution_epoch: None,
-                parameters: s.get("params").cloned().unwrap_or(Value::Map(BTreeMap::new())),
-            };
-            let r = world.submit_command(&intent).map_err(|e| format!("step at tick {tick}: {}", e.message))?;
-            if r.status == nexus::Status::Rejected {
-                return Err(format!("step at tick {tick} ({}) was rejected: {}", text(s, "command"), r.message));
+            let cmd = Value::map([
+                ("id", format!("living:step:{step_no}").as_str().into()),
+                ("type", text(s, "command").into()),
+                ("params", s.get("params").cloned().unwrap_or(Value::map([]))),
+            ]);
+            let r = l.submit(&cmd).map_err(|e| format!("step at tick {tick}: {}", e.message))?;
+            if text(&r, "status") == "rejected" {
+                return Err(format!("step at tick {tick} ({}) was rejected: {}", text(s, "command"), text(&r, "message")));
             }
-            submitted_steps.push(intent.operation_id.clone());
         }
-        let first_event = world.events().len();
-        if let Some(dom) = omen.as_mut() {
-            narrative.before_world(&mut world, dom, Some(&mut actors), budget).map_err(|e| e.message)?;
-        }
-        let t = actors.step(&mut world, &mut kernel, budget).map_err(|e| e.message)?;
-        let narrative_results = match omen.as_mut() {
-            Some(dom) => narrative.after_world(&world, dom).map_err(|e| e.message)?,
-            None => Vec::new(),
-        };
-        // Each step's receipt: a step the world refused is reported, not silently lost.
-        let steps: Vec<Value> = submitted_steps
-            .iter()
-            .map(|id| {
-                let r = world.command_status(id);
-                Value::map([
-                    ("step", id.as_str().into()),
-                    ("status", r.as_ref().map_or("unknown", |r| r.status.as_str()).into()),
-                    ("message", r.as_ref().map_or(String::new(), |r| r.message.clone()).as_str().into()),
-                ])
-            })
-            .collect();
+        let report = l.step().map_err(|e| e.message)?;
+        // The studio is the host: it answers the actors' and the narrative's requests by the run's policy.
         let mut host_done = Vec::new();
-        for i in actors.take_host_intents() {
-            let code = if intents_ok { "OK" } else { "HOST_REFUSED" };
-            actors.report_host_outcome(&mut kernel, &i.intent_id, intents_ok, code).map_err(|e| e.message)?;
-            host_done.push(i.intent_id.clone());
+        for i in l.host_intents().as_list().unwrap_or(&[]).to_vec() {
+            let id = text(&i, "intent_id").to_string();
+            l.report_outcome(&id, intents_ok, if intents_ok { "OK" } else { "HOST_REFUSED" }).map_err(|e| e.message)?;
+            host_done.push(Value::from(id.as_str()));
         }
         let mut host_requests = Vec::new();
-        if let Some(dom) = omen.as_mut() {
-            for r in narrative.take_host_requests() {
-                narrative.report_host_result(dom, &r.request_id, &requests_status, Value::Null).map_err(|e| e.message)?;
-                host_requests.push(Value::map([("request", r.request_id.as_str().into()), ("type", r.action_type.as_str().into()), ("adapter", r.target_adapter.as_str().into())]));
-            }
+        for r in l.host_requests().as_list().unwrap_or(&[]).to_vec() {
+            l.report_outcome(text(&r, "id"), requests_ok, if requests_ok { "OK" } else { "HOST_REFUSED" }).map_err(|e| e.message)?;
+            host_requests.push(Value::map([("request", r.get("id").cloned().unwrap_or(Value::Null)), ("type", r.get("type").cloned().unwrap_or(Value::Null)), ("adapter", r.get("adapter").cloned().unwrap_or(Value::Null))]));
         }
-        let outcome_of: BTreeMap<String, bool> = t.outcomes.iter().cloned().collect();
-        let intents: Vec<Value> = t
-            .to_world
+        // The report in the studio's terms: steps with their receipts; host intents settled by the policy.
+        let steps: Vec<Value> = list(&report, "receipts")
             .iter()
-            .map(|id| (id, "world"))
-            .chain(t.to_host.iter().map(|id| (id, "host")))
-            .map(|(id, route)| {
-                let i = &kernel.intents[id];
-                let status = match (route, outcome_of.get(id)) {
-                    ("host", _) => if intents_ok { "committed" } else { "failed" },
-                    (_, Some(true)) => "committed",
-                    (_, Some(false)) => "failed",
-                    _ => "pending",
+            .map(|r| Value::map([("step", r.get("operation_id").cloned().unwrap_or(Value::Null)), ("status", r.get("status").cloned().unwrap_or(Value::Null)), ("message", r.get("message").cloned().unwrap_or(Value::Null))]))
+            .collect();
+        let intents: Vec<Value> = list(&report, "intents")
+            .iter()
+            .map(|i| {
+                let status = match text(i, "status") {
+                    "host" => if intents_ok { "committed" } else { "failed" },
+                    other => other,
                 };
                 Value::map([
-                    ("intent", id.as_str().into()),
-                    ("actor", i.agent_id.as_str().into()),
-                    ("action", i.action_type.as_str().into()),
-                    ("parameters", i.parameters.clone()),
-                    ("route", route.into()),
+                    ("intent", i.get("id").cloned().unwrap_or(Value::Null)),
+                    ("actor", i.get("actor").cloned().unwrap_or(Value::Null)),
+                    ("action", i.get("action").cloned().unwrap_or(Value::Null)),
+                    ("parameters", i.get("parameters").cloned().unwrap_or(Value::Null)),
+                    ("route", i.get("route").cloned().unwrap_or(Value::Null)),
                     ("status", status.into()),
-                    ("basis", kernel.intent_basis.get(id).cloned().unwrap_or(Value::Null)),
+                    ("basis", i.get("basis").cloned().unwrap_or(Value::Null)),
                 ])
             })
             .collect();
         intent_log.extend(intents.iter().cloned());
-        let events: Vec<Value> = world.events()[first_event..]
+        let events: Vec<Value> = list(&report, "events")
             .iter()
-            .map(|e| Value::map([("type", e.event_type.as_str().into()), ("payload", e.payload.clone()), ("actor", e.actor_id.as_deref().map_or(Value::Null, Value::from))]))
+            .map(|e| Value::map([("type", e.get("type").cloned().unwrap_or(Value::Null)), ("payload", e.get("payload").cloned().unwrap_or(Value::Null)), ("actor", e.get("actor").cloned().unwrap_or(Value::Null)), ("intent", e.get("intent").cloned().unwrap_or(Value::Null))]))
             .collect();
         ticks.push(Value::map([
             ("tick", tick.into()),
             ("steps", Value::List(steps)),
             ("events", Value::List(events)),
             ("intents", Value::List(intents)),
-            ("host_intents", Value::List(host_done.into_iter().map(Value::from).collect())),
-            ("narrative_results", Value::List(narrative_results.iter().map(|(r, ok)| Value::map([("request", r.as_str().into()), ("completed", (*ok).into())])).collect())),
+            ("host_intents", Value::List(host_done)),
+            ("narrative_results", report.get("narrative_results").cloned().unwrap_or(Value::List(vec![]))),
             ("host_requests", Value::List(host_requests)),
-            ("projections", Value::Map(world.content().projections.iter().map(|p| (p.id.clone(), world.projection(&p.id))).collect())),
+            ("projections", report.get("projections").cloned().unwrap_or(Value::Null)),
         ]));
     }
+    let world = l.world();
 
     // Expectations.
     let mut state = world.state().clone();

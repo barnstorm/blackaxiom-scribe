@@ -42,6 +42,7 @@ cargo run --bin scribe -- new my-project --template stock
 cargo run --bin scribe -- validate my-project
 cargo run --bin scribe -- run my-project                   # world scenarios, narrative trials, actors runs
 cargo run --bin scribe -- export my-project                # dist\<name>.edictpack.json, .symbols.json, .cngb, .animuspack.json
+cargo run --bin scribe -- bundle my-project out.json      # one runnable bundle (world, actors, narrative) for link::living / the Godot extension
 ```
 
 Templates: `stock` (world + narrative + actors: a nonspatial stock ledger, a supply incident, and two store managers), `blank`, and the

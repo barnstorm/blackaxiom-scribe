@@ -82,7 +82,64 @@ fn the_three_engines_run_together_and_expectations_are_checked() {
     assert_eq!(intent.get("route"), Some(&"world".into()));
     assert_eq!(intent.get("parameters").and_then(|p| p.get("target")), Some(&"store:1".into()), "the goal's store, chosen from beliefs");
     assert!(intent.get("basis").and_then(|b| b.get("action_beliefs")).is_some());
+    // The events the seizure caused name its intent, so a host can explain them.
+    let caused: Vec<Value> = list(&report, "ticks").iter().flat_map(|t| list(t, "events").to_vec()).filter(|e| e.get("intent") == intent.get("intent")).collect();
+    assert!(!caused.is_empty(), "the seizure's events carry its intent {:?}", intent.get("intent"));
     // Deterministic: the same run twice ends in the same world.
     let again = scribe::living::run(&b, &d, &list(&d, "living_runs")[0]).unwrap();
     assert_eq!(report.get("world_hash"), again.get("world_hash"));
+}
+
+/// The exported bundle opens in the game's runtime, and a save replays to the same world, actors and next week.
+#[test]
+fn an_exported_bundle_runs_saves_and_loads_the_same() {
+    use link::living::Living;
+    let d = doc();
+    let b = scribe::build(&d);
+    let bundle = scribe::bundle::export(&b, &d, None).unwrap();
+    assert_eq!(bundle.get("graphs"), Some(&Value::List(vec!["example:response".into()])), "every graph starts by default");
+    // Through text, as a host reads it from a file.
+    let bundle = json::parse(&json::encode(&bundle)).unwrap();
+    let mut a = Living::open(&bundle, 7).unwrap();
+    a.step().unwrap();
+    let r = a.submit(&json::parse(r#"{"type": "core:set_attr", "params": {"entity": "store:2", "key": "guarded", "value": false}}"#).unwrap()).unwrap();
+    assert_eq!(r.get("status").and_then(Value::as_str), Some("queued"), "{r:?}");
+    a.step().unwrap();
+    let save = json::parse(&json::encode(&a.save())).unwrap();
+
+    let mut b2 = Living::load(&bundle, &save).unwrap();
+    assert_eq!(b2.world_hash(), a.world_hash());
+    assert_eq!(b2.kernel().state_hash(), a.kernel().state_hash());
+    let (na, nb) = (a.step().unwrap(), b2.step().unwrap());
+    assert_eq!(json::encode(&na), json::encode(&nb), "the same save gives the same next week");
+    assert_eq!(b2.save().get("log"), a.save().get("log"));
+
+    // A save from another bundle is not silently replayed on this one.
+    let mut other = bundle.clone();
+    if let Value::Map(m) = &mut other {
+        m.insert("project".into(), "local:other".into());
+    }
+    let err = Living::load(&other, &save).err().unwrap();
+    assert!(err.message.contains("BUNDLE_CHANGED"), "{}", err.message);
+}
+
+/// An individual reads as one thing through the runtime: its record's name and status beside the attributes set on it.
+#[test]
+fn an_individual_shows_its_record_beside_its_attributes() {
+    use link::living::Living;
+    let text = json::encode(&doc()).replace("\"profile\":\"minimal\"", "\"profile\":\"persistent_society\"");
+    let d = json::parse(&text).unwrap();
+    let bundle = scribe::bundle::export(&scribe::build(&d), &d, None).unwrap();
+    let mut a = Living::open(&bundle, 7).unwrap();
+    for c in [r#"{"type": "core:create_individual", "params": {"id": "individual:ana", "display_name": "Ana Holt"}}"#,
+              r#"{"type": "core:set_attr", "params": {"entity": "individual:ana", "key": "trade", "value": "net-mender"}}"#] {
+        let r = a.submit(&json::parse(c).unwrap()).unwrap();
+        assert_eq!(r.get("status").and_then(Value::as_str), Some("queued"), "{r:?}");
+    }
+    a.step().unwrap();
+    let ana = a.entity("individual:ana");
+    let at = |k: &str| ana.get("attrs").and_then(|x| x.get(k)).cloned();
+    assert_eq!(at("display_name"), Some("Ana Holt".into()), "{ana:?}");
+    assert_eq!(at("status"), Some("active".into()));
+    assert_eq!(at("trade"), Some("net-mender".into()));
 }
