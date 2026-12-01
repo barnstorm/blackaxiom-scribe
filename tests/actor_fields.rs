@@ -1,0 +1,62 @@
+//! The actor view carries what ANIMUS needs for actors with their own drives: per-archetype goals and actions,
+//! preferences, goals pursued only on a belief, weighted appeal, action targets chosen from beliefs, and the
+//! sensor rules that turn world events into beliefs.
+
+use nexus::{json, Value};
+use scribe::actors::compile;
+
+fn doc() -> Value {
+    json::parse(
+        r#"{
+        "project": {"id": "local:actors", "version": "1", "seed": 3},
+        "needs": [],
+        "goals": [
+            {"id": "goal:hunt", "wants": {"quarry.caught": true}, "urgency": 100,
+             "weights": [{"preference": "aggression", "weight": 1000}, {"belief": "quarry.worth", "weight": 500}]},
+            {"id": "goal:avenge", "wants": {"insult.answered": true}, "only_if": {"self.insulted": true}}
+        ],
+        "actions": [
+            {"id": "action:hunt", "produces": {"quarry.caught": true}},
+            {"id": "action:answer", "requires": {"{who}.insulted_me": true}, "produces": {"insult.answered": true},
+             "targets": [{"name": "who", "believed": "insulted_me", "equals": true}]}
+        ],
+        "archetypes": [
+            {"id": "archetype:soldier", "goals": ["goal:hunt", "goal:avenge"], "actions": ["action:hunt", "action:answer"],
+             "preferences": {"aggression": 500}},
+            {"id": "archetype:clerk"}
+        ],
+        "actors": [
+            {"id": "agent:a", "archetype": "archetype:soldier", "preferences": {"aggression": 900}},
+            {"id": "agent:b", "archetype": "archetype:clerk", "profile": "archetype:soldier"}
+        ],
+        "perception": [
+            {"id": "perception:insult", "label": "Being insulted", "event_type": "example:insulted",
+             "subject": {"payload": "by"}, "predicate": {"value": "insulted_me"}, "value": {"value": true},
+             "recipients": {"payload": "whom"}, "evidence_fields": ["event_id"]}
+        ]
+    }"#,
+    )
+    .unwrap()
+}
+
+#[test]
+fn drives_targets_profiles_and_sensors_reach_the_actor_package() {
+    let c = compile(&doc());
+    assert!(c.diagnostics.iter().all(|d| d.severity != scribe::world::Severity::Error), "{:?}", c.diagnostics);
+    let pkg = c.package.expect("compiles");
+    let hunt = pkg.goals.iter().find(|g| g.id == "goal:hunt").unwrap();
+    assert_eq!(hunt.terms.len(), 2);
+    let avenge = pkg.goals.iter().find(|g| g.id == "goal:avenge").unwrap();
+    assert_eq!(avenge.eligibility.get("self.insulted"), Some(&Value::Bool(true)));
+    let answer = pkg.actions.iter().find(|a| a.id == "action:answer").unwrap();
+    assert_eq!(answer.parameters[0].believed, "insulted_me");
+    assert_eq!(pkg.profiles.len(), 1, "only an archetype that lists goals or actions is a profile");
+    assert_eq!(pkg.profile_overrides.get("agent:b").map(String::as_str), Some("archetype:soldier"));
+    let a = pkg.agents.iter().find(|x| x.id == "agent:a").unwrap();
+    assert_eq!(a.preferences.get("aggression"), Some(&900), "the actor's own preference overrides its archetype's");
+    assert_eq!(pkg.perception_rules.len(), 1);
+    // The package runs: the kernel resolves agent:b to the soldier's goals through its override.
+    let k = pkg.instantiate().unwrap();
+    assert_eq!(k.profile_for("agent:b").0.len(), 2);
+    assert!(k.perception_rules.iter().any(|r| r.id == "perception:insult"));
+}

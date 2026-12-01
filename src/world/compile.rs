@@ -107,7 +107,7 @@ fn intent(id: &str, ty: &str, p: Value) -> Intent {
     }
 }
 
-fn without(v: &Value, keys: &[&str]) -> Value {
+pub(crate) fn without(v: &Value, keys: &[&str]) -> Value {
     match v {
         Value::Map(m) => Value::Map(m.iter().filter(|(k, _)| !keys.contains(&k.as_str())).map(|(k, x)| (k.clone(), x.clone())).collect()),
         other => other.clone(),
@@ -164,6 +164,9 @@ pub fn compile(doc: &Value) -> Compiled {
     let entities = ids(doc, "entities", &mut d);
     let relationships = ids(doc, "relationships", &mut d);
     ids(doc, "rules", &mut d);
+    ids(doc, "world_actions", &mut d);
+    ids(doc, "projections", &mut d);
+    ids(doc, "conditions", &mut d);
     ids(doc, "checks", &mut d);
     ids(doc, "scenarios", &mut d);
     let holding: BTreeSet<&str> =
@@ -271,6 +274,28 @@ pub fn compile(doc: &Value) -> Compiled {
         ));
     }
 
+    // Society records (individuals, places, institutions, offices, facts, channels, dimensions...) as society
+    // commands run in order after the entities. Their shape is checked here; the world checks the rest when the
+    // package reaches its initial state, and a refusal is reported on the entry.
+    ids(doc, "society", &mut d);
+    for (i, entry) in list(doc, "society").iter().enumerate() {
+        let id = if text(entry, "id").is_empty() { format!("#{i}") } else { text(entry, "id").to_string() };
+        let path = format!("society/{id}");
+        let command = text(entry, "command");
+        let params = entry.get("params").cloned().unwrap_or(Value::Map(BTreeMap::new()));
+        if edict::domain::is_command(command) {
+            if let Err(e) = edict::domain::check(command, &params) {
+                d.error(&path, e.message);
+                continue;
+            }
+        } else if let Err(e) = edict::ops::Op::parse(command, &params) {
+            // A core command (an attribute, a resource) shaped by its own parser.
+            d.error(&path, e.message);
+            continue;
+        }
+        setup.push((intent(&format!("setup:society:{id}"), command, params), path));
+    }
+
     // Rules go through the runtime parser first; reference checks follow on what it accepted.
     if let Some(p) = &mut package {
         for r in list(doc, "rules") {
@@ -282,6 +307,37 @@ pub fn compile(doc: &Value) -> Compiled {
                     let rule = p.content.rules.iter().find(|x| x.id == id).expect("rule just added");
                     check_rule(rule, &ix, &path, &mut d);
                 }
+            }
+        }
+    }
+    // World actions: what an actor's intent may name, checked and resolved by the world (EDICT spec 14.2, 15.2).
+    if let Some(p) = &mut package {
+        for a in list(doc, "world_actions") {
+            let id = text(a, "id");
+            let path = format!("world_actions/{id}");
+            match p.content.add_action(&without(a, &["label", "note", "inputs"])) {
+                Err(e) => d.runtime(&path, e.message),
+                Ok(()) => {
+                    let act = p.content.actions.iter().find(|x| x.id == id).expect("action just added").clone();
+                    check_world_action(&act, a, &ix, &path, &mut d);
+                }
+            }
+        }
+        // How the world orders actors' intents of equal priority each tick: "stable" (by actor id) or "rotating".
+        match doc.get("intent_order").and_then(Value::as_str) {
+            None | Some("stable") => {}
+            Some("rotating") => p.content.rotating_intent_order = true,
+            Some(other) => d.error("intent_order", format!("intent_order is stable or rotating, not {other:?}")),
+        }
+        // Derived values and end-of-week conditions, evaluated by the world in phase 9, in this order.
+        for x in list(doc, "projections") {
+            if let Err(e) = p.content.add_projection(&without(x, &["label", "note"])) {
+                d.runtime(&format!("projections/{}", text(x, "id")), e.message);
+            }
+        }
+        for x in list(doc, "conditions") {
+            if let Err(e) = p.content.add_condition(&without(x, &["label", "note"])) {
+                d.runtime(&format!("conditions/{}", text(x, "id")), e.message);
             }
         }
     }
@@ -431,6 +487,11 @@ fn check_expr(e: &Expr, cx: &ExprCtx, ix: &Index, path: &str, d: &mut Diags) {
         }
         Expr::MapOf(m) => m.values().for_each(|x| check_expr(x, cx, ix, path, d)),
         Expr::Call(_, args) => args.iter().for_each(|x| check_expr(x, cx, ix, path, d)),
+        // Domain records are created by commands at run time, so their identifiers cannot be resolved here.
+        Expr::Record { id, .. } => check_expr(id, cx, ix, path, d),
+        Expr::Dimension { from, to, .. } => [from, to].iter().for_each(|x| check_expr(x, cx, ix, path, d)),
+        Expr::Belief { holder, fact } => [holder, fact].iter().for_each(|x| check_expr(x, cx, ix, path, d)),
+        Expr::Query { filter, .. } => filter.values().for_each(|x| check_expr(x, cx, ix, path, d)),
     }
 }
 
@@ -458,10 +519,39 @@ fn check_rule(rule: &Rule, ix: &Index, path: &str, d: &mut Diags) {
     if let Some(c) = &rule.condition {
         check_expr(c, &cx, ix, &format!("{path}/condition"), d);
     }
-    for (i, f) in rule.effects.iter().enumerate() {
+    check_effects(&rule.effects, &cx, ix, path, d);
+}
+
+/// A world action (EDICT content action, spec 14.2): what an actor's intent may name. Its precondition, parameters
+/// and effects read the intent's parameters and `actor_id` as event fields; `inputs` names the parameters an
+/// intent supplies, so a misspelt field is caught here rather than reading as unknown at run time.
+fn check_world_action(a: &edict::ActionDef, doc: &Value, ix: &Index, path: &str, d: &mut Diags) {
+    let fields = doc.get("inputs").and_then(Value::as_list).map(|l| {
+        let mut f: BTreeSet<String> = l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+        f.insert("actor_id".into());
+        f
+    });
+    if fields.is_none() {
+        d.warn(&format!("{path}/inputs"), "list the parameters an intent supplies, so their use can be checked");
+    }
+    let cx = ExprCtx { fields, in_event: true, strict: false };
+    if let Some(c) = &a.precondition {
+        check_expr(c, &cx, ix, &format!("{path}/precondition"), d);
+    }
+    for (k, x) in &a.parameters {
+        check_expr(x, &cx, ix, &format!("{path}/parameters/{k}"), d);
+    }
+    check_effects(&a.effects, &cx, ix, path, d);
+    if a.precondition.is_none() {
+        d.warn(&format!("{path}/precondition"), "with no precondition the world never refuses this action");
+    }
+}
+
+fn check_effects(effects: &[edict::rules::Effect], cx: &ExprCtx, ix: &Index, path: &str, d: &mut Diags) {
+    for (i, f) in effects.iter().enumerate() {
         let epath = format!("{path}/effects/{i}");
         for x in f.args.values() {
-            check_expr(x, &cx, ix, &epath, d);
+            check_expr(x, cx, ix, &epath, d);
         }
         // Society commands have no catalog signature; the runtime validates them when the rule fires.
         let Some(spec) = schema::command(&f.op_type) else { continue };

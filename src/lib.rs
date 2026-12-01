@@ -12,6 +12,7 @@
 pub mod actors;
 pub mod analysis;
 pub mod compiler;
+pub mod living;
 pub mod narrative;
 pub mod project;
 pub mod studio;

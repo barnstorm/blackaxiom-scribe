@@ -86,6 +86,21 @@ fn run() -> Result<bool, String> {
                     }
                 }
             }
+            for r in list(&p.doc, "living_runs").iter().filter(|r| wanted.map_or(true, |w| text(r, "id") == w)) {
+                ran += 1;
+                let report = scribe::living::run(&b, &p.doc, r)?;
+                let ok = report.get("failed").and_then(Value::as_int) == Some(0);
+                all &= ok;
+                if json {
+                    print!("{}", pretty(&report));
+                    continue;
+                }
+                println!("{} {} ({})", if ok { "PASS" } else { "FAIL" }, text(r, "id"), text(r, "label"));
+                for e in list(&report, "expectations") {
+                    let passed = e.get("passed").and_then(Value::as_bool).unwrap_or(false);
+                    println!("  {} {} {}: observed {}", if passed { "ok  " } else { "FAIL" }, text(e, "id"), text(e, "label"), nexus::json::encode(e.get("observed").unwrap_or(&Value::Null)));
+                }
+            }
             for t in list(&p.doc, "trials").iter().filter(|t| wanted.map_or(true, |w| text(t, "id") == w)) {
                 let Some(pkg) = b.narrative.as_ref().and_then(|n| n.package.as_ref()) else { break };
                 ran += 1;

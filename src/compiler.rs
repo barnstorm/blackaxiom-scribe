@@ -582,6 +582,11 @@ pub fn parse_cond(v: &Value) -> Result<CondExpr> {
         }),
         "fact_equals" => Ok(CondExpr::WorldFactEquals { key: nexus::message::req_str(v, "key")?, value: nexus::message::req(v, "value")?.clone() }),
         "event_occurred" => Ok(CondExpr::EventOccurred { event_type: nexus::message::req_str(v, "event_type")? }),
+        "event_within" => Ok(CondExpr::EventWithin { event_type: nexus::message::req_str(v, "event_type")?, ticks: nexus::message::req_int(v, "ticks")? }),
+        "attr_equals" => Ok(CondExpr::EntityAttrEquals { role: nexus::message::req_str(v, "role")?, key: nexus::message::req_str(v, "key")?, value: nexus::message::req(v, "value")?.clone() }),
+        "outcome_is" => Ok(CondExpr::NodeOutcomeIs { node_id: nexus::message::req_str(v, "node")?, outcome_id: nexus::message::req_str(v, "outcome")? }),
+        "obligation_is" => Ok(CondExpr::ObligationIs { obligation_def_id: nexus::message::req_str(v, "obligation")?, status: obligation_status(v)? }),
+        "latest_obligation_is" => Ok(CondExpr::LatestObligationIs { obligation_def_id: nexus::message::req_str(v, "obligation")?, status: obligation_status(v)? }),
         "gate_active" => Ok(CondExpr::GateActive { gate_id: nexus::message::req_str(v, "gate_id")? }),
         "has_assertion" => Ok(CondExpr::HasAssertion { proposition: nexus::message::req_str(v, "proposition")? }),
         "disclosed" => Ok(CondExpr::AudienceDisclosed { audience_id: nexus::message::req_str(v, "audience")?, content_ref: nexus::message::req_str(v, "content")? }),
@@ -590,6 +595,18 @@ pub fn parse_cond(v: &Value) -> Result<CondExpr> {
         "request_result_is" => Ok(CondExpr::RequestResultIs { expected: nexus::message::req_str(v, "value")? }),
         other => Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown condition op {other:?}"))),
     }
+}
+
+fn obligation_status(v: &Value) -> Result<ObligationStatus> {
+    Ok(match v.get("status").and_then(Value::as_str).unwrap_or("open") {
+        "open" => ObligationStatus::Open,
+        "suspended" => ObligationStatus::Suspended,
+        "fulfilled" => ObligationStatus::Fulfilled,
+        "broken" => ObligationStatus::Broken,
+        "waived" => ObligationStatus::Waived,
+        "invalidated" => ObligationStatus::Invalidated,
+        other => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown obligation status {other:?}"))),
+    })
 }
 
 fn parse_effect(v: &Value) -> Result<NarrativeEffect> {
@@ -621,6 +638,17 @@ fn parse_effect(v: &Value) -> Result<NarrativeEffect> {
             parameters: v.get("parameters").cloned().unwrap_or(Value::Map(BTreeMap::new())),
         }),
         "set_gate" => Ok(NarrativeEffect::SetGate { gate_id: nexus::message::req_str(v, "gate")? }),
+        "clear_gate" => Ok(NarrativeEffect::ClearGate { gate_id: nexus::message::req_str(v, "gate")? }),
+        "supersede_assertion" => Ok(NarrativeEffect::SupersedeAssertion {
+            old_proposition: nexus::message::req_str(v, "old")?,
+            new_proposition: nexus::message::req_str(v, "new")?,
+            perspective: v.get("perspective").and_then(Value::as_str).unwrap_or("narrator").into(),
+        }),
+        "request_host_task" => Ok(NarrativeEffect::RequestHostTask {
+            task_type: nexus::message::req_str(v, "task")?,
+            parameters: v.get("parameters").cloned().unwrap_or(Value::Map(BTreeMap::new())),
+        }),
+        "adjust_urgency" => Ok(NarrativeEffect::AdjustUrgency { node_id: nexus::message::req_str(v, "node")?, delta: nexus::message::req_int(v, "delta")? }),
         other => Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown narrative effect type {other:?}"))),
     }
 }
