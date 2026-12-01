@@ -40,7 +40,7 @@ cargo run --bin scribe -- studio my-project --template blank
 # Headless
 cargo run --bin scribe -- new my-project --template stock
 cargo run --bin scribe -- validate my-project
-cargo run --bin scribe -- run my-project                   # world scenarios, narrative trials, actors runs
+cargo run --bin scribe -- run my-project                   # world scenarios, living runs, calibrations, narrative trials, actors runs
 cargo run --bin scribe -- export my-project                # dist\<name>.edictpack.json, .symbols.json, .cngb, .animuspack.json
 cargo run --bin scribe -- bundle my-project out.json      # one runnable bundle (world, actors, narrative) for link::living / the Godot extension
 ```
@@ -52,10 +52,60 @@ narrative-only `settlement`, `inquiry`, `metroidvania`, `rts_campaign`, `abstrac
 
 The older `cng` tool (`validate`, `compile`, `inspect`, `diff`, `analyze` on built-in templates) is unchanged.
 
+## Artificial life: what a project can say
+
+The example `examples\alife` uses every section below; `cargo run --bin scribe -- run examples\alife` runs its five
+living runs and its calibration. Each section has a form in the studio. What each means at run-time is in
+`blackaxiom-nexus/A_LIFE_REVIEW.md`.
+
+| Section of `project.json` | Studio form | Compiles into |
+|---|---|---|
+| `offers` | World, Structure: Work on offer | world setup, `core:offer_work` |
+| `holds` | World, Structure: Holds | world setup, `core:place_hold` |
+| `witnessed: true` on an event type, `witnessed_events` | the event type's "Witnessed" | world content |
+| `reports` | World, Behaviour: Reports | world content, report templates |
+| a role's `hold` | Narrative: the progression's roles | the graph; OMEN asks the world for the hold |
+| an action's `targets[].also` | Actors: the action's "Aimed at" | actor package |
+| `belief_decay` | Actors: Fading beliefs | actor package |
+| `collectives` | Actors: Collectives | actor package |
+| `fidelity` | Actors: Life, Perception and detail | actor package |
+| `perception_presets: ["affordances"]`, `perceive_setup` | Actors: Life, Perception and detail | actor package; bindings |
+| `promotions` | Actors: Promotions | bindings |
+| `living_runs` | Living runs (every view) | nothing: a proof run |
+| `calibrations` | Calibrations (every view) | nothing: a comparison |
+
+**Living runs** (`src/living.rs`) now also take:
+
+- steps that stand for a game's host: `{"tick", "kind": "claim", "actor", "executor"}`, `"release"` with a
+  `report`, and `"demand"` with a `demand`;
+- `host.actions`: how the stand-in host carries out a named action (`ok`, `code`, `measures`, and the world
+  `commands` it submits). With commands, it reports the outcome once the world has answered them;
+- `save_load_at`: the run saves after that tick, loads the save, and carries on from the loaded copy;
+- expectations `belief`, `actor_count`, `fidelity`, `report_count`, `assignment_count`, `outcome_count` and
+  `record_count`, and an `actor` filter on `intent_count`.
+
+A living run's form has a Run button; the result lists each expectation and what happened each tick.
+
+**Calibrations** (`src/calibration.rs`) repeat a living run over seeds and compare the simulated outcomes of an
+action with outcomes recorded in play:
+
+```json
+{"id": "calibration:work", "run": "run:market", "seeds": [1, 2, 3, 4], "recorded": ["telemetry/play.json"],
+ "checks": [{"id": "check:take_work", "action": "action:take_work", "min_samples": 20,
+             "max_success_delta": 100, "max_duration_delta": 1, "max_code_delta": 150}]}
+```
+
+- A recorded file is a game's outcome telemetry (`BlackAxiomLiving.telemetry()`), in the project folder.
+- Simulated outcomes are those the actor engine's own executor carried out; played ones are the rest.
+- The comparison is ANIMUS's (`animus::calibration`); the studio only gathers the two sides.
+
+Tests: `tests/alife_runs.rs`.
+
 ## Not covered yet
 
 These are gaps in authoring, not in the engines. Something with no form here may still be specified and run by its engine; check the engine before concluding it is missing.
 
-- Actors: inference rules, groups, routines and collectives have no form; world events do not yet reach actors as observations (a run tells them facts, and confirms an action's expected result when it succeeds); actor actions do not yet feed narrative trials.
-- World: forms for society commands (editable as JSON), declarative actions, importing symbols from another project.
+- Actors: inference rules, routines and activities have no form; an actor's groups and sensor rules are edited as JSON; world events do not yet reach actors as observations (a run tells them facts, and confirms an action's expected result when it succeeds); actor actions do not yet feed narrative trials.
+- World: forms for society commands (places, individuals and institutions are editable as JSON), declarative actions, importing symbols from another project.
+- Living runs: steps, the stand-in host's policy and expectations are JSON fields inside the run's form.
 - Narrative: constraints and outcome groups are kept and compiled but have no form; trials have no pass/fail expectations.

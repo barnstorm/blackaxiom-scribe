@@ -121,6 +121,12 @@ fn package_value(doc: &Value) -> Value {
                                 if !text(t, "rank_by").is_empty() {
                                     m.push(("rank_by", text(t, "rank_by").into()));
                                 }
+                                // Further beliefs the target must match: {predicate: value}; "$location" is where the actor is.
+                                if let Some(also @ Value::Map(a)) = t.get("also") {
+                                    if !a.is_empty() {
+                                        m.push(("also", also.clone()));
+                                    }
+                                }
                                 Value::map(m)
                             })
                             .collect(),
@@ -186,8 +192,31 @@ fn package_value(doc: &Value) -> Value {
         if !retry.is_empty() {
             m.insert("action_failure_cooldowns".into(), Value::Map(retry));
         }
-        if !list(doc, "perception").is_empty() {
-            m.insert("perception_rules".into(), Value::List(list(doc, "perception").iter().map(|r| crate::world::compile::without(r, &["label", "note"])).collect()));
+        let plain = |section: &str| -> Vec<Value> { list(doc, section).iter().map(|r| crate::world::compile::without(r, &["label", "note"])).collect() };
+        // Perception: the authored rules, then the engine's ready-made sets the project switches on.
+        let mut perception = plain("perception");
+        if list(doc, "perception_presets").iter().any(|p| p.as_str() == Some("affordances")) {
+            for r in animus::affordance_perception() {
+                if !perception.iter().any(|x| text(x, "id") == r.id) {
+                    perception.push(animus::content::perception_to_value(&r));
+                }
+            }
+        }
+        if !perception.is_empty() {
+            m.insert("perception_rules".into(), Value::List(perception));
+        }
+        // How beliefs fade, which actors get how much detail, and the groups that hand out work.
+        for section in ["belief_decay", "collectives"] {
+            if !list(doc, section).is_empty() {
+                m.insert(section.into(), Value::List(plain(section)));
+            }
+        }
+        if let Some(Value::Map(f)) = doc.get("fidelity") {
+            if !list(doc.get("fidelity").unwrap_or(&Value::Null), "rules").is_empty() || f.get("profiles").and_then(Value::as_map).map_or(false, |p| !p.is_empty()) {
+                let mut policy = f.clone();
+                policy.insert("rules".into(), Value::List(list(doc.get("fidelity").unwrap_or(&Value::Null), "rules").iter().map(|r| crate::world::compile::without(r, &["label", "note"])).collect()));
+                m.insert("fidelity".into(), Value::Map(policy));
+            }
         }
     }
     pkg
@@ -270,6 +299,45 @@ pub fn compile(doc: &Value) -> ActorsCompiled {
             }
         }
     }
+    // Rules that turn a world individual into an actor during a run: the link parses them; the roster must have the archetype.
+    let mut seen_promotions = BTreeSet::new();
+    for p in list(doc, "promotions") {
+        let path = format!("promotions/{}", text(p, "id"));
+        if !seen_promotions.insert(text(p, "id")) {
+            push(Severity::Error, "editor", path.clone(), format!("{} is defined more than once", text(p, "id")));
+        }
+        match link::PromotionRule::from_value(&crate::world::compile::without(p, &["label", "note"])) {
+            Err(e) => push(Severity::Error, "runtime", path.clone(), e.message),
+            Ok(rule) => {
+                if !defined("archetypes", &rule.archetype) {
+                    push(Severity::Error, "editor", path.clone(), format!("archetype {:?} does not exist", rule.archetype));
+                }
+                if !uses(doc, "world") {
+                    push(Severity::Warning, "editor", path.clone(), "the project does not use the world module, so nobody is ever promoted".into());
+                } else if !defined("event_types", &rule.event_type) && edict::schema::event(&rule.event_type).is_none() {
+                    push(Severity::Warning, "editor", path.clone(), format!("event type {:?} is not declared", rule.event_type));
+                }
+                for need in rule.needs.keys().filter(|n| !defined("needs", n)) {
+                    push(Severity::Warning, "editor", path.clone(), format!("starting level for {need:?}, which is not a defined need"));
+                }
+            }
+        }
+    }
+    for c in list(doc, "collectives") {
+        let path = format!("collectives/{}", text(c, "id"));
+        let leader = text(c, "speaks_for");
+        if !leader.is_empty() && !defined("actors", leader) {
+            push(Severity::Warning, "editor", path.clone(), format!("{leader:?} is not an actor in the roster (it may be promoted during a run)"));
+        }
+        if !list(doc, "actors").iter().any(|a| list(a, "groups").iter().any(|g| g.as_str() == Some(text(c, "group")))) {
+            push(Severity::Warning, "editor", path, format!("no actor in the roster is in the group {:?}", text(c, "group")));
+        }
+    }
+    for preset in list(doc, "perception_presets") {
+        if preset.as_str() != Some("affordances") {
+            push(Severity::Error, "editor", "perception_presets".into(), format!("unknown perception preset {}; the only one is \"affordances\"", nexus::json::encode(preset)));
+        }
+    }
     for run in list(doc, "actor_runs") {
         for st in list(run, "steps") {
             let path = format!("actor_runs/{}/steps/{}", text(run, "id"), text(st, "id"));
@@ -325,7 +393,17 @@ pub fn bindings(doc: &Value) -> Value {
         .filter(|a| !text(a, "entity").is_empty())
         .map(|a| (text(a, "id").to_string(), Value::map([("entity", text(a, "entity").into()), ("policies", strings(a, "sees"))])))
         .collect();
-    Value::map([("format", "scribe.actor_bindings".into()), ("format_version", 1.into()), ("actions", Value::Map(actions)), ("actors", Value::Map(actors))])
+    let mut b = Value::map([("format", "scribe.actor_bindings".into()), ("format_version", 1.into()), ("actions", Value::Map(actions)), ("actors", Value::Map(actors))]);
+    if let Value::Map(m) = &mut b {
+        // Who becomes an actor during a run, and whether the actors see the world's setup (who is where, what is offered).
+        if !list(doc, "promotions").is_empty() {
+            m.insert("promotions".into(), Value::List(list(doc, "promotions").iter().map(|p| crate::world::compile::without(p, &["label", "note"])).collect()));
+        }
+        if doc.get("perceive_setup") == Some(&Value::Bool(true)) {
+            m.insert("perceive_setup".into(), true.into());
+        }
+    }
+    b
 }
 
 // ------------------------------------------------------------------------------------------------------- run

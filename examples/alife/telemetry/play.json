@@ -1,0 +1,98 @@
+{
+  "bundle_hash": "0b27222a45d348004b99ccb835e4d7b01337fa696f11a91ab0e37fea9f1b8676",
+  "format": "blackaxiom.outcome_telemetry",
+  "records": [
+    {
+      "action": "action:take_work",
+      "actor": "agent:ada",
+      "code": "OK",
+      "completed_tick": 3,
+      "duration": 1,
+      "executor": "executor:default",
+      "intent": "intent.1",
+      "measures": null,
+      "ok": true,
+      "parameters": {
+        "target": "offer:stall"
+      },
+      "requested_tick": 2
+    },
+    {
+      "action": "action:patrol",
+      "actor": "agent:cal",
+      "code": "PRECONDITION_FAILED",
+      "completed_tick": 3,
+      "duration": 1,
+      "executor": "executor:default",
+      "intent": "intent.3",
+      "measures": null,
+      "ok": false,
+      "parameters": {
+        "target": "site:south"
+      },
+      "requested_tick": 2
+    },
+    {
+      "action": "action:patrol",
+      "actor": "agent:gil",
+      "code": "OK",
+      "completed_tick": 3,
+      "duration": 1,
+      "executor": "executor:default",
+      "intent": "intent.4",
+      "measures": null,
+      "ok": true,
+      "parameters": {
+        "target": "site:north"
+      },
+      "requested_tick": 2
+    },
+    {
+      "action": "action:trade",
+      "actor": "agent:ada",
+      "code": "OK",
+      "completed_tick": 4,
+      "duration": 1,
+      "executor": "executor:default",
+      "intent": "intent.5",
+      "measures": null,
+      "ok": true,
+      "parameters": {},
+      "requested_tick": 3
+    },
+    {
+      "action": "action:take_work",
+      "actor": "agent:ben",
+      "code": "OK",
+      "completed_tick": 4,
+      "duration": 2,
+      "executor": "host:view",
+      "intent": "intent.2",
+      "measures": {
+        "effort": 3
+      },
+      "ok": true,
+      "parameters": {
+        "target": "offer:stall"
+      },
+      "requested_tick": 2
+    },
+    {
+      "action": "action:trade",
+      "actor": "agent:ben",
+      "code": "OK",
+      "completed_tick": 6,
+      "duration": 2,
+      "executor": "host:view",
+      "intent": "intent.6",
+      "measures": {
+        "effort": 1
+      },
+      "ok": true,
+      "parameters": {},
+      "requested_tick": 4
+    }
+  ],
+  "seed": 1,
+  "version": 1
+}

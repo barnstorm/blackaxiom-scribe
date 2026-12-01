@@ -13,6 +13,7 @@ pub mod actors;
 pub mod analysis;
 pub mod compiler;
 pub mod bundle;
+pub mod calibration;
 pub mod living;
 pub mod narrative;
 pub mod project;
@@ -40,6 +41,8 @@ pub struct Build {
     pub world: Option<world::Compiled>,
     pub narrative: Option<narrative::NarrativeCompiled>,
     pub actors: Option<actors::ActorsCompiled>,
+    /// Problems in what joins the modules: the project's calibrations.
+    pub joins: Vec<world::Diagnostic>,
 }
 
 impl Build {
@@ -47,6 +50,7 @@ impl Build {
         let mut out: Vec<world::Diagnostic> = self.world.iter().flat_map(|w| w.diagnostics.clone()).collect();
         out.extend(self.narrative.iter().flat_map(|n| n.diagnostics.clone()));
         out.extend(self.actors.iter().flat_map(|a| a.diagnostics.clone()));
+        out.extend(self.joins.iter().cloned());
         out
     }
 
@@ -60,6 +64,7 @@ pub fn build(doc: &Value) -> Build {
         world: uses(doc, "world").then(|| world::compile(doc)),
         narrative: uses(doc, "narrative").then(|| narrative::compile(doc)),
         actors: uses(doc, "actors").then(|| actors::compile(doc)),
+        joins: calibration::check(doc),
     }
 }
 

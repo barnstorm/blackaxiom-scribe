@@ -13,6 +13,22 @@
 //!             {"id": "e3", "kind": "check", "expr": {...EDICT expression...}},
 //!             {"id": "e4", "kind": "condition_met", "condition": "example:lost", "max": 0}]}
 //! ```
+//! A step is a world command by default. Three other kinds stand for what a game's host does with an actor:
+//! ```json
+//! {"tick": 3, "kind": "claim", "actor": "agent:a", "executor": "host:view"}
+//! {"tick": 6, "kind": "release", "actor": "agent:a", "report": {"location": "place:x", "observations": [...]}}
+//! {"tick": 2, "kind": "demand", "actor": "agent:a", "demand": 900}
+//! ```
+//! `host.actions` says how the stand-in host carries out a named action when it is the host's to carry out:
+//! `{"action:id": {"ok": true, "code": "OK", "measures": {"harm": 1}, "commands": [{"command": "...", "params":
+//! {...}}]}}`. In a command's params, `"$actor"` is the acting actor's world individual and `"{name}"` is that
+//! parameter of the intent. With commands, the stand-in host reports the action's outcome once the world has
+//! answered them, the tick after: the action succeeded only if the world carried every command out. `"save_load_at": 5` saves the run after tick 5, loads the save, and carries on from
+//! the loaded copy, so the run also proves that its state survives a save.
+//!
+//! Further expectation kinds: `belief` (an actor believes `fact`, `equals` a value, or is `absent`),
+//! `actor_count`, `fidelity`, `report_count`, `assignment_count`, `outcome_count` and `record_count`.
+//!
 //! Each tick:
 //! 1. The run's steps for that tick are submitted to the world.
 //! 2. The narrative routes its requests.
@@ -36,6 +52,35 @@ fn count_ok(e: &Value, n: i64) -> bool {
 /// Runs one living run: the project exported as a bundle (with the run's graphs) and opened in `link::living`, the
 /// runtime a game uses, with the studio as the host.
 pub fn run(build: &Build, doc: &Value, spec: &Value) -> Result<Value, String> {
+    run_seeded(build, doc, spec, None)
+}
+
+/// An action the stand-in host carried out with world commands, waiting for the world's answer.
+struct Awaiting {
+    intent: String,
+    commands: Vec<String>,
+    ok: bool,
+    code: String,
+    measures: Value,
+}
+
+/// A value with `"$actor"` and `"{name}"` filled in from an intent.
+fn fill(v: &Value, entity: &str, params: &Value) -> Value {
+    match v {
+        Value::Str(s) if s == "$actor" => entity.into(),
+        Value::Str(s) if s.starts_with('{') && s.ends_with('}') && s.len() > 2 => params.get(&s[1..s.len() - 1]).cloned().unwrap_or_else(|| v.clone()),
+        Value::List(l) => Value::List(l.iter().map(|x| fill(x, entity, params)).collect()),
+        Value::Map(m) => Value::Map(m.iter().map(|(k, x)| (k.clone(), fill(x, entity, params))).collect()),
+        other => other.clone(),
+    }
+}
+
+fn matches(v: &Value, wanted: &Value, keys: &[&str]) -> bool {
+    keys.iter().all(|k| wanted.get(k).map_or(true, |w| v.get(k) == Some(w)))
+}
+
+/// As `run`, with the project's seed replaced (calibration runs the same run over many seeds).
+pub fn run_seeded(build: &Build, doc: &Value, spec: &Value, seed: Option<u64>) -> Result<Value, String> {
     if !uses(doc, "world") {
         return Err("a living run needs the world module".into());
     }
@@ -45,8 +90,12 @@ pub fn run(build: &Build, doc: &Value, spec: &Value) -> Result<Value, String> {
         return Err("a living run with graphs needs the narrative module".into());
     }
     let bundle = crate::bundle::export(build, doc, Some(graphs))?;
-    let seed = doc.get("project").and_then(|p| p.get("seed")).and_then(Value::as_int).unwrap_or(1).max(0) as u64;
+    let seed = seed.unwrap_or_else(|| doc.get("project").and_then(|p| p.get("seed")).and_then(Value::as_int).unwrap_or(1).max(0) as u64);
     let mut l = Living::open(&bundle, seed).map_err(|e| e.message)?;
+    let save_load_at = spec.get("save_load_at").and_then(Value::as_int);
+    let mut awaiting: Vec<Awaiting> = Vec::new();
+    let mut settled: std::collections::BTreeMap<String, bool> = std::collections::BTreeMap::new();
+    let mut reloaded_at = Value::Null;
 
     let host = spec.get("host").cloned().unwrap_or(Value::Null);
     let intents_ok = text(&host, "intents") != "fail";
@@ -63,6 +112,23 @@ pub fn run(build: &Build, doc: &Value, spec: &Value) -> Result<Value, String> {
         let tick = l.tick() + 1;
         for s in list(spec, "steps").iter().filter(|s| s.get("tick").and_then(Value::as_int) == Some(tick)) {
             step_no += 1;
+            let at = |e: nexus::NexusError| format!("step at tick {tick} ({} {}): {}", text(s, "kind"), text(s, "actor"), e.message);
+            match text(s, "kind") {
+                "claim" => {
+                    l.claim(text(s, "actor"), text(s, "executor")).map_err(at)?;
+                    continue;
+                }
+                "release" => {
+                    l.release(text(s, "actor"), s.get("report").unwrap_or(&Value::Null)).map_err(at)?;
+                    continue;
+                }
+                "demand" => {
+                    l.set_demand(text(s, "actor"), s.get("demand").and_then(Value::as_int).unwrap_or(0)).map_err(at)?;
+                    continue;
+                }
+                "" | "command" => {}
+                other => return Err(format!("step at tick {tick}: unknown kind {other:?} (command, claim, release or demand)")),
+            }
             let cmd = Value::map([
                 ("id", format!("living:step:{step_no}").as_str().into()),
                 ("type", text(s, "command").into()),
@@ -76,10 +142,48 @@ pub fn run(build: &Build, doc: &Value, spec: &Value) -> Result<Value, String> {
         let report = l.step().map_err(|e| e.message)?;
         // The studio is the host: it answers the actors' and the narrative's requests by the run's policy.
         let mut host_done = Vec::new();
+        let identity: std::collections::BTreeMap<String, String> =
+            l.actors().as_list().unwrap_or(&[]).iter().map(|a| (text(a, "actor").to_string(), text(a, "entity").to_string())).collect();
+        // Actions the host carried out with world commands last tick: the world has answered them now.
+        for w in std::mem::take(&mut awaiting) {
+            let refusal = list(&report, "receipts").iter().find(|r| w.commands.iter().any(|c| c == text(r, "operation_id")) && text(r, "status") != "completed").cloned();
+            let (ok, code) = match (&refusal, w.ok) {
+                (Some(r), _) => (false, if text(r, "code").is_empty() { "WORLD_REFUSED".to_string() } else { text(r, "code").to_string() }),
+                (None, ok) => (ok, w.code.clone()),
+            };
+            l.report_outcome_measured(&w.intent, ok, &code, w.measures.clone()).map_err(|e| e.message)?;
+            settled.insert(w.intent.clone(), ok);
+            host_done.push(Value::from(w.intent.as_str()));
+        }
         for i in l.host_intents().as_list().unwrap_or(&[]).to_vec() {
             let id = text(&i, "intent_id").to_string();
-            l.report_outcome(&id, intents_ok, if intents_ok { "OK" } else { "HOST_REFUSED" }).map_err(|e| e.message)?;
-            host_done.push(Value::from(id.as_str()));
+            // How the stand-in host carries this action out: the run's rule for the action, else its general policy.
+            let how = host.get("actions").and_then(|a| a.get(text(&i, "action_type"))).cloned().unwrap_or(Value::Null);
+            let ok = how.get("ok").and_then(Value::as_bool).unwrap_or(intents_ok);
+            let code = match text(&how, "code") {
+                "" => if ok { "OK" } else { "HOST_REFUSED" },
+                c => c,
+            };
+            let measures = how.get("measures").cloned().unwrap_or(Value::Null);
+            let entity = identity.get(text(&i, "agent_id")).map(String::as_str).unwrap_or("");
+            let mut commands = Vec::new();
+            for (n, c) in list(&how, "commands").iter().enumerate() {
+                let cid = format!("living:host:{id}:{n}");
+                let cmd = Value::map([
+                    ("id", cid.as_str().into()),
+                    ("type", text(c, "command").into()),
+                    ("params", fill(c.get("params").unwrap_or(&Value::map([])), entity, i.get("parameters").unwrap_or(&Value::Null))),
+                ]);
+                l.submit(&cmd).map_err(|e| format!("host command for {id}: {}", e.message))?;
+                commands.push(cid);
+            }
+            if commands.is_empty() || !ok {
+                l.report_outcome_measured(&id, ok, code, measures).map_err(|e| e.message)?;
+                settled.insert(id.clone(), ok);
+                host_done.push(Value::from(id.as_str()));
+            } else {
+                awaiting.push(Awaiting { intent: id, commands, ok, code: code.to_string(), measures });
+            }
         }
         let mut host_requests = Vec::new();
         for r in l.host_requests().as_list().unwrap_or(&[]).to_vec() {
@@ -94,10 +198,8 @@ pub fn run(build: &Build, doc: &Value, spec: &Value) -> Result<Value, String> {
         let intents: Vec<Value> = list(&report, "intents")
             .iter()
             .map(|i| {
-                let status = match text(i, "status") {
-                    "host" => if intents_ok { "committed" } else { "failed" },
-                    other => other,
-                };
+                // A host intent's status is filled in when the stand-in host reports its outcome.
+                let status = text(i, "status");
                 Value::map([
                     ("intent", i.get("id").cloned().unwrap_or(Value::Null)),
                     ("actor", i.get("actor").cloned().unwrap_or(Value::Null)),
@@ -123,8 +225,45 @@ pub fn run(build: &Build, doc: &Value, spec: &Value) -> Result<Value, String> {
             ("narrative_results", report.get("narrative_results").cloned().unwrap_or(Value::List(vec![]))),
             ("host_requests", Value::List(host_requests)),
             ("projections", report.get("projections").cloned().unwrap_or(Value::Null)),
+            ("promoted", report.get("promoted").cloned().unwrap_or(Value::List(vec![]))),
+            ("retired", report.get("retired").cloned().unwrap_or(Value::List(vec![]))),
+            ("fidelity", report.get("fidelity").cloned().unwrap_or(Value::List(vec![]))),
+            ("reports", report.get("reports").cloned().unwrap_or(Value::List(vec![]))),
         ]));
+        if save_load_at == Some(tick) {
+            // The run carries on from a copy loaded from its own save.
+            let before = (l.world_hash(), l.actors(), l.telemetry());
+            let loaded = Living::load(&bundle, &l.save()).map_err(|e| format!("loading the save made after tick {tick}: {}", e.message))?;
+            if (loaded.world_hash(), loaded.actors(), loaded.telemetry()) != before {
+                return Err(format!("the save made after tick {tick} does not load to the same world, actors and outcomes"));
+            }
+            l = loaded;
+            reloaded_at = tick.into();
+        }
     }
+    // What became of each intent the host carried out: committed, failed, or still pending when the run stopped.
+    let host_status = |i: &mut Value| {
+        if text(i, "status") == "host" {
+            let status = match settled.get(text(i, "intent")) {
+                Some(true) => "committed",
+                Some(false) => "failed",
+                None => "pending",
+            };
+            if let Value::Map(m) = i {
+                m.insert("status".into(), status.into());
+            }
+        }
+    };
+    intent_log.iter_mut().for_each(host_status);
+    for t in ticks.iter_mut() {
+        if let Value::Map(m) = t {
+            if let Some(Value::List(intents)) = m.get_mut("intents") {
+                intents.iter_mut().for_each(host_status);
+            }
+        }
+    }
+    let telemetry = l.telemetry();
+    let (identity, assignments) = (l.actors(), l.assignments());
     let world = l.world();
 
     // Expectations.
@@ -146,6 +285,7 @@ pub fn run(build: &Build, doc: &Value, spec: &Value) -> Result<Value, String> {
                 let n = intent_log
                     .iter()
                     .filter(|i| (text(e, "action").is_empty() || text(i, "action") == text(e, "action")) && (text(e, "status").is_empty() || text(i, "status") == text(e, "status")))
+                    .filter(|i| (text(e, "actor").is_empty() || text(i, "actor") == text(e, "actor")) && (text(e, "route").is_empty() || text(i, "route") == text(e, "route")))
                     .count() as i64;
                 (count_ok(e, n), Value::from(n))
             }
@@ -182,6 +322,51 @@ pub fn run(build: &Build, doc: &Value, spec: &Value) -> Result<Value, String> {
                 let n = all_events.iter().filter(|x| x.event_type == "world.condition_met" && x.payload.get("condition") == Some(&Value::from(text(e, "condition")))).count() as i64;
                 (count_ok(e, n), Value::from(n))
             }
+            "belief" => {
+                // What an actor believes about `fact` (subject.predicate) at the end of the run.
+                let held = animus::content::split_fact(text(e, "fact"))
+                    .and_then(|(s, p)| l.kernel().beliefs.get(text(e, "actor")).and_then(|b| b.beliefs.get(&(s.to_string(), p.to_string()))))
+                    .map(|b| b.value.clone());
+                let ok = match (e.get("absent") == Some(&Value::Bool(true)), &held) {
+                    (true, h) => h.is_none(),
+                    (false, Some(v)) => e.get("equals").map_or(true, |w| w == v),
+                    (false, None) => false,
+                };
+                (ok, held.unwrap_or(Value::Null))
+            }
+            "actor_count" => {
+                // Actors bound to a world individual at the end of the run, optionally of one archetype.
+                let n = list(&Value::map([("a", identity.clone())]), "a")
+                    .iter()
+                    .filter(|a| text(e, "archetype").is_empty() || l.kernel().agents.get(text(a, "actor")).map_or(false, |r| r.archetype == text(e, "archetype")))
+                    .filter(|a| text(e, "entity").is_empty() || text(a, "entity") == text(e, "entity"))
+                    .count() as i64;
+                (count_ok(e, n), Value::from(n))
+            }
+            "fidelity" => {
+                let f = l.fidelity(text(e, "actor"));
+                (f != Value::Null && matches(&f, e, &["profile", "executor", "claimed"]), f)
+            }
+            "report_count" => {
+                // News worded by the world's report templates; with `individual`, only what that individual could tell.
+                let who = Some(text(e, "individual")).filter(|i| !i.is_empty());
+                let n = l.reports(0, who).as_list().unwrap_or(&[]).iter().filter(|r| text(e, "report").is_empty() || text(r, "template_id") == text(e, "report")).count() as i64;
+                (count_ok(e, n), Value::from(n))
+            }
+            "assignment_count" => {
+                let n = assignments.as_list().unwrap_or(&[]).iter().filter(|a| matches(a, e, &["status", "recipient", "target", "issuer"])).count() as i64;
+                (count_ok(e, n), Value::from(n))
+            }
+            "outcome_count" => {
+                let n = list(&telemetry, "records").iter().filter(|r| matches(r, e, &["action", "actor", "executor", "ok", "code"])).count() as i64;
+                (count_ok(e, n), Value::from(n))
+            }
+            "record_count" => {
+                // Records in one of the world's tables whose fields equal those in `where`.
+                let wanted = e.get("where").and_then(Value::as_map).cloned().unwrap_or_default();
+                let n = world.state().recs(text(e, "table")).filter(|(_, r)| wanted.iter().all(|(k, v)| r.get(k) == Some(v))).count() as i64;
+                (count_ok(e, n), Value::from(n))
+            }
             "check" => match Expr::parse(e.get("expr").unwrap_or(&Value::Null)) {
                 Err(err) => (false, Value::from(err.message.as_str())),
                 Ok(x) => match x.eval(&mut state, None) {
@@ -202,5 +387,10 @@ pub fn run(build: &Build, doc: &Value, spec: &Value) -> Result<Value, String> {
         ("terminal", Value::List(world.terminal_conditions().into_iter().map(Value::from).collect())),
         ("projections", Value::Map(world.content().projections.iter().map(|p| (p.id.clone(), world.projection(&p.id))).collect())),
         ("world_hash", world.state_hash().into()),
+        ("seed", (seed as i64).into()),
+        ("actors", identity),
+        ("assignments", assignments),
+        ("telemetry", telemetry),
+        ("reloaded_at", reloaded_at),
     ]))
 }

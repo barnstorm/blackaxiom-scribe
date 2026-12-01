@@ -159,6 +159,32 @@ impl StudioState {
                     Err(e) => err(e),
                 }
             }
+            ("POST", "/api/living_run") => {
+                if self.built.errors() > 0 {
+                    return err(format!("Fix {} error(s) before running.", self.built.errors()));
+                }
+                let run = match self.find(&req, "run", "run_id", "living_runs") {
+                    Ok(r) => r,
+                    Err(e) => return err(e),
+                };
+                match crate::living::run(&self.built, &self.project.doc, &run) {
+                    Ok(report) => (200, report),
+                    Err(e) => err(e),
+                }
+            }
+            ("POST", "/api/calibration") => {
+                if self.built.errors() > 0 {
+                    return err(format!("Fix {} error(s) before running.", self.built.errors()));
+                }
+                let spec = match self.find(&req, "calibration", "calibration_id", "calibrations") {
+                    Ok(c) => c,
+                    Err(e) => return err(e),
+                };
+                match crate::calibration::run(&self.built, &self.project.doc, &spec, Some(&self.project.dir)) {
+                    Ok(report) => (200, report),
+                    Err(e) => err(e),
+                }
+            }
             ("POST", "/api/reach") => {
                 let Some(package) = self.built.narrative.as_ref().and_then(|n| n.package.as_ref()) else {
                     return err("the narrative does not compile");

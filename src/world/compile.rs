@@ -296,6 +296,52 @@ pub fn compile(doc: &Value) -> Compiled {
         setup.push((intent(&format!("setup:society:{id}"), command, params), path));
     }
 
+    // Places that offer work, and entities held from the start: society commands with their own sections, run
+    // after the society records they refer to.
+    ids(doc, "offers", &mut d);
+    for o in list(doc, "offers") {
+        let id = text(o, "id");
+        let path = format!("offers/{id}");
+        let mut params = vec![("id", id.into()), ("place", text(o, "place").into()), ("action", text(o, "action").into()), ("capacity", o.get("capacity").and_then(Value::as_int).unwrap_or(1).into())];
+        if let Some(open) = o.get("open").and_then(Value::as_bool) {
+            params.push(("open", open.into()));
+        }
+        if !list(o, "tags").is_empty() {
+            params.push(("tags", Value::List(list(o, "tags").to_vec())));
+        }
+        let params = Value::map(params);
+        if let Err(e) = edict::domain::check("core:offer_work", &params) {
+            d.error(&path, e.message);
+            continue;
+        }
+        if !list(doc, "world_actions").iter().any(|a| text(a, "id") == text(o, "action")) {
+            d.warn(&path, format!("{:?} is not a world action, so nothing is limited by this offer", text(o, "action")));
+        }
+        setup.push((intent(&format!("setup:offer:{id}"), "core:offer_work", params), path));
+    }
+    ids(doc, "holds", &mut d);
+    for h in list(doc, "holds") {
+        let id = text(h, "id");
+        let path = format!("holds/{id}");
+        let mut params = vec![("id", id.into()), ("entity", text(h, "entity").into()), ("holder", text(h, "holder").into()), ("refuses", Value::List(list(h, "refuses").to_vec()))];
+        if let Some(until) = h.get("until").and_then(Value::as_int) {
+            params.push(("until", until.into()));
+        }
+        if !text(h, "reason").is_empty() {
+            params.push(("reason", text(h, "reason").into()));
+        }
+        let params = Value::map(params);
+        if let Err(e) = edict::domain::check("core:place_hold", &params) {
+            d.error(&path, e.message);
+            continue;
+        }
+        if list(h, "refuses").is_empty() {
+            d.error(&path, "a hold refuses at least one operation, or \"*\" for all");
+            continue;
+        }
+        setup.push((intent(&format!("setup:hold:{id}"), "core:place_hold", params), path));
+    }
+
     // Rules go through the runtime parser first; reference checks follow on what it accepted.
     if let Some(p) = &mut package {
         for r in list(doc, "rules") {
@@ -338,6 +384,34 @@ pub fn compile(doc: &Value) -> Compiled {
         for x in list(doc, "conditions") {
             if let Err(e) = p.content.add_condition(&without(x, &["label", "note"])) {
                 d.runtime(&format!("conditions/{}", text(x, "id")), e.message);
+            }
+        }
+        // Events only those present may read: an event type marked `witnessed`, or an engine event type listed
+        // in `witnessed_events`.
+        for (id, e) in &ix.events {
+            if e.get("witnessed") == Some(&Value::Bool(true)) {
+                p.content.witnessed_events.insert(id.to_string());
+            }
+        }
+        for t in list(doc, "witnessed_events") {
+            match t.as_str() {
+                Some(t) if ix.events.contains_key(t) || schema::event(t).is_some() => {
+                    p.content.witnessed_events.insert(t.to_string());
+                }
+                _ => d.error("witnessed_events", format!("{} is not an event type", json::encode(t))),
+            }
+        }
+        // How events read as news.
+        for x in list(doc, "reports") {
+            let path = format!("reports/{}", text(x, "id"));
+            match p.content.add_report(&without(x, &["label", "note"])) {
+                Err(e) => d.runtime(&path, e.message),
+                Ok(()) => {
+                    let ty = text(x, "event_type");
+                    if !ix.events.contains_key(ty) && schema::event(ty).is_none() {
+                        d.warn(&path, format!("event type {ty:?} is not declared, so this report never appears"));
+                    }
+                }
             }
         }
     }

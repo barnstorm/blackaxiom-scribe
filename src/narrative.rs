@@ -133,7 +133,10 @@ fn reference_checks(doc: &Value) -> Vec<Diagnostic> {
             "entity_type" if !defined("entity_types", &u.id) && !BUILTIN_ENTITY_TYPES.contains(&u.id.as_str()) => {
                 warn(&u, format!("entity type {:?} is not declared in Shared symbols", u.id))
             }
-            "entity" if uses(doc, "world") && !defined("entities", &u.id) => warn(&u, format!("{:?} is not an instance in the world's initial state", u.id)),
+            // A role may be filled by an entity, or by an individual (or other record) the world's society creates.
+            "entity" if uses(doc, "world") && !defined("entities", &u.id) && !list(doc, "society").iter().any(|e| e.get("params").map_or(false, |p| text(p, "id") == u.id)) => {
+                warn(&u, format!("{:?} is not an instance in the world's initial state", u.id))
+            }
             _ => {}
         }
     }

@@ -507,7 +507,8 @@ function select(sel) {
   if (["entity_type", "resource", "event_type", "relationship_kind"].includes(sel.kind)) UI.view = "structure";
   if (["rule", "step"].includes(sel.kind)) UI.view = "behaviour";
   if (["graph", "beat", "edge", "oblig"].includes(sel.kind)) UI.view = "narrative";
-  if (["need", "goal", "action", "archetype", "actor"].includes(sel.kind)) UI.view = "actors";
+  if (["need", "goal", "action", "archetype", "actor", "life_settings"].includes(sel.kind)) UI.view = "actors";
+  if (LIFE[sel.kind] && LIFE[sel.kind].view) UI.view = LIFE[sel.kind].view;
   if (sel.kind === "actor") UI.actor = sel.id;
   render();
 }
@@ -517,6 +518,8 @@ function goTo(path) {
   const [section, id, part, sub] = path.split("/");
   const kinds = { entity_types: "entity_type", resources: "resource", event_types: "event_type", relationship_kinds: "relationship_kind", rules: "rule", checks: "check" };
   if (section === "project" || section === "package") return select({ kind: "package" });
+  if (LIFE_SECTION[section]) return select({ kind: LIFE_SECTION[section], id });
+  if (section === "fidelity" || section === "perception_presets") return select({ kind: "life_settings" });
   if (section === "graphs") {
     UI.graph = id;
     const kind = { nodes: "beat", obligations: "oblig", edges: "edge" }[part];
@@ -900,7 +903,7 @@ function removeSelected() {
   if (s.kind === "step") { UI.sel = { kind: "package" }; return mutate((doc) => { const sc = doc.scenarios.find((x) => x.id === UI.scenario); sc.steps = sc.steps.filter((x) => x.id !== s.id); }); }
   if (s.kind === "rule" && s.part === "effect") { UI.sel = { kind: "rule", id: s.id }; return mutate((doc) => doc.rules.find((r) => r.id === s.id).effects.splice(s.index, 1)); }
   if (s.kind === "rule" && s.part === "condition") { UI.sel = { kind: "rule", id: s.id }; return mutate((doc) => delete doc.rules.find((r) => r.id === s.id).condition); }
-  const section = sections[s.kind];
+  const section = sections[s.kind] || (LIFE[s.kind] || {}).section;
   if (!section) return;
   UI.sel = { kind: "package" };
   mutate((doc) => { doc[section] = doc[section].filter((x) => x.id !== s.id); });
@@ -938,7 +941,7 @@ function idField(section, def, kind) {
 
 function renderInspector() {
   const s = UI.sel, box = $("insp");
-  const view = { package: inspPackage, entity_type: inspType, resource: inspResource, event_type: inspEvent, relationship_kind: inspRelKind, rule: inspRule, step: inspStep, check: inspCheck, graph: inspGraph, beat: inspBeat, edge: inspEdge, oblig: inspOblig, need: inspNeed, goal: inspGoal, action: inspAction, archetype: inspArchetype, actor: inspActor }[s.kind];
+  const view = { package: inspPackage, entity_type: inspType, resource: inspResource, event_type: inspEvent, relationship_kind: inspRelKind, rule: inspRule, step: inspStep, check: inspCheck, graph: inspGraph, beat: inspBeat, edge: inspEdge, oblig: inspOblig, need: inspNeed, goal: inspGoal, action: inspAction, archetype: inspArchetype, actor: inspActor }[s.kind] || LIFE_VIEWS[s.kind];
   let kids = view ? view(s) : null;
   if (kids && SHARED[s.kind]) kids = [kids, usedIn(s)];
   fill(box, kids || h("p", { class: "muted" }, "Select something on the canvas to edit it."));
@@ -998,6 +1001,8 @@ function inspEvent(s) {
   const listeners = D("rules").filter((r) => triggerOf(r).type === ev.id);
   return [h("h3", {}, "Event type"), h("p", { class: "sub" }, "A signal a rule or a command emits, and rules can react to."), diagList("event_types/" + ev.id),
     field("Name", textIn("label", ev.label, (v) => up((x) => { x.label = v; }))), idField("event_types", ev, "event_type"),
+    uses("world") ? field("", h("label", { style: "display:block;font-weight:400" }, h("input", { "data-fk": "ev.wit", type: "checkbox", checked: ev.witnessed === true, onchange: (e) => up((x) => { if (e.target.checked) x.witnessed = true; else delete x.witnessed; }) }), " Witnessed: only those present may know of it"),
+      "The world records who was at the place when it happened. Only they perceive it, and only they can tell of it.") : null,
     h("h4", {}, "Payload fields"),
     (ev.fields || []).map((f, i) => h("div", { class: "listrow" },
       textIn("f" + i, f.name, (v) => up((x) => { x.fields[i].name = v; }), { placeholder: "name" }),
@@ -1669,7 +1674,10 @@ function inspGraph(s) {
           (v) => setRole(i, (x) => { x.mode = v; if (v !== "fixed") delete x.entity; if (v !== "context") delete x.context_key; if (v === "fixed") x.entity = x.entity || ""; if (v === "context") x.context_key = x.context_key || ""; })))),
       r.mode === "fixed" ? field("Entity", uses("world") ? selectIn("role." + i + ".entity", r.entity || "", D("entities").map((e) => [e.id, e.id]), (v) => setRole(i, (x) => { x.entity = v; })) : textIn("role." + i + ".entity", r.entity, (v) => setRole(i, (x) => { x.entity = v; }), { class: "mono" }),
         uses("world") ? "An instance from the world's initial state." : null) : null,
-      r.mode === "context" ? field("Context key", textIn("role." + i + ".ctx", r.context_key, (v) => setRole(i, (x) => { x.context_key = v; }))) : null)),
+      r.mode === "context" ? field("Context key", textIn("role." + i + ".ctx", r.context_key, (v) => setRole(i, (x) => { x.context_key = v; }))) : null,
+      field("While it has the role, the world refuses", textIn("role." + i + ".hold", ((r.hold || {}).refuses || []).join(", "), (v) => setRole(i, (x) => { const l = v.split(",").map((y) => y.trim()).filter(Boolean); if (l.length) x.hold = Object.assign({ reason: "" }, x.hold, { refuses: l }); else delete x.hold; }), { class: "mono" }),
+        "Comma-separated world commands or world actions, or * for everything. The progression asks the world for the hold when the role is filled and gives it back when it ends. Empty: no hold."),
+      r.hold ? field("Reason", textIn("role." + i + ".why", r.hold.reason, (v) => setRole(i, (x) => { x.hold.reason = v; })), "Shown in the refusal.") : null)),
     h("button", { onclick: () => editGraph((x) => { (x.roles = x.roles || []).push({ id: uniq(x.roles, namespace() + ":role"), entity_type: (D("entity_types")[0] || {}).id || "individual", mode: "dynamic" }); }) }, "+ Role"),
     h("div", {}, removeButton("Remove progression"))];
 }
@@ -2157,6 +2165,7 @@ function inspAction(s) {
     h("div", { class: "two" }, field("Cost", intIn("a.cost", a.cost === undefined ? 1 : a.cost, (v) => up((x) => { x.cost = Math.max(0, v || 0); }), { min: 0 }), "The planner picks the cheapest chain."),
       field("Takes (ticks)", intIn("a.dur", a.duration_ticks === undefined ? 1 : a.duration_ticks, (v) => up((x) => { x.duration_ticks = Math.max(0, v || 0); }), { min: 0 }))),
     field("Capabilities needed", textIn("a.caps", (a.capabilities || []).join(", "), (v) => up((x) => { x.capabilities = v.split(",").map((y) => y.trim()).filter(Boolean); })), "Comma-separated. Only actors whose archetype has all of them can plan this."),
+    targetsEditor(a, up),
     h("h4", {}, "When it is really carried out"),
     h("p", { class: "help" }, "The kernel only predicts. What actually happens is up to the host; this is what the studio's stand-in host does, and what is exported for a real host."),
     h("div", { class: "two" }, field("Eases this need", selectIn("a.sat", (a.satisfies || {}).need || "", [["", "none"]].concat(D("needs").map((n) => [n.id, label(n)])), (v) => up((x) => { if (v) x.satisfies = { need: v, amount: (x.satisfies || {}).amount || 300 }; else delete x.satisfies; }))),
@@ -2333,6 +2342,7 @@ function libraryGroups() {
     g("runs", "Runs", D("actor_runs").map((r) => libItem({ kind: "actor_run", id: r.id }, "inject", label(r), r.id === UI.actorRun ? "shown" : "")), null, "Add one with ▶ Run actors.");
     shared();
   }
+  lifeGroups(v, g);
   return groups;
 }
 function renderLibrary(adders) {
@@ -2345,11 +2355,11 @@ function renderLibrary(adders) {
     const items = q ? grp.items.filter((i) => i.hay.includes(q)) : grp.items;
     if (q && !items.length) continue;
     const closed = !q && LIB.closed.has(grp.key);
-    const add = adderFor(grp.adder);
+    const add = typeof grp.adder === "function" ? { click: grp.adder } : adderFor(grp.adder);
     out.push(h("div", { class: "grp2" },
       h("div", { class: "gh", onclick: () => { if (LIB.closed.has(grp.key)) LIB.closed.delete(grp.key); else LIB.closed.add(grp.key); renderPalette(); } },
         h("span", { class: "tw" }, closed ? "▸" : "▾"), h("span", { class: "gt" }, grp.title), h("span", { class: "gc" }, grp.items.length || ""),
-        add || grp.key === "roster" ? h("button", { class: "plus", title: "Add: " + grp.adder, onclick: (e) => { e.stopPropagation(); LIB.closed.delete(grp.key); if (grp.key === "roster") addArchetype(); else add.click(); } }, "+") : null),
+        add || grp.key === "roster" ? h("button", { class: "plus", title: typeof grp.adder === "function" ? "Add to " + grp.title : "Add: " + grp.adder, onclick: (e) => { e.stopPropagation(); LIB.closed.delete(grp.key); if (grp.key === "roster") addArchetype(); else add.click(); } }, "+") : null),
       closed ? null : items.length ? items.map((i) => i.el()) : h("div", { class: "empty" }, grp.empty)));
   }
   return out;
@@ -2526,6 +2536,293 @@ window.addEventListener("keydown", (e) => {
   libDrag = null; document.body.classList.remove("dragging");
   document.querySelectorAll(".drop").forEach((n) => n.classList.remove("drop"));
 });
+
+// ============================================================================================ life: sections edited as forms
+// What makes a world lived in: work a place offers, holds, how events read as news, how beliefs fade, groups that
+// hand out work, bystanders who become actors, how much detail each actor gets, and the runs that prove all three
+// engines together. None of these has a box on a canvas; each is a library item with a form in the inspector.
+const lifeGet = (o, path) => path.split(".").reduce((x, k) => (x === null || x === undefined ? undefined : x[k]), o);
+function lifeSet(o, path, v) {
+  const keys = path.split("."), last = keys.pop();
+  let x = o;
+  for (const k of keys) { if (!x[k] || typeof x[k] !== "object") x[k] = {}; x = x[k]; }
+  if (v === undefined || v === null || v === "") delete x[last]; else x[last] = v;
+}
+const societyIds = (command) => (S.doc.society || []).filter((e) => e.command === command && e.params && e.params.id).map((e) => [e.params.id, (e.params.name || e.params.display_name || e.params.id) + "  ·  " + e.params.id]);
+const LIFE_OPTS = {
+  places: () => societyIds("core:create_place"),
+  held: () => societyIds("core:create_individual").concat(D("entities").map((e) => [e.id, e.id])),
+  worldActions: () => D("world_actions").map((a) => [a.id, label(a)]),
+  archetypes: () => D("archetypes").map((a) => [a.id, label(a)]),
+  anyArchetype: () => [["", "every archetype"]].concat(D("archetypes").map((a) => [a.id, label(a)])),
+  leader: () => [["", "nobody: it pools what its members believe"]].concat(D("actors").map((a) => [a.id, a.id])),
+  groups: () => [...new Set(D("actors").flatMap((a) => a.groups || []))].map((g) => [g, g]),
+  events: () => allEventTypes(),
+  severity: () => [["info", "info"], ["notice", "notice"], ["warning", "warning"], ["critical", "critical"]],
+  promoted: () => [["$subject", "the event's subject"], ["$actor", "whoever did it"], ["$witnesses", "everyone who saw it"]],
+  whenFull: () => [["refuse", "nobody more is promoted"], ["retire_oldest", "the oldest promoted actor is retired"]],
+  livingRuns: () => D("living_runs").map((r) => [r.id, label(r)]),
+  actions: () => D("actions").map((a) => [a.id, label(a)]),
+  profiles: () => [["embodied", "embodied"], ["individual", "individual"], ["event_based", "event based"], ["aggregate", "aggregate"]],
+  graphs: () => D("graphs").map((g) => [g.id, label(g)]),
+};
+// One control for one field. Types: text, mono, int, bool, select, pick (a select that keeps an unknown value),
+// list (comma-separated), ints, value (true, false, a number or text), json, rows.
+function lifeControl(fk, f, v, set) {
+  const opts = f.opts ? LIFE_OPTS[f.opts]() : [];
+  switch (f.type) {
+    case "int": return intIn(fk, v === undefined ? (f.blank ? "" : f.def === undefined ? 0 : f.def) : v, (n) => set(n === null ? (f.blank ? undefined : f.def || 0) : n), f.min === undefined ? {} : { min: f.min });
+    case "bool": return h("label", { style: "display:block;font-weight:400" }, h("input", { "data-fk": fk, type: "checkbox", checked: v === undefined ? !!f.def : !!v, onchange: (e) => set(e.target.checked) }), " " + (f.text || ""));
+    case "select": return selectIn(fk, v === undefined ? "" : v, opts, (x) => set(x));
+    case "pick": return [textIn(fk, v, (x) => set(x), { class: "mono", list: fk + ".opts" }), h("datalist", { id: fk + ".opts" }, opts.map((o) => h("option", { value: o[0] }, o[1])))];
+    case "list": return textIn(fk, (v || []).join(", "), (x) => set(x.split(",").map((y) => y.trim()).filter(Boolean)), { class: "mono" });
+    case "ints": return textIn(fk, (v || []).join(", "), (x) => set(x.split(",").map((y) => parseInt(y.trim(), 10)).filter((n) => Number.isFinite(n))), { class: "mono" });
+    case "value": return textIn(fk, v === undefined ? "" : typeof v === "string" ? v : JSON.stringify(v), (x) => set(x === "" ? undefined : parseValue(x)), { class: "mono" });
+    case "json": return jsonIn(fk, v === undefined ? f.def : v, (x) => set(x === null ? undefined : x));
+    case "rows": return lifeRows(fk, f, v || [], set);
+    default: return textIn(fk, v, (x) => set(x), f.type === "mono" ? { class: "mono" } : {});
+  }
+}
+function lifeFields(fk, def, fields, change) {
+  return fields.map((f) => f.type === "rows" ? [h("h4", {}, f.label), f.help ? h("p", { class: "help" }, f.help) : null, lifeControl(fk + "." + f.key, f, lifeGet(def, f.key), (v) => change(f.key, v))]
+    : field(f.type === "bool" ? "" : f.label, lifeControl(fk + "." + f.key, f, lifeGet(def, f.key), (v) => change(f.key, v)), f.help));
+}
+// A list of small records, each shown as its own block.
+function lifeRows(fk, f, rows, set) {
+  const put = (i, key, v) => set(rows.map((r, j) => { if (j !== i) return r; const c = clone(r); lifeSet(c, key, v); return c; }));
+  return [rows.map((r, i) => h("div", { class: "sect" },
+      h("div", { class: "sh" }, h("span", {}, r.id || f.one + " " + (i + 1)), h("span", { style: "flex:1" }), h("button", { class: "ghost", title: "Remove", onclick: () => set(rows.filter((_, j) => j !== i)) }, "✕")),
+      lifeFields(fk + "." + i, r, f.cols, (key, v) => put(i, key, v)))),
+    h("button", { onclick: () => set(rows.concat([f.make(rows)])) }, "+ " + f.one)];
+}
+const LIFE = {
+  offer: { section: "offers", view: "structure", color: "resource", title: "Work on offer", base: "offer:work",
+    sub: "A place offers a world action to a limited number at once. An actor must be at the place and hold one of its places before the world lets it do the action; the place is freed when the actor leaves.",
+    make: () => ({ label: "New offer", place: (LIFE_OPTS.places()[0] || [""])[0], action: (D("world_actions")[0] || {}).id || "", capacity: 1 }),
+    brief: (o) => o.place || "",
+    fields: [{ key: "place", label: "Place", type: "pick", opts: "places", help: "A place the world's society creates." },
+      { key: "action", label: "World action offered", type: "pick", opts: "worldActions", help: "Once any place offers an action, nobody may do it without one of the places." },
+      { key: "capacity", label: "How many at once", type: "int", def: 1, min: 1 },
+      { key: "open", type: "bool", def: true, text: "Open to new takers at the start" },
+      { key: "tags", label: "Tags", type: "list", help: "Comma-separated. For the host and for rules; the world does not read them." }] },
+  hold: { section: "holds", view: "structure", color: "inject", title: "Hold", base: "hold:kept",
+    sub: "Keeps something available from the start: the world refuses the named operations on it, for everyone, until the holder releases the hold or it lapses. A progression can also hold whoever fills one of its roles.",
+    make: () => ({ label: "New hold", entity: (LIFE_OPTS.held()[0] || [""])[0], holder: namespace() + ":keeper", refuses: ["core:deactivate_individual"], reason: "" }),
+    brief: (x) => x.entity || "",
+    fields: [{ key: "entity", label: "Who or what is held", type: "pick", opts: "held" },
+      { key: "holder", label: "Held by", type: "mono", help: "Only this holder can release it." },
+      { key: "refuses", label: "The world refuses", type: "list", help: "Comma-separated world commands or world actions, or * for everything." },
+      { key: "until", label: "Lapses at tick", type: "int", blank: true, help: "Empty: it lasts until it is released." },
+      { key: "reason", label: "Reason", type: "text", help: "Shown in the refusal." }] },
+  report: { section: "reports", view: "behaviour", color: "event", title: "Report", base: "report:news",
+    sub: "How an event reads as news. The host gets every report; asked on behalf of one person, the world gives only the reports of events that person could read, so a witnessed event is news only from those who were there.",
+    make: () => ({ label: "New report", event_type: (allEventTypes()[0] || [""])[0], severity: "info", title: "Something happened at {place}", body: "" }),
+    brief: (r) => r.severity || "",
+    fields: [{ key: "event_type", label: "For events of type", type: "select", opts: "events" },
+      { key: "severity", label: "Severity", type: "select", opts: "severity" },
+      { key: "title", label: "Title", type: "text", help: "{name} is a payload field; {actor}, {subject}, {place} and {tick} are the event's own." },
+      { key: "body", label: "Body", type: "text" },
+      { key: "where", label: "Only when the payload has", type: "json", def: {}, help: "Field and value pairs, as JSON. Empty: every event of the type." }] },
+  belief_decay: { section: "belief_decay", view: "actors", color: "inject", title: "Fading belief", base: "decay:fades",
+    sub: "A belief loses confidence each tick it is not confirmed, and is forgotten once it is low enough. Without a rule for its kind, a belief keeps its confidence.",
+    make: () => ({ label: "New fading rule", predicate: "*", per_tick: 50, forget_at: 100 }),
+    brief: (r) => r.predicate || "",
+    fields: [{ key: "predicate", label: "Kind of belief", type: "mono", help: "The part after the dot in subject.kind. * is every kind without a rule of its own." },
+      { key: "archetype", label: "For", type: "select", opts: "anyArchetype" },
+      { key: "per_tick", label: "Confidence lost per tick", type: "int", min: 0, help: "Confidence runs from 0 to 1000." },
+      { key: "forget_at", label: "Forgotten at or below", type: "int", min: 0 }] },
+  collective: { section: "collectives", view: "actors", color: "type", title: "Collective", base: "collective:group",
+    sub: "A group that hands work to its members. It ranks the targets it believes in and tells members where to go. It reads beliefs only, never the world, so a wrong belief sends a member somewhere the world then refuses.",
+    make: () => ({ label: "New collective", group: (LIFE_OPTS.groups()[0] || ["group:members"])[0], targets: { believed: "trouble", equals: true }, score: [], per_target: 1, max_active: 0, assigns: "ordered_to", lease_ticks: 10, interval: 1, priority_class: 10, compulsory: false }),
+    brief: (c) => c.group || "",
+    fields: [{ key: "group", label: "Members are the actors in group", type: "pick", opts: "groups", help: "An actor's groups are listed on the actor." },
+      { key: "speaks_for", label: "Decides on the beliefs of", type: "select", opts: "leader" },
+      { key: "targets.believed", label: "A target is anything believed to have", type: "mono", help: "The kind of belief, for example trouble." },
+      { key: "targets.equals", label: "equal to", type: "value", help: "true, false, a number or text. Empty: any value." },
+      { key: "score", label: "Ranking", type: "rows", one: "term", help: "A target's rank is the sum of each believed number about it times its weight. Highest first.", make: () => ({ belief: "size", weight: 1 }),
+        cols: [{ key: "belief", label: "Believed number", type: "mono" }, { key: "weight", label: "Weight", type: "int", def: 1 }] },
+      { key: "min_score", label: "Leave alone targets ranked below", type: "int", blank: true },
+      { key: "per_target", label: "Members per target", type: "int", def: 1, min: 1 },
+      { key: "max_active", label: "Most orders open at once", type: "int", min: 0, help: "0 for no limit." },
+      { key: "assigns", label: "A member is told", type: "mono", help: "It comes to believe target.this = true, and false again when the order ends. Its goals and actions use that belief like any other." },
+      { key: "capabilities", label: "A member needs (capabilities)", type: "list" },
+      { key: "lease_ticks", label: "An order lapses after (ticks)", type: "int", def: 10, min: 1 },
+      { key: "interval", label: "Ticks between rounds", type: "int", def: 1, min: 1 },
+      { key: "priority_class", label: "Priority class", type: "int", help: "A member busy with a goal of a higher class declines, unless the order is compulsory." },
+      { key: "compulsory", type: "bool", text: "Compulsory" }] },
+  promotion: { section: "promotions", view: "actors", color: "ok", title: "Promotion", base: "promotion:noticed",
+    sub: "Turns a world individual into an actor during a run, when an event of this type concerns it. The new actor stands for the same individual from then on, and starts from what it could see of the event.",
+    make: () => ({ label: "New promotion", event_type: (allEventTypes()[0] || [""])[0], individual: "$subject", archetype: (D("archetypes")[0] || {}).id || "", agent_prefix: "agent", cap: 0, when_full: "refuse", beliefs: [] }),
+    brief: (p) => p.event_type || "",
+    fields: [{ key: "event_type", label: "When an event of type", type: "select", opts: "events" },
+      { key: "individual", label: "concerns", type: "pick", opts: "promoted", help: "$subject, $actor, $witnesses, or the name of a payload field that holds an individual." },
+      { key: "archetype", label: "it becomes a", type: "select", opts: "archetypes" },
+      { key: "agent_prefix", label: "Actor identifier prefix", type: "mono", help: "The actor is this prefix and the individual's name. Empty keeps the individual's identifier." },
+      { key: "cap", label: "Most actors kept by this rule", type: "int", min: 0, help: "0 for no limit." },
+      { key: "when_full", label: "When that many exist", type: "select", opts: "whenFull" },
+      { key: "capabilities", label: "Can do (capabilities)", type: "list" },
+      { key: "policies", label: "May also read (visibility policies)", type: "list" },
+      { key: "needs", label: "Needs start at", type: "json", def: {}, help: "Need and level, as JSON." },
+      { key: "beliefs", label: "Starts believing", type: "rows", one: "belief", help: "Besides what it saw of the event. The subject agent is the new actor itself.", make: () => ({ subject: "agent", predicate: "noticed", value: true }),
+        cols: [{ key: "subject", label: "Subject", type: "mono" }, { key: "predicate", label: "Kind", type: "mono" }, { key: "value", label: "Value", type: "value" }] }] },
+  living_run: { section: "living_runs", color: "inject", title: "Living run", base: "run:proof",
+    sub: "The world, the actors and the narrative running together through the adapters a game uses, with the studio standing in for the host. Its expectations say what must emerge.",
+    make: () => ({ label: "New living run", until: 5, graphs: [], steps: [], expect: [] }),
+    brief: (r) => (r.expect || []).length + " expected",
+    fields: [{ key: "until", label: "Ticks to run", type: "int", def: 1, min: 1, help: "The world's setup is tick 1; the run steps from tick 2." },
+      { key: "graphs", label: "Progressions to start", type: "list", help: "Comma-separated identifiers. Empty: none." },
+      { key: "save_load_at", label: "Save and reload after tick", type: "int", blank: true, help: "The run then carries on from its own save, so it also proves the save holds everything." },
+      { key: "steps", label: "Steps", type: "json", def: [], help: "A command: {tick, command, params}. A host taking an actor: {tick, kind: \"claim\", actor, executor}; giving it back: {tick, kind: \"release\", actor, report}; watching it: {tick, kind: \"demand\", actor, demand}." },
+      { key: "host", label: "How the stand-in host answers", type: "json", def: {}, help: "{intents: complete or fail, requests: complete or fail, actions: {action: {ok, code, measures, commands}}}." },
+      { key: "expect", label: "Expectations", type: "json", def: [], help: "Kinds: event_count, intent_count, each_tick, basis_cites, condition_met, check, belief, actor_count, fidelity, report_count, assignment_count, outcome_count, record_count." }] },
+  calibration: { section: "calibrations", color: "rule", title: "Calibration", base: "calibration:outcomes",
+    sub: "Does an action end the same way simulated as it does in play? A living run is repeated over the seeds for the simulated outcomes, and compared with outcome telemetry a game saved.",
+    make: () => ({ label: "New calibration", run: (D("living_runs")[0] || {}).id || "", seeds: [1, 2, 3], recorded: [], checks: [] }),
+    brief: (c) => c.run || "",
+    fields: [{ key: "run", label: "Living run to repeat", type: "select", opts: "livingRuns" },
+      { key: "seeds", label: "Seeds", type: "ints", help: "Comma-separated whole numbers." },
+      { key: "recorded", label: "Recorded telemetry files", type: "list", help: "Comma-separated paths in the project folder. Only outcomes carried out by a host's own executor count as played." },
+      { key: "checks", label: "Checks", type: "rows", one: "check", help: "Rates are per thousand; durations are in ticks.", make: (rows) => ({ id: uniq(rows, "check:action"), action: (D("actions")[0] || {}).id || "", min_samples: 10, max_success_delta: 100, max_duration_delta: 1 }),
+        cols: [{ key: "id", label: "Identifier", type: "mono" }, { key: "action", label: "Action", type: "select", opts: "actions" },
+          { key: "min_samples", label: "Outcomes needed on each side", type: "int", def: 1, min: 1 },
+          { key: "max_success_delta", label: "Success rate may differ by", type: "int", min: 0 },
+          { key: "max_duration_delta", label: "Mean duration may differ by", type: "int", min: 0 },
+          { key: "max_code_delta", label: "Each outcome code may differ by", type: "int", blank: true, min: 0, help: "Empty: codes are not compared." },
+          { key: "measures", label: "Measures may differ by", type: "json", def: {}, help: "Measure and most difference of its mean, as JSON." },
+          { key: "exact", label: "Measures that must agree exactly", type: "list" }] }] },
+};
+const LIFE_SECTION = Object.fromEntries(Object.entries(LIFE).map(([kind, d]) => [d.section, kind]));
+function addLife(kind) {
+  const d = LIFE[kind];
+  addDef(d.section, Object.assign({ id: uniqueId(d.section, d.base) }, d.make()), kind);
+}
+function inspLife(s) {
+  const d = LIFE[s.kind], def = byId(d.section, s.id); if (!def) return null;
+  const up = (fn) => editDef(d.section, def.id, fn);
+  return [h("h3", {}, d.title), h("p", { class: "sub" }, d.sub), diagList(d.section + "/" + def.id),
+    field("Name", textIn("lf.label", def.label, (v) => up((x) => { x.label = v; }))),
+    idField(d.section, def, s.kind),
+    lifeFields("lf", def, d.fields, (key, v) => up((x) => lifeSet(x, key, v))),
+    s.kind === "living_run" ? livingRunPanel(def) : s.kind === "calibration" ? calibrationPanel(def) : null,
+    h("div", {}, removeButton("Remove " + d.title.toLowerCase()))];
+}
+// ---- the two runs: asked of the server, shown under the form
+const LIFE_RUN = { living: null, calibration: null };
+async function runLife(which, path, body, id) {
+  LIFE_RUN[which] = { id, busy: true }; render();
+  try { LIFE_RUN[which] = { id, report: await api(path, body) }; } catch (e) { LIFE_RUN[which] = { id, error: e.message }; }
+  render();
+}
+// A calibration finding in words. Rates are per thousand outcomes; means are shown in whole units.
+function findingRow(f) {
+  const [kind, name] = f.what.split(/:(.*)/), mean = kind === "mean_duration_milli" || kind === "measure";
+  const what = kind === "success_permille" ? "succeeds (per 1000)" : kind === "mean_duration_milli" ? "takes (ticks, mean)" : kind === "code" ? "ends " + name + " (per 1000)" : "mean " + name;
+  const n = (x) => (mean ? String(Math.round(x) / 1000) : String(x));
+  return h("tr", { style: f.passed ? "" : "color:var(--err)" }, [what, n(f.abstract), n(f.embodied), n(f.delta), n(f.allowed)].map((x) => h("td", {}, x)));
+}
+const lifeMark = (ok) => h("span", { class: "mark " + (ok ? "ok" : "err"), style: "display:inline-block;width:14px" }, ok ? "✓" : "✕");
+function livingRunPanel(def) {
+  const r = LIFE_RUN.living && LIFE_RUN.living.id === def.id ? LIFE_RUN.living : null;
+  const out = [h("h4", {}, "Run"), h("button", { class: "primary", onclick: () => runLife("living", "/api/living_run", { run_id: def.id }, def.id) }, "▶ Run")];
+  if (!r) return out;
+  if (r.busy) return out.concat(h("p", { class: "muted" }, "Running…"));
+  if (r.error) return out.concat(h("div", { class: "diag error" }, r.error));
+  const rep = r.report, labels = Object.fromEntries((def.expect || []).map((e) => [e.id, e.label || e.id]));
+  out.push(h("p", { class: "muted" }, rep.failed ? rep.failed + " of " + rep.expectations.length + " expectations failed." : "All " + rep.expectations.length + " expectations hold.",
+    rep.reloaded_at ? " Carried on from its own save after tick " + rep.reloaded_at + "." : ""));
+  out.push(rep.expectations.map((e) => h("div", { title: e.id }, lifeMark(e.passed), " " + (labels[e.id] || e.id), h("span", { class: "muted" }, "  · observed " + (e.observed === null ? "nothing" : brief(e.observed))))));
+  out.push(h("h4", {}, "What happened"));
+  for (const t of rep.ticks) {
+    const lines = [];
+    for (const s of t.steps) lines.push(["step", s.status + (s.message ? ": " + s.message : ""), s.status === "completed"]);
+    for (const i of t.intents) lines.push([i.actor, i.action + " " + brief(i.parameters) + " → " + i.status + (i.route === "host" ? " (host)" : ""), i.status !== "failed"]);
+    for (const p of t.promoted) lines.push([p.actor, "became an actor (" + p.rule + ")", true]);
+    for (const a of t.retired) lines.push([a, "retired", true]);
+    for (const f of t.fidelity) lines.push([f.actor, "now " + f.profile + ", carried out by " + f.executor + " (" + f.reason + ")", true]);
+    for (const n of t.reports) lines.push(["news", n.title + (n.sources.length ? "  · told by " + n.sources.join(", ") : ""), true]);
+    for (const q of t.host_requests) lines.push(["narrative", "asked the host: " + q.type, true]);
+    if (!lines.length) continue;
+    out.push(h("div", { class: "sect" }, h("div", { class: "sh" }, "Tick " + t.tick),
+      lines.map(([who, what, ok]) => h("div", { style: "font-size:12px" + (ok ? "" : ";color:var(--err)") }, h("span", { class: "mono" }, who), " " + what))));
+  }
+  return out;
+}
+function calibrationPanel(def) {
+  const r = LIFE_RUN.calibration && LIFE_RUN.calibration.id === def.id ? LIFE_RUN.calibration : null;
+  const out = [h("h4", {}, "Run"), h("button", { class: "primary", onclick: () => runLife("calibration", "/api/calibration", { calibration_id: def.id }, def.id) }, "▶ Compare")];
+  if (!r) return out;
+  if (r.busy) return out.concat(h("p", { class: "muted" }, "Running " + (def.seeds || []).length + " seeds…"));
+  if (r.error) return out.concat(h("div", { class: "diag error" }, r.error));
+  const rep = r.report;
+  out.push(h("p", { class: "muted" }, rep.abstract_records + " simulated and " + rep.embodied_records + " played outcomes over " + rep.seeds.length + " seeds."));
+  for (const c of rep.checks) out.push(h("div", { class: "sect" },
+    h("div", { class: "sh" }, lifeMark(c.passed), h("span", {}, c.id), h("span", { class: "muted", style: "font-weight:400" }, c.abstract.samples + " simulated, " + c.embodied.samples + " played")),
+    c.passed ? null : h("div", { class: "diag error" }, c.reason),
+    h("table", { style: "width:100%;font-size:12px" },
+      h("tr", {}, ["", "simulated", "played", "differs", "allowed"].map((x) => h("th", { style: "text-align:left;font-weight:600" }, x))),
+      c.findings.map(findingRow))));
+  return out;
+}
+// ---- one form for the settings that are not lists: what actors perceive without being told, and how much detail each gets
+const PROFILE_HELP = { embodied: "played out in full", individual: "one actor, every tick", event_based: "woken by what concerns it", aggregate: "counted, not followed" };
+function inspLifeSettings() {
+  const f = S.doc.fidelity || {}, presets = S.doc.perception_presets || [];
+  const upF = (fn) => mutate((doc) => { doc.fidelity = doc.fidelity || { default: "individual", profiles: {}, rules: [] }; fn(doc.fidelity); });
+  const prof = (p) => (f.profiles || {})[p];
+  const setProf = (p, key, v) => upF((x) => { x.profiles = x.profiles || {}; x.profiles[p] = x.profiles[p] || {}; lifeSet(x.profiles[p], key, v); });
+  return [h("h3", {}, "Perception and detail"), h("p", { class: "sub" }, "What every actor perceives without a rule of its own, and how much of the simulation each actor gets."),
+    diagList("perception_presets"), diagList("fidelity"),
+    h("h4", {}, "Perception"),
+    field("", h("label", { style: "display:block;font-weight:400" }, h("input", { "data-fk": "ls.setup", type: "checkbox", checked: S.doc.perceive_setup === true, onchange: (e) => mutate((doc) => { if (e.target.checked) doc.perceive_setup = true; else delete doc.perceive_setup; }) }), " Actors see the world's setup"),
+      "Who is where and what each place offers, as far as each actor may see it. Off: actors start from their authored beliefs alone."),
+    field("", h("label", { style: "display:block;font-weight:400" }, h("input", { "data-fk": "ls.aff", type: "checkbox", checked: presets.includes("affordances"), onchange: (e) => mutate((doc) => { const l = (doc.perception_presets || []).filter((p) => p !== "affordances"); if (e.target.checked) l.push("affordances"); if (l.length) doc.perception_presets = l; else delete doc.perception_presets; }) }), " Actors notice work on offer"),
+      "An actor who sees an offer believes the offer is available, what it offers and where it is at. An action can then aim at an offer with those beliefs."),
+    h("h4", {}, "Detail"),
+    h("p", { class: "help" }, "Each actor is held at one profile. The rules are tried in order for each actor, the most watched first; the first rule it meets, with room left, decides. A host that claims an actor overrides the rules until it gives the actor back."),
+    h("div", { class: "two" }, field("Otherwise", selectIn("ls.def", f.default || "individual", LIFE_OPTS.profiles(), (v) => upF((x) => { x.default = v; }))),
+      field("Stay at least (ticks)", intIn("ls.res", f.min_residence_ticks || 0, (v) => upF((x) => { x.min_residence_ticks = Math.max(0, v || 0); }), { min: 0 }))),
+    field("Keep a profile until demand falls this far below its rule", intIn("ls.hys", f.hysteresis || 0, (v) => upF((x) => { x.hysteresis = Math.max(0, v || 0); }), { min: 0 }), "Demand is how closely the host says an actor is watched, 0 to 1000."),
+    LIFE_OPTS.profiles().map(([p, text]) => h("div", { class: "sect" + (prof(p) ? " on" : "") },
+      h("div", { class: "sh" }, h("label", { style: "font-weight:650" }, h("input", { "data-fk": "ls.p." + p, type: "checkbox", checked: !!prof(p), onchange: (e) => upF((x) => { x.profiles = x.profiles || {}; if (e.target.checked) x.profiles[p] = {}; else delete x.profiles[p]; }) }), " " + text), h("span", { class: "muted", style: "font-weight:400" }, PROFILE_HELP[p])),
+      prof(p) ? [h("div", { class: "two" }, field("Decides every (ticks)", intIn("ls.p." + p + ".int", prof(p).decision_interval || 1, (v) => setProf(p, "decision_interval", Math.max(1, v || 1)), { min: 1 })),
+          field("Room for (0: no limit)", intIn("ls.p." + p + ".max", prof(p).max_agents || 0, (v) => setProf(p, "max_agents", Math.max(0, v || 0)), { min: 0 }))),
+        field("Hears", selectIn("ls.p." + p + ".obs", prof(p).observes || "all", [["all", "everything it may perceive"], ["addressed", "only what is addressed to it"]], (v) => setProf(p, "observes", v))),
+        field("Carried out by", textIn("ls.p." + p + ".ex", prof(p).executor, (v) => setProf(p, "executor", v), { class: "mono", placeholder: "the actor engine" }), "Empty: the actor engine resolves its actions. A host's executor gets them as host intents.")] : null)),
+    lifeFields("ls", f, [{ key: "rules", label: "Rules", type: "rows", one: "rule", make: (rows) => ({ id: uniq(rows, "detail:rule"), label: "", profile: "embodied", min_demand: 500 }),
+      cols: [{ key: "id", label: "Identifier", type: "mono" }, { key: "label", label: "Name", type: "text" }, { key: "profile", label: "Profile", type: "select", opts: "profiles" },
+        { key: "min_demand", label: "When demand is at least", type: "int", min: 0 }, { key: "min_significance", label: "and its goal's class is at least", type: "int" },
+        { key: "archetypes", label: "Only these archetypes", type: "list", help: "Comma-separated identifiers. Empty: every archetype." }] }], (key, v) => upF((x) => lifeSet(x, key, v)))];
+}
+const LIFE_VIEWS = Object.assign({ life_settings: inspLifeSettings }, Object.fromEntries(Object.keys(LIFE).map((k) => [k, inspLife])));
+function lifeGroups(v, g) {
+  const items = (kind) => { const d = LIFE[kind]; return D(d.section).map((x) => libItem({ kind, id: x.id }, d.color, label(x), d.brief ? d.brief(x) : null, { badge: badge(d.section + "/" + x.id) })); };
+  const group = (kind, title, empty) => g("life." + kind, title, items(kind), () => addLife(kind), empty);
+  if (v === "structure") {
+    group("offer", "Work on offer", "Work a place offers to a limited number at once.");
+    group("hold", "Holds", "People and things the world keeps available.");
+  } else if (v === "behaviour") {
+    group("report", "Reports", "How events read as news.");
+  } else if (v === "actors") {
+    g("life.settings", "Life", [libItem({ kind: "life_settings" }, "wire", "Perception and detail", (S.doc.fidelity && (S.doc.fidelity.rules || []).length ? S.doc.fidelity.rules.length + (S.doc.fidelity.rules.length === 1 ? " rule" : " rules") : ""), { badge: badge("fidelity") })], null, "");
+    group("belief_decay", "Fading beliefs", "How fast each kind of belief is forgotten.");
+    group("collective", "Collectives", "Groups that hand work to their members.");
+    group("promotion", "Promotions", "Bystanders who become actors.");
+  }
+  if (uses("world")) {
+    group("living_run", "Living runs", "World, actors and narrative together.");
+    if (uses("actors")) group("calibration", "Calibrations", "Simulated outcomes against recorded play.");
+  }
+}
+// An action's targets: what it is aimed at, chosen from what the actor believes.
+function targetsEditor(a, up) {
+  const rows = a.targets || [];
+  return [h("h4", {}, "Aimed at"), h("p", { class: "help" }, "A name written {name} in the facts above stands for whatever the actor believes fits. $location is where the actor is."),
+    lifeRows("a.tg", { one: "target", make: (r) => ({ name: r.length ? "target" + (r.length + 1) : "target", believed: "available", equals: true }),
+      cols: [{ key: "name", label: "Name", type: "mono" }, { key: "believed", label: "Anything believed to have", type: "mono" }, { key: "equals", label: "equal to", type: "value", help: "Empty: any value." },
+        { key: "also", label: "and also believed to have", type: "json", def: {}, help: "Kind and value pairs, as JSON. For example {\"at\": \"$location\"}." },
+        { key: "rank_by", label: "Prefer the highest", type: "mono", help: "A believed number about the target. Empty: the first found." }] },
+      rows, (list) => up((x) => { if (list.length) x.targets = list; else delete x.targets; }))];
+}
 
 api("/api/state").then((s) => { setState(s); render(); }).catch((e) => { document.body.textContent = "Could not reach the studio server: " + e.message; });
 </script>

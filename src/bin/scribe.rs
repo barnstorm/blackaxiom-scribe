@@ -115,6 +115,32 @@ fn run() -> Result<bool, String> {
                     println!("  {} {} {}: observed {}", if passed { "ok  " } else { "FAIL" }, text(e, "id"), text(e, "label"), nexus::json::encode(e.get("observed").unwrap_or(&Value::Null)));
                 }
             }
+            for c in list(&p.doc, "calibrations").iter().filter(|c| wanted.map_or(true, |w| text(c, "id") == w)) {
+                ran += 1;
+                let report = scribe::calibration::run(&b, &p.doc, c, Some(&p.dir))?;
+                let ok = report.get("failed").and_then(Value::as_int) == Some(0);
+                all &= ok;
+                if json {
+                    print!("{}", pretty(&report));
+                    continue;
+                }
+                println!(
+                    "{} {} ({}): {} abstract and {} embodied outcomes",
+                    if ok { "PASS" } else { "FAIL" },
+                    text(c, "id"),
+                    text(c, "label"),
+                    report.get("abstract_records").and_then(Value::as_int).unwrap_or(0),
+                    report.get("embodied_records").and_then(Value::as_int).unwrap_or(0)
+                );
+                for k in list(&report, "checks") {
+                    let passed = k.get("passed").and_then(Value::as_bool).unwrap_or(false);
+                    println!("  {} {} {}: {}", if passed { "ok  " } else { "FAIL" }, text(k, "id"), text(k, "action"), text(k, "reason"));
+                    for f in list(k, "findings") {
+                        let int = |key: &str| f.get(key).and_then(Value::as_int).unwrap_or(0);
+                        println!("       {} abstract {} embodied {} (differs by {}, {} allowed)", text(f, "what"), int("abstract"), int("embodied"), int("delta"), int("allowed"));
+                    }
+                }
+            }
             for t in list(&p.doc, "trials").iter().filter(|t| wanted.map_or(true, |w| text(t, "id") == w)) {
                 let Some(pkg) = b.narrative.as_ref().and_then(|n| n.package.as_ref()) else { break };
                 ran += 1;
@@ -158,7 +184,7 @@ fn run() -> Result<bool, String> {
                 }
             }
             if ran == 0 {
-                return Err("no matching scenario, trial or actors run".into());
+                return Err("no matching scenario, living run, calibration, trial or actors run".into());
             }
             Ok(all)
         }
