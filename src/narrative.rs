@@ -58,13 +58,13 @@ fn capabilities(doc: &Value) -> BTreeSet<String> {
     if let Some(Value::List(l)) = doc.get("narrative_capabilities") {
         return l.iter().filter_map(|c| c.as_str().map(str::to_string)).collect();
     }
-    let mut caps = BTreeSet::from(["state.query".to_string(), "history.read".to_string()]);
+    let mut caps = BTreeSet::from([nexus::cap::STATE_QUERY.to_string(), nexus::cap::HISTORY_READ.to_string()]);
     let text = json::encode(&Value::List(list(doc, "graphs").to_vec()));
     if text.contains("\"request_world_action\"") {
-        caps.insert("action.submit".into());
+        caps.insert(nexus::cap::ACTION_SUBMIT.into());
     }
     if text.contains("\"request_disclosure\"") {
-        caps.insert("presentation.disclose".into());
+        caps.insert(nexus::cap::PRESENTATION_DISCLOSE.into());
     }
     caps
 }

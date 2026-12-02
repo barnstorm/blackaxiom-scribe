@@ -24,7 +24,7 @@ impl ProjectManifest {
             pack_id: pack_id.into(),
             pack_version: pack_version.into(),
             target_cng_version: "1.0".into(),
-            required_capabilities: BTreeSet::from(["state.query".into(), "history.read".into()]),
+            required_capabilities: BTreeSet::from([nexus::cap::STATE_QUERY.into(), nexus::cap::HISTORY_READ.into()]),
             required_extensions: BTreeSet::new(),
         }
     }

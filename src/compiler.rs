@@ -25,10 +25,10 @@ impl SchemaRegistry {
     pub fn reference_default() -> Self {
         SchemaRegistry {
             capabilities: BTreeSet::from([
-                "state.query".into(),
-                "history.read".into(),
-                "action.submit".into(),
-                "presentation.disclose".into(),
+                nexus::cap::STATE_QUERY.into(),
+                nexus::cap::HISTORY_READ.into(),
+                nexus::cap::ACTION_SUBMIT.into(),
+                nexus::cap::PRESENTATION_DISCLOSE.into(),
             ]),
             extensions: BTreeSet::new(),
             entity_types: BTreeSet::from(["individual".into(), "place".into(), "institution".into(), "generic".into()]),

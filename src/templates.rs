@@ -17,8 +17,8 @@ fn graph_doc(id: &str, path: &str, json_str: &str) -> SourceDocument {
 
 pub fn inquiry_project() -> AuthoringProject {
     let mut man = ProjectManifest::new("proj:inquiry", "example:inquiry_pack", "1.0.0");
-    man.required_capabilities.insert("action.submit".into());
-    man.required_capabilities.insert("presentation.disclose".into());
+    man.required_capabilities.insert(nexus::cap::ACTION_SUBMIT.into());
+    man.required_capabilities.insert(nexus::cap::PRESENTATION_DISCLOSE.into());
     let mut proj = AuthoringProject::new(man);
     proj.add_document(graph_doc(
         "example:inquiry",
@@ -132,8 +132,8 @@ pub fn standalone_narrative_project() -> AuthoringProject {
 
 pub fn settlement_project() -> AuthoringProject {
     let mut man = ProjectManifest::new("proj:settlement", "sim:settlement_pack", "1.0.0");
-    man.required_capabilities.insert("state.query".into());
-    man.required_capabilities.insert("history.read".into());
+    man.required_capabilities.insert(nexus::cap::STATE_QUERY.into());
+    man.required_capabilities.insert(nexus::cap::HISTORY_READ.into());
     let mut proj = AuthoringProject::new(man);
 
     proj.add_document(graph_doc(
