@@ -17,11 +17,10 @@
 use crate::workspace::{account_id, list, text, uses};
 use crate::world::{Diagnostic, Severity};
 use animus::content::{split_fact, AgentPackage};
-use animus::motivation::plan_for_agent;
+use animus::motivation::{plan_verdict, PlanVerdict};
 use animus::{ActionOutcome, GoalDef, IntentStatus, Observation};
 use edict::WorldPackage;
 use nexus::{Intent, Status, Value};
-use oracle::algorithms::GoapOutcome;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const HOST_ISSUER: &str = "host:actors_run";
@@ -444,12 +443,12 @@ fn explain_no_plan(kernel: &animus::AnimusKernel, actor: &str, goal: &GoalDef) -
     let agent = &kernel.agents[actor];
     let beliefs = &kernel.beliefs[actor];
     let own_actions = kernel.profile_for(actor).1;
-    let verdict = match plan_for_agent(agent, beliefs, goal, &own_actions, kernel.cfg.max_planning_expansions) {
-        Ok(Ok(p)) if p.steps.is_empty() => "the actor already believes the goal is met, so there is nothing to do",
-        Ok(Ok(_)) => "a plan exists",
-        Ok(Err(GoapOutcome::ProvenInfeasible { .. })) => "no sequence of this actor's actions reaches the goal from what it believes",
-        Ok(Err(_)) => "the planner ran out of its search budget before finding a plan",
-        Err(_) => "the planner could not run",
+    let verdict = match plan_verdict(agent, beliefs, goal, &own_actions, kernel.cfg.max_planning_expansions) {
+        PlanVerdict::AlreadyMet => "the actor already believes the goal is met, so there is nothing to do",
+        PlanVerdict::Planned => "a plan exists",
+        PlanVerdict::ProvenInfeasible => "no sequence of this actor's actions reaches the goal from what it believes",
+        PlanVerdict::BudgetExhausted => "the planner ran out of its search budget before finding a plan",
+        PlanVerdict::CouldNotRun => "the planner could not run",
     };
     let believed = beliefs.to_symbolic_state();
     let mut missing = Vec::new();

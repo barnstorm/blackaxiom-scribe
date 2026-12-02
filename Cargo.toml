@@ -20,6 +20,5 @@ blackaxiom-nexus = { path = "../blackaxiom-nexus" }
 blackaxiom-omen = { path = "../blackaxiom-omen" }
 blackaxiom-edict = { path = "../blackaxiom-edict" }
 blackaxiom-animus = { path = "../blackaxiom-animus" }
-blackaxiom-oracle = { path = "../blackaxiom-oracle" }
 blackaxiom-link = { path = "../blackaxiom-link" }
 sha2 = "0.10"

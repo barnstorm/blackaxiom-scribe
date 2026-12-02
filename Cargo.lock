@@ -62,7 +62,6 @@ dependencies = [
  "blackaxiom-link",
  "blackaxiom-nexus",
  "blackaxiom-omen",
- "blackaxiom-oracle",
  "sha2",
 ]
 
