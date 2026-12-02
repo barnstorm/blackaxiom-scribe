@@ -71,7 +71,9 @@ fn the_example_compiles_with_every_section_in_its_package() {
     let world = b.world.as_ref().unwrap().package.as_ref().unwrap();
     assert!(world.content.witnessed_events.contains("example:brawl"), "an event type marked witnessed");
     assert_eq!(world.content.reports.len(), 1);
-    assert!(world.setup.iter().any(|i| i.action_type == "core:offer_work") && world.setup.iter().any(|i| i.action_type == "core:place_hold"));
+    // The world's state is records (the work on offer, the hold on the captain), and nothing is left to `setup`.
+    assert_eq!((world.initial.entries("offers").len(), world.initial.entries("holds").len()), (1, 1));
+    assert!(world.setup.is_empty());
     let actors = b.actors.as_ref().unwrap().package.as_ref().unwrap();
     assert_eq!((actors.belief_decay.len(), actors.collectives.len()), (1, 1));
     assert_eq!(actors.fidelity.as_ref().map(|f| f.rules.len()), Some(1));

@@ -1,22 +1,30 @@
 //! Compiles the world part of a project into an EDICT world package.
 //!
+//! The initial state is written as data: everything the project declares as state (entities and what they hold,
+//! relationships, and the society records: places, individuals, institutions, memberships, offices, facts, channels,
+//! commitments, offers, holds) goes to the package's `initial_records`, each record saying what it is and naming no
+//! command, and EDICT lowers the records to the commands a setup list would hold (EDICT 75f0e59). `setup` keeps only
+//! what only a command can say: a change made to a record after it is created, an event before the first tick, a
+//! record nobody gave an id.
+//!
 //! Two kinds of diagnostics are produced and kept apart:
-//! - `runtime`: the EDICT runtime rejected a definition (rule parsing, resource definitions, setup commands
-//!   executed on a real world). The editor never re-implements these checks.
+//! - `runtime`: the EDICT runtime rejected a definition (rule parsing, resource definitions, a record or a setup
+//!   command refused by a real world). The editor never re-implements these checks.
 //! - `editor`: authoring-level checks the runtime does not make, such as an instance attribute that its type
 //!   does not declare, or a rule that reads a resource nobody defined. The runtime would accept these and
 //!   quietly read `unknown` or `0`.
 //!
-//! Every diagnostic carries a path (`rules/<id>/condition`) so the studio can show it on the definition.
+//! Every diagnostic carries a path (`rules/<id>/condition`, `society/<id>`) so the studio can show it on the
+//! definition.
 
 use crate::workspace::{account_id, list, text};
 use edict::rules::{Expr, ResourceDef, Rule, RuleTrigger};
-use edict::{schema, DomainProfile, WorldPackage};
+use edict::{schema, InitialRecords, INITIAL_COLLECTIONS, DomainProfile, WorldPackage};
 use nexus::{json, Intent, QualifiedId, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The issuer the leftover setup commands are submitted under (a world that restricts issuers must admit it).
 pub const SETUP_ISSUER: &str = "host:package_setup";
-
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
@@ -104,6 +112,38 @@ fn intent(id: &str, ty: &str, p: Value) -> Intent {
         execution_epoch: None,
         parameters: p,
     }
+}
+
+/// Adds one record to the initial records and notes where it was written, so a refusal the world makes when
+/// the package reaches its state is reported on the entry (`entities/<id>`, `society/<id>`). Returns the record's
+/// key; `None` (with the error reported on `path`) when the engine refuses it, as a duplicate is.
+fn add_record(
+    records: &mut InitialRecords,
+    paths: &mut BTreeMap<String, String>,
+    d: &mut Diags,
+    collection: &str,
+    params: Value,
+    path: String,
+) -> Option<String> {
+    match records.add(collection, params) {
+        Ok(key) => {
+            paths.insert(format!("initial:{collection}:{key}"), path);
+            Some(key)
+        }
+        Err(e) => {
+            d.error(&path, e.message);
+            None
+        }
+    }
+}
+
+/// The document path of the entry behind a command the world refused: a setup command's own, or the record's
+/// (`initial:<collection>:<key>`, with `:<more>` after the key for an opening balance or a commitment's state).
+fn path_of<'a>(paths: &'a BTreeMap<String, String>, op: &str) -> Option<&'a str> {
+    if let Some(p) = paths.get(op) {
+        return Some(p.as_str());
+    }
+    paths.iter().filter(|(id, _)| op.starts_with(&format!("{id}:"))).max_by_key(|(id, _)| id.len()).map(|(_, p)| p.as_str())
 }
 
 pub(crate) fn without(v: &Value, keys: &[&str]) -> Value {
@@ -200,8 +240,13 @@ pub fn compile(doc: &Value) -> Compiled {
         }
     }
 
-    // Initial state, as the setup commands the runtime executes at tick 1.
+    // Initial state, as records of what exists and what is true (EDICT's `initial_records`: the engine lowers them
+    // to the commands a setup list would hold, one collection at a time, and runs them at tick 1 through the same
+    // validation). What only a command can say stays in `setup`, after the records.
+    let mut records = InitialRecords::new();
     let mut setup: Vec<(Intent, String)> = Vec::new();
+    // Where each record was written, for the path of a refusal the world makes when the package reaches its state.
+    let mut record_paths: BTreeMap<String, String> = BTreeMap::new();
     for e in list(doc, "entities") {
         let id = text(e, "id");
         if !ix.entities.contains_key(id) {
@@ -215,30 +260,30 @@ pub fn compile(doc: &Value) -> Compiled {
             None => d.error(&format!("{path}/type"), format!("entity type {ty:?} is not defined")),
             Some(t) => check_attrs(t, &attrs, &path, &mut d),
         }
-        setup.push((
-            intent(&format!("setup:entity:{id}"), "core:create_entity", Value::map([("id", id.into()), ("type", ty.into()), ("attrs", Value::Map(attrs))])),
-            path.clone(),
-        ));
+        add_record(&mut records, &mut record_paths, &mut d, "entities", Value::map([("id", id.into()), ("type", ty.into()), ("attrs", Value::Map(attrs))]), path.clone());
         let balances = e.get("balances").and_then(Value::as_map).cloned().unwrap_or_default();
         let balances: Vec<(String, Value)> = balances.into_iter().filter(|(_, q)| !matches!(q, Value::Null | Value::Int(0))).collect();
         if holds(ty) {
+            // One account per holding entity, saying what it holds.
             let acct = account_id(id);
-            setup.push((intent(&format!("setup:account:{id}"), "core:create_account", Value::map([("id", acct.as_str().into()), ("owner", id.into())])), path.clone()));
+            let mut opening: Vec<(String, Value)> = Vec::new();
             for (res, q) in balances {
                 let bpath = format!("{path}/balances/{res}");
                 if !ix.resources.contains(res.as_str()) {
                     d.error(&bpath, format!("resource {res:?} is not defined"));
                 }
                 match q {
-                    Value::Int(q) if q > 0 => setup.push((
-                        intent(
-                            &format!("setup:balance:{id}:{res}"),
-                            "core:produce",
-                            Value::map([("account", acct.as_str().into()), ("resource", res.as_str().into()), ("quantity", q.into())]),
-                        ),
-                        bpath,
-                    )),
+                    Value::Int(q) if q > 0 => opening.push((res, q.into())),
                     _ => d.error(&bpath, "an opening balance must be a non-negative whole number"),
+                }
+            }
+            let mut account = vec![("id", acct.as_str().into()), ("owner", id.into())];
+            if !opening.is_empty() {
+                account.push(("balances", Value::Map(opening.iter().cloned().collect())));
+            }
+            if let Some(key) = add_record(&mut records, &mut record_paths, &mut d, "accounts", Value::map(account), path.clone()) {
+                for (res, _) in &opening {
+                    record_paths.insert(format!("initial:accounts:{key}:{res}"), format!("{path}/balances/{res}"));
                 }
             }
         } else if !balances.is_empty() {
@@ -267,15 +312,16 @@ pub fn compile(doc: &Value) -> Compiled {
                 }
             }
         }
-        setup.push((
-            intent(&format!("setup:relationship:{id}"), "core:relate", Value::map([("id", id.into()), ("kind", kind.into()), ("from", from.into()), ("to", to.into())])),
-            path,
-        ));
+        add_record(&mut records, &mut record_paths, &mut d, "relationships", Value::map([("id", id.into()), ("kind", kind.into()), ("from", from.into()), ("to", to.into())]), path);
     }
 
-    // Society records (individuals, places, institutions, offices, facts, channels, dimensions...) as society
-    // commands run in order after the entities. Their shape is checked here; the world checks the rest when the
-    // package reaches its initial state, and a refusal is reported on the entry.
+    // Society records (individuals, places, institutions, offices, facts, channels, dimensions...) and core commands
+    // in document order. A command whose parameters are a record of what exists or is true is written as that
+    // record, in its collection: the engine runs the collections in an order that keeps what depends on something
+    // after it (an appointment after its membership, a belief after its fact). The rest (a change made to a record
+    // after it is created, an event before the first tick, a record nobody gave an id) stays a command in `setup`.
+    // Shape is checked here; the world checks the rest when the package reaches its initial state, and a refusal
+    // is reported on the entry.
     ids(doc, "society", &mut d);
     for (i, entry) in list(doc, "society").iter().enumerate() {
         let id = if text(entry, "id").is_empty() { format!("#{i}") } else { text(entry, "id").to_string() };
@@ -292,11 +338,19 @@ pub fn compile(doc: &Value) -> Compiled {
             d.error(&path, e.message);
             continue;
         }
-        setup.push((intent(&format!("setup:society:{id}"), command, params), path));
+        match INITIAL_COLLECTIONS.iter().find(|c| c.command == command) {
+            Some(c) if edict::initial::key_of(c, &params).is_ok() => {
+                add_record(&mut records, &mut record_paths, &mut d, c.collection, params, path);
+            }
+            Some(c) => {
+                d.warn(&path, format!("{} names no {}, so it is written as a command, not as a record", command, c.key.join(" and ")));
+                setup.push((intent(&format!("setup:society:{id}"), command, params), path));
+            }
+            None => setup.push((intent(&format!("setup:society:{id}"), command, params), path)),
+        }
     }
 
-    // Places that offer work, and entities held from the start: society commands with their own sections, run
-    // after the society records they refer to.
+    // Places that offer work, and entities held from the start: records with their own sections.
     ids(doc, "offers", &mut d);
     for o in list(doc, "offers") {
         let id = text(o, "id");
@@ -316,7 +370,7 @@ pub fn compile(doc: &Value) -> Compiled {
         if !list(doc, "world_actions").iter().any(|a| text(a, "id") == text(o, "action")) {
             d.warn(&path, format!("{:?} is not a world action, so nothing is limited by this offer", text(o, "action")));
         }
-        setup.push((intent(&format!("setup:offer:{id}"), "core:offer_work", params), path));
+        add_record(&mut records, &mut record_paths, &mut d, "offers", params, path);
     }
     ids(doc, "holds", &mut d);
     for h in list(doc, "holds") {
@@ -338,7 +392,7 @@ pub fn compile(doc: &Value) -> Compiled {
             d.error(&path, "a hold refuses at least one operation, or \"*\" for all");
             continue;
         }
-        setup.push((intent(&format!("setup:hold:{id}"), "core:place_hold", params), path));
+        add_record(&mut records, &mut record_paths, &mut d, "holds", params, path);
     }
 
     // Rules go through the runtime parser first; reference checks follow on what it accepted.
@@ -426,7 +480,9 @@ pub fn compile(doc: &Value) -> Compiled {
     let rule_order = package.as_ref().map(|p| p.content.rules.iter().map(|r| r.id.clone()).collect()).unwrap_or_default();
     let mut out_package = None;
     if let Some(mut p) = package {
-        let paths: BTreeMap<String, String> = setup.iter().map(|(i, path)| (i.operation_id.clone(), path.clone())).collect();
+        let mut paths: BTreeMap<String, String> = setup.iter().map(|(i, path)| (i.operation_id.clone(), path.clone())).collect();
+        paths.extend(record_paths);
+        p.initial = records;
         p.setup = setup.into_iter().map(|(i, _)| i).collect();
         if !d.has_errors() {
             // The initial state is only valid if a real world reaches it.
@@ -437,7 +493,7 @@ pub fn compile(doc: &Value) -> Compiled {
                 },
                 Err(e) => {
                     let op = e.details.get("operation_id").and_then(Value::as_str).unwrap_or("");
-                    d.runtime(paths.get(op).map(String::as_str).unwrap_or("entities"), e.message);
+                    d.runtime(path_of(&paths, op).unwrap_or("entities"), e.message);
                 }
             }
         }

@@ -1,5 +1,6 @@
 //! A world can start with society records: individuals, institutions, offices and their holders, facts, beliefs
-//! and relationship dimensions, as ordered society commands checked against the real runtime.
+//! and relationship dimensions, written as initial records (and the commands that are not records) checked
+//! against the real runtime.
 
 use nexus::{json, Observer, Value};
 use scribe::workspace::template;
