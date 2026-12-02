@@ -293,9 +293,13 @@ fn a_project_that_uses_one_module_needs_nothing_from_the_other() {
     assert_eq!(b.errors(), 0, "{:?}", b.diagnostics());
     let files = scribe::export(&p.dir, &p.doc).unwrap();
     assert!(b.actors.is_none());
-    assert_eq!(files.len(), 2, "narrative package plus the project's NEXUS symbol file");
+    assert_eq!(files.len(), 3, "readable narrative pack, binary package and the project's NEXUS symbol file");
     let cngb = files.iter().find(|f| f.to_string_lossy().ends_with(".cngb")).unwrap();
     scribe::PortablePackage::decode_binary(&std::fs::read(cngb).unwrap()).unwrap();
+    // The readable pack is the baseline (SCRIBE §17): OMEN loads it with no editor code, and so can a host.
+    let readable = files.iter().find(|f| f.to_string_lossy().ends_with(".cngpack.json")).unwrap();
+    let pack = omen::load::content_pack(&json::parse(&std::fs::read_to_string(readable).unwrap()).unwrap()).unwrap();
+    assert!(!pack.graphs.is_empty(), "the readable pack holds the project's graphs");
     let sym = files.iter().find(|f| f.to_string_lossy().ends_with(".symbols.json")).unwrap();
     let mut v = nexus::Vocabulary::new();
     v.add_file(&json::parse(&std::fs::read_to_string(sym).unwrap()).unwrap()).unwrap();

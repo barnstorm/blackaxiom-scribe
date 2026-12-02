@@ -116,7 +116,8 @@ pub fn build(doc: &Value) -> Build {
     }
 }
 
-/// Writes the package of each used module to `<dir>/dist`, with the project's one NEXUS symbol file.
+/// Writes the package of each used module to `<dir>/dist`, with the project's one NEXUS symbol file. The
+/// narrative is written as the readable content pack (`.cngpack.json`, the baseline) and as `.cngb` (the extra).
 /// Fails if the project has errors or unresolved required references (AA-004).
 pub fn export(dir: &Path, doc: &Value) -> Result<Vec<PathBuf>, String> {
     let b = build(doc);
@@ -147,11 +148,16 @@ pub fn export(dir: &Path, doc: &Value) -> Result<Vec<PathBuf>, String> {
     let symbols_path = dist.join(format!("{name}.symbols.json"));
     write_atomic(&symbols_path, &pretty(&b.symbols))?;
     files.push(symbols_path);
-    if let Some(n) = &b.narrative {
-        let package = n.package.as_ref().ok_or("the narrative did not compile")?;
-        let pack = dist.join(format!("{name}.cngb"));
-        std::fs::write(&pack, package.encode_binary()).map_err(|e| format!("{}: {e}", pack.display()))?;
+    if let Some((readable, _)) = bundle::readable_narrative(&b) {
+        // The readable content pack is the baseline (SCRIBE §17): OMEN loads it alone, and so can a host.
+        let pack = dist.join(format!("{name}.cngpack.json"));
+        write_atomic(&pack, &pretty(&readable))?;
         files.push(pack);
+        // The binary package stays as the extra.
+        let package = b.narrative.as_ref().and_then(|n| n.package.as_ref()).ok_or("the narrative did not compile")?;
+        let bin = dist.join(format!("{name}.cngb"));
+        std::fs::write(&bin, package.encode_binary()).map_err(|e| format!("{}: {e}", bin.display()))?;
+        files.push(bin);
     }
     if let Some(a) = &b.actors {
         let package = a.package.as_ref().ok_or("the actors did not compile")?;
