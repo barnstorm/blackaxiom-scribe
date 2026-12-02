@@ -26,6 +26,14 @@ that engine alone; no editor code is needed at run time. Nothing here is specifi
 **The engines are the authority.** Every edit is compiled and checked by the EDICT, OMEN and ANIMUS runtimes, not by
 a copy of their logic. Problems say whether the engine or an editor check reported them.
 
+**The world as data.** The world package (`dist\<name>.edictpack.json`) says what exists and what is true at the start
+as records (`initial_records`: entities and what they hold, relationships, places, individuals, institutions,
+memberships, offices, facts, channels, commitments, offers, holds), each saying what it is and naming no command, so
+a host that fills the world slot with its own code can read them (AGENTS.md rule 1). EDICT lowers the records to the
+commands a setup list would hold and runs them at tick 1, so the world is the one the setup-only export made
+(`tests/initial_records.rs`). `setup` keeps only what only a command can say: a change made to a record after it is
+created, an event before the first tick, a record nobody gave an id.
+
 The design rules this studio follows are in [AUTHORING_GUIDANCE.md](AUTHORING_GUIDANCE.md). How the packages divide the work: [BlackAxiom architecture](https://github.com/barnstorm/blackaxiom-nexus/blob/main/ARCHITECTURE.md).
 
 ## Run
@@ -60,8 +68,8 @@ living runs and its calibration. Each section has a form in the studio. What eac
 
 | Section of `project.json` | Studio form | Compiles into |
 |---|---|---|
-| `offers` | World, Structure: Work on offer | world setup, `core:offer_work` |
-| `holds` | World, Structure: Holds | world setup, `core:place_hold` |
+| `offers` | World, Structure: Work on offer | world initial records (`offers`), lowered to `core:offer_work` |
+| `holds` | World, Structure: Holds | world initial records (`holds`), lowered to `core:place_hold` |
 | `witnessed: true` on an event type, `witnessed_events` | the event type's "Witnessed" | world content |
 | `reports` | World, Behaviour: Reports | world content, report templates |
 | a role's `hold` | Narrative: the progression's roles | the graph; OMEN asks the world for the hold |
