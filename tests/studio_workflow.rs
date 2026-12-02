@@ -137,8 +137,11 @@ fn exported_package_loads_with_the_runtime_alone() {
     assert_eq!(w.state().relationships.len(), 2);
     assert_eq!(pkg.package_hash(), compile(&p.doc).package.unwrap().package_hash());
     let symbols = json::parse(&std::fs::read_to_string(&files[1]).unwrap()).unwrap();
+    assert_eq!(symbols.get("format_version").and_then(Value::as_int), Some(2));
     let kinds: Vec<&str> = list(&symbols, "symbols").iter().map(|s| text(s, "kind")).collect();
-    assert_eq!(kinds, vec!["entity_type", "entity_type", "resource", "relationship_kind", "event_type", "event_type"]);
+    for expected in ["entity_type", "attribute", "resource", "unit", "relationship", "predicate", "action", "event", "capability"] {
+        assert!(kinds.contains(&expected), "expected kind {expected} in {kinds:?}");
+    }
     assert!(list(&symbols, "symbols").iter().all(|s| text(s, "owner") == "example:stock"));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -290,8 +293,12 @@ fn a_project_that_uses_one_module_needs_nothing_from_the_other() {
     assert_eq!(b.errors(), 0, "{:?}", b.diagnostics());
     let files = scribe::export(&p.dir, &p.doc).unwrap();
     assert!(b.actors.is_none());
-    assert_eq!(files.len(), 1);
-    scribe::PortablePackage::decode_binary(&std::fs::read(&files[0]).unwrap()).unwrap();
+    assert_eq!(files.len(), 2, "narrative package plus the project's NEXUS symbol file");
+    let cngb = files.iter().find(|f| f.to_string_lossy().ends_with(".cngb")).unwrap();
+    scribe::PortablePackage::decode_binary(&std::fs::read(cngb).unwrap()).unwrap();
+    let sym = files.iter().find(|f| f.to_string_lossy().ends_with(".symbols.json")).unwrap();
+    let mut v = nexus::Vocabulary::new();
+    v.add_file(&json::parse(&std::fs::read_to_string(sym).unwrap()).unwrap()).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 
     // World only: the same stock world with the narrative module turned off and its content removed.

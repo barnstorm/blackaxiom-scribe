@@ -13,6 +13,7 @@ fn doc() -> Value {
   "entity_types": [{"id": "example:store", "label": "Store", "holds_resources": false, "attributes": [{"key": "guarded", "type": "bool"}]},
                    {"id": "example:person", "label": "Person", "holds_resources": false, "attributes": []}],
   "relationship_kinds": [], "resources": [],
+  "predicates": [{"id": "guarded", "type": "bool"}],
   "event_types": [{"id": "example:seize", "label": "Seized", "fields": [{"name": "target", "kind": "entity"}]},
                   {"id": "example:alarm", "label": "Alarm", "fields": []}],
   "entities": [{"id": "store:1", "type": "example:store", "attrs": {"guarded": false}},

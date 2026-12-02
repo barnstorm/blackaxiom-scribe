@@ -160,6 +160,35 @@ pub fn from_graph_project(p: &AuthoringProject, label: &str) -> Value {
             Value::Map(body)
         })
         .collect();
+    // Declare local symbol contracts for any external names the graphs reference (AA-007).
+    let mut builtins = nexus::builtin_vocabulary();
+    for s in omen::builtin_vocabulary().symbols() {
+        let _ = builtins.define(s.clone());
+    }
+    let mut entity_types = std::collections::BTreeSet::new();
+    let mut attributes = std::collections::BTreeSet::new();
+    let mut relationships = std::collections::BTreeSet::new();
+    let mut predicates = std::collections::BTreeSet::new();
+    let mut events = std::collections::BTreeSet::new();
+    let mut actions = std::collections::BTreeSet::new();
+    let mut policies = std::collections::BTreeSet::new();
+    for d in p.documents.values().filter(|d| d.kind == "graph") {
+        if let Ok(g) = omen::load::parse_graph_def(&d.id, &d.body) {
+            for r in builtins.check(&g.references()) {
+                match r.kind {
+                    nexus::SymbolKind::EntityType => { entity_types.insert(r.id); }
+                    nexus::SymbolKind::Attribute => { attributes.insert(r.id); }
+                    nexus::SymbolKind::Relationship => { relationships.insert(r.id); }
+                    nexus::SymbolKind::Predicate => { predicates.insert(r.id); }
+                    nexus::SymbolKind::Event => { events.insert(r.id); }
+                    nexus::SymbolKind::Action => { actions.insert(r.id); }
+                    nexus::SymbolKind::ObserverPolicy => { policies.insert(r.id); }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let id_objs = |set: std::collections::BTreeSet<String>| Value::List(set.into_iter().map(|id| Value::map([("id", id.into())])).collect());
     let empty = || Value::List(vec![]);
     Value::map([
         ("format", PROJECT_FORMAT.into()),
@@ -177,10 +206,14 @@ pub fn from_graph_project(p: &AuthoringProject, label: &str) -> Value {
         ),
         ("modules", Value::map([("world", false.into()), ("narrative", true.into()), ("actors", false.into())])),
         ("narrative_capabilities", Value::List(p.manifest.required_capabilities.iter().map(|c| c.as_str().into()).collect())),
-        ("entity_types", empty()),
-        ("relationship_kinds", empty()),
+        ("entity_types", id_objs(entity_types)),
+        ("attributes", id_objs(attributes)),
+        ("relationship_kinds", id_objs(relationships)),
+        ("predicates", id_objs(predicates)),
         ("resources", empty()),
-        ("event_types", empty()),
+        ("event_types", id_objs(events)),
+        ("host_actions", id_objs(actions)),
+        ("observer_policies", id_objs(policies)),
         ("entities", empty()),
         ("relationships", empty()),
         ("rules", empty()),
@@ -215,6 +248,19 @@ const STOCK: &str = r#"{
   ],
   "relationship_kinds": [
     {"id": "example:supplies", "label": "supplies", "from": "example:supplier", "to": "example:store"}
+  ],
+  "units": [
+    {"id": "each", "label": "Each"}
+  ],
+  "predicates": [
+    {"id": "stocked", "label": "Stocked", "type": "bool"},
+    {"id": "reachable", "label": "Reachable", "type": "bool"},
+    {"id": "placed", "label": "Placed", "type": "bool"},
+    {"id": "has_spare", "label": "Has spare", "type": "bool"}
+  ],
+  "capabilities": [
+    {"id": "ordering", "label": "Ordering"},
+    {"id": "transfers", "label": "Transfers"}
   ],
   "resources": [
     {"id": "example:widget", "label": "Widget", "unit": "each", "precision": 1, "allow_debt": false, "max_per_account": null}

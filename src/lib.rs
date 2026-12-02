@@ -43,6 +43,12 @@ pub struct Build {
     pub actors: Option<actors::ActorsCompiled>,
     /// Problems in what joins the modules: the project's calibrations.
     pub joins: Vec<world::Diagnostic>,
+    /// Problems in the shared vocabulary and unresolved symbol references across enabled engines.
+    pub vocabulary: Vec<world::Diagnostic>,
+    /// Unresolved shared-symbol references (allowed in drafts as warnings, AA-026; refused on export/bundle, AA-004).
+    pub unresolved: Vec<nexus::Reference>,
+    /// The project's NEXUS symbol file (`blackaxiom.symbols` v2), built for any project.
+    pub symbols: Value,
 }
 
 impl Build {
@@ -51,6 +57,7 @@ impl Build {
         out.extend(self.narrative.iter().flat_map(|n| n.diagnostics.clone()));
         out.extend(self.actors.iter().flat_map(|a| a.diagnostics.clone()));
         out.extend(self.joins.iter().cloned());
+        out.extend(self.vocabulary.iter().cloned());
         out
     }
 
@@ -60,32 +67,86 @@ impl Build {
 }
 
 pub fn build(doc: &Value) -> Build {
+    let world = uses(doc, "world").then(|| world::compile(doc));
+    let narrative = uses(doc, "narrative").then(|| narrative::compile(doc));
+    let actors = uses(doc, "actors").then(|| actors::compile(doc));
+    let joins = calibration::check(doc);
+
+    let (full_vocab, mut vocabulary) = symbols::full_vocabulary(doc);
+    let mut unresolved = Vec::new();
+    let mut record_unresolved = |source: &'static str, refs: Vec<nexus::Reference>| {
+        for r in refs {
+            vocabulary.push(world::Diagnostic {
+                severity: world::Severity::Warning,
+                source,
+                path: r.at.clone(),
+                message: format!("unresolved {} `{}`", r.kind.as_str(), r.id),
+            });
+            unresolved.push(r);
+        }
+    };
+
+    record_unresolved("vocabulary", full_vocab.unresolved_in_definitions());
+    if let Some(pkg) = world.as_ref().and_then(|w| w.package.as_ref()) {
+        if let Err(e) = pkg.check_vocabulary(&full_vocab) {
+            record_unresolved("world", symbols::unresolved_from_error(&e));
+        }
+    }
+    if let Some(pkg) = actors.as_ref().and_then(|a| a.package.as_ref()) {
+        if let Err(e) = pkg.check_vocabulary(&full_vocab) {
+            record_unresolved("actors", symbols::unresolved_from_error(&e));
+        }
+    }
+    if let Some(pkg) = narrative.as_ref().and_then(|n| n.package.as_ref()) {
+        if let Ok(pack) = pkg.lower_to_omen() {
+            if let Err(e) = pack.check_vocabulary(&full_vocab) {
+                record_unresolved("narrative", symbols::unresolved_from_error(&e));
+            }
+        }
+    }
+
     Build {
-        world: uses(doc, "world").then(|| world::compile(doc)),
-        narrative: uses(doc, "narrative").then(|| narrative::compile(doc)),
-        actors: uses(doc, "actors").then(|| actors::compile(doc)),
-        joins: calibration::check(doc),
+        world,
+        narrative,
+        actors,
+        joins,
+        vocabulary,
+        unresolved,
+        symbols: symbols::symbol_file(doc),
     }
 }
 
-/// Writes the package of each used module to `<dir>/dist`, with the symbol table. Fails if the project has errors.
+/// Writes the package of each used module to `<dir>/dist`, with the project's one NEXUS symbol file.
+/// Fails if the project has errors or unresolved required references (AA-004).
 pub fn export(dir: &Path, doc: &Value) -> Result<Vec<PathBuf>, String> {
     let b = build(doc);
     if b.errors() > 0 {
         return Err(format!("{} error(s) must be fixed before export", b.errors()));
     }
+    if !b.unresolved.is_empty() {
+        let first = &b.unresolved[0];
+        return Err(format!(
+            "{} unresolved reference(s) must be declared before export (first: {} `{}` at {})",
+            b.unresolved.len(),
+            first.kind.as_str(),
+            first.id,
+            first.at
+        ));
+    }
     let dist = dir.join("dist");
     std::fs::create_dir_all(&dist).map_err(|e| format!("{}: {e}", dist.display()))?;
     let name = text(doc.get("project").unwrap_or(&Value::Null), "world_id").to_string();
+    let name = if name.is_empty() { "project".to_string() } else { name };
     let mut files = Vec::new();
     if let Some(w) = &b.world {
         let package = w.package.as_ref().ok_or("the world did not compile")?;
         let pack = dist.join(format!("{name}.edictpack.json"));
         write_atomic(&pack, &pretty(&package.to_value()))?;
-        let symbols = dist.join(format!("{name}.symbols.json"));
-        write_atomic(&symbols, &pretty(&w.symbols))?;
-        files.extend([pack, symbols]);
+        files.push(pack);
     }
+    let symbols_path = dist.join(format!("{name}.symbols.json"));
+    write_atomic(&symbols_path, &pretty(&b.symbols))?;
+    files.push(symbols_path);
     if let Some(n) = &b.narrative {
         let package = n.package.as_ref().ok_or("the narrative did not compile")?;
         let pack = dist.join(format!("{name}.cngb"));

@@ -14,6 +14,16 @@ pub fn export(build: &Build, doc: &Value, graphs: Option<Vec<String>>) -> Result
     if !uses(doc, "world") {
         return Err("a bundle needs the world module".into());
     }
+    if !build.unresolved.is_empty() {
+        let first = &build.unresolved[0];
+        return Err(format!(
+            "{} unresolved reference(s) must be declared before bundle (first: {} `{}` at {})",
+            build.unresolved.len(),
+            first.kind.as_str(),
+            first.id,
+            first.at
+        ));
+    }
     let world = build.world.as_ref().and_then(|w| w.package.as_ref()).ok_or("the world has errors, so it cannot be exported")?;
     let (actors, bindings) = if uses(doc, "actors") {
         let pkg = build.actors.as_ref().and_then(|a| a.package.as_ref()).ok_or("the actors have errors, so they cannot be exported")?;
@@ -53,6 +63,7 @@ pub fn export(build: &Build, doc: &Value, graphs: Option<Vec<String>>) -> Result
         ("format", BUNDLE_FORMAT.into()),
         ("version", 1.into()),
         ("project", doc.get("project").and_then(|p| p.get("id")).cloned().unwrap_or(Value::Null)),
+        ("symbols", build.symbols.clone()),
         ("world", world.to_value()),
         ("actors", actors),
         ("bindings", bindings),

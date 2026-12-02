@@ -8,6 +8,22 @@
   ],
   "relationship_kinds": [],
   "resources": [],
+  "predicates": [
+    { "id": "brawl_by", "label": "Brawl by", "type": "entity" },
+    { "id": "duty_done", "label": "Duty done", "type": "bool" },
+    { "id": "has_slot", "label": "Has work slot", "type": "bool" },
+    { "id": "hears_news", "label": "Hears news", "type": "bool" },
+    { "id": "ordered_to", "label": "Ordered to", "type": "bool" },
+    { "id": "rested", "label": "Rested", "type": "bool" },
+    { "id": "size", "label": "Site size", "type": "int" },
+    { "id": "told", "label": "Told news", "type": "bool" },
+    { "id": "traded", "label": "Traded", "type": "bool" },
+    { "id": "trouble", "label": "Trouble at site", "type": "bool" },
+    { "id": "worth_telling", "label": "Worth telling", "type": "bool" }
+  ],
+  "host_actions": [
+    { "id": "example:hold_hearing", "label": "Hold a hearing" }
+  ],
   "event_types": [
     {"id": "example:trade", "label": "A trade at the stall", "fields": []},
     {"id": "example:patrol", "label": "A patrol", "fields": [{"name": "target", "kind": "entity"}]},

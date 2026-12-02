@@ -16,8 +16,7 @@ use omen::domain::{DomainConfig, OmenDomain};
 use omen::provider::{ReferenceNarrativeWorld, WorldView};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Entity types the OMEN reference world and the EDICT society profiles provide without a declaration.
-pub const BUILTIN_ENTITY_TYPES: [&str; 4] = ["individual", "place", "institution", "generic"];
+
 
 #[derive(Clone, Debug)]
 pub struct NarrativeCompiled {
@@ -126,18 +125,14 @@ fn reference_checks(doc: &Value) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let mut warn = |u: &Use, message: String| out.push(Diagnostic { severity: Severity::Warning, source: "editor", path: u.path.clone(), message });
     for u in symbols::narrative_uses(doc) {
-        match u.kind {
-            "event_type" if !defined("event_types", &u.id) && edict::schema::event(&u.id).is_none() => {
-                warn(&u, format!("event type {:?} is not declared; declare it in Shared symbols so every view refers to the same event", u.id))
-            }
-            "entity_type" if !defined("entity_types", &u.id) && !BUILTIN_ENTITY_TYPES.contains(&u.id.as_str()) => {
-                warn(&u, format!("entity type {:?} is not declared in Shared symbols", u.id))
-            }
-            // A role may be filled by an entity, or by an individual (or other record) the world's society creates.
-            "entity" if uses(doc, "world") && !defined("entities", &u.id) && !list(doc, "society").iter().any(|e| e.get("params").map_or(false, |p| text(p, "id") == u.id)) => {
-                warn(&u, format!("{:?} is not an instance in the world's initial state", u.id))
-            }
-            _ => {}
+        // Shared symbol kinds (event, entity_type, predicate, attribute, relationship, action, observer_policy)
+        // are checked by OMEN's `ContentPack::check_vocabulary`. Only single-entity instance ids are checked here.
+        if u.kind == "entity"
+            && uses(doc, "world")
+            && !defined("entities", &u.id)
+            && !list(doc, "society").iter().any(|e| e.get("params").map_or(false, |p| text(p, "id") == u.id))
+        {
+            warn(&u, format!("{:?} is not an instance in the world's initial state", u.id));
         }
     }
     out

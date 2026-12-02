@@ -1,13 +1,421 @@
-//! The shared symbols of a project and where each one is used.
+//! The shared vocabulary of a SCRIBE project (NEXUS specification 15; authoring guidance section 6).
 //!
-//! Entity types, resources, event types and relationship kinds are defined once in the project and referred
-//! to from every view. This index lists each definition with every place that refers to it, in the world and
-//! in the narrative, and lists references that have no definition yet.
+//! One builder turns the project document into a `nexus::Vocabulary` covering all twelve authoring kinds
+//! (plus `observer_policy` and `transition`) and writes one `blackaxiom.symbols` v2 file for any project,
+//! with or without the world module. Each enabled engine checks its compiled package's references against
+//! the composed vocabulary (NEXUS + enabled engine built-ins + project symbols).
 
-use crate::workspace::{list, text};
-use nexus::Value;
+use crate::workspace::{list, text, uses};
+use crate::world::{Diagnostic, Severity};
+use nexus::{FieldType, Reference, Symbol, SymbolKind, Value, Vocabulary};
+use std::collections::{BTreeMap, BTreeSet};
 
-pub const KINDS: [(&str, &str); 4] = [("entity_types", "entity_type"), ("resources", "resource"), ("event_types", "event_type"), ("relationship_kinds", "relationship_kind")];
+pub const KINDS: [(&str, &str); 4] = [
+    ("entity_types", "entity_type"),
+    ("resources", "resource"),
+    ("event_types", "event_type"),
+    ("relationship_kinds", "relationship_kind"),
+];
+
+/// Normalizes a project field type word to NEXUS's fixed `FieldType` list.
+fn normalize_type(raw: &str) -> &str {
+    match raw {
+        "bool" | "boolean" => FieldType::Bool.as_str(),
+        "int" | "integer" | "quantity" => FieldType::Int.as_str(),
+        "fixed" | "number" => FieldType::Fixed.as_str(),
+        "string" | "text" | "new_id" => FieldType::String.as_str(),
+        "entity" | "individual" | "account" | "relationship" | "record" => FieldType::Entity.as_str(),
+        "symbol" | "entity_type" | "resource" | "relationship_kind" | "dimension" | "event_type" | "predicate" | "action" | "authority_scope" => {
+            FieldType::Symbol.as_str()
+        }
+        "list" | "string_list" | "capability_list" | "action_list" | "reservation_list" => FieldType::List.as_str(),
+        "map" | "attribute_map" => FieldType::Map.as_str(),
+        "any" | "value" | "expression" => FieldType::Any.as_str(),
+        other => other,
+    }
+}
+
+fn without(v: &Value, skip: &[&str]) -> Value {
+    match v {
+        Value::Map(m) => Value::Map(m.iter().filter(|(k, _)| !skip.contains(&k.as_str())).map(|(k, x)| (k.clone(), x.clone())).collect()),
+        _ => Value::Map(BTreeMap::new()),
+    }
+}
+
+fn normalize_field_list(items: &[Value]) -> Value {
+    Value::List(
+        items
+            .iter()
+            .filter_map(|item| {
+                let Value::Map(m) = item else { return None };
+                let mut out = BTreeMap::new();
+                for (k, v) in m {
+                    if k == "kind" || k == "type" {
+                        if let Some(s) = v.as_str() {
+                            out.insert("type".to_string(), normalize_type(s).into());
+                        } else {
+                            out.insert("type".to_string(), v.clone());
+                        }
+                    } else {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+                Some(Value::Map(out))
+            })
+            .collect(),
+    )
+}
+
+fn project_owner_version(doc: &Value) -> (String, String) {
+    let proj = doc.get("project").unwrap_or(&Value::Null);
+    let owner = text(proj, "id");
+    let version = text(proj, "version");
+    (
+        if owner.is_empty() { "project:local".to_string() } else { owner.to_string() },
+        if version.is_empty() { "0.1.0".to_string() } else { version.to_string() },
+    )
+}
+
+/// Builds the project's own `nexus::Vocabulary` from every symbol-owning section of `doc`,
+/// covering all twelve authoring kinds plus `observer_policy` and `transition`.
+pub fn project_vocabulary(doc: &Value) -> (Vocabulary, Vec<Diagnostic>) {
+    let (owner, version) = project_owner_version(doc);
+    let mut vocab = Vocabulary::new();
+    let mut diags = Vec::new();
+
+    let mut defined_attrs = BTreeSet::new();
+    let mut defined_actions = BTreeSet::new();
+    let mut add = |kind: SymbolKind, id: &str, label: &str, def: Value, path: String| {
+        if id.is_empty() {
+            return;
+        }
+        match Symbol::new(kind, id, &owner, &version, def) {
+            Ok(sym) => {
+                let sym = if label.is_empty() { sym } else { sym.with_label(label) };
+                if let Err(e) = vocab.define(sym) {
+                    diags.push(Diagnostic { severity: Severity::Error, source: "vocabulary", path, message: e.message });
+                }
+            }
+            Err(e) => {
+                diags.push(Diagnostic { severity: Severity::Error, source: "vocabulary", path, message: e.message });
+            }
+        }
+    };
+
+    // 1. entity_types (+ attributes declared on entity types)
+    let mut attr_owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut attr_meta: BTreeMap<String, (String, Option<String>, Option<String>)> = BTreeMap::new();
+    for et in list(doc, "entity_types") {
+        let id = text(et, "id");
+        let def = without(et, &["id", "label", "note", "attributes"]);
+        add(SymbolKind::EntityType, id, text(et, "label"), def, format!("entity_types/{id}"));
+        for a in list(et, "attributes") {
+            let (key, label, ty, unit) = match a {
+                Value::Str(k) => (k.as_str(), "", None, None),
+                Value::Map(_) => {
+                    let k = if !text(a, "key").is_empty() {
+                        text(a, "key")
+                    } else if !text(a, "id").is_empty() {
+                        text(a, "id")
+                    } else {
+                        text(a, "name")
+                    };
+                    let ty = a.get("type").or_else(|| a.get("kind")).and_then(Value::as_str).map(|s| normalize_type(s).to_string());
+                    let unit = a.get("unit").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+                    (k, text(a, "label"), ty, unit)
+                }
+                _ => continue,
+            };
+            if key.is_empty() {
+                continue;
+            }
+            attr_owners.entry(key.to_string()).or_default().insert(id.to_string());
+            attr_meta.entry(key.to_string()).or_insert_with(|| (label.to_string(), ty, unit));
+        }
+    }
+    for (key, owners) in attr_owners {
+        let (label, ty, unit) = attr_meta.remove(&key).unwrap_or_default();
+        let mut m = BTreeMap::new();
+        if owners.len() == 1 {
+            m.insert("of".to_string(), owners.into_iter().next().unwrap().into());
+        } else if owners.len() > 1 {
+            m.insert("of".to_string(), Value::List(owners.into_iter().map(Value::from).collect()));
+        }
+        if let Some(t) = ty {
+            m.insert("type".to_string(), t.into());
+        }
+        if let Some(u) = unit {
+            m.insert("unit".to_string(), u.into());
+        }
+        defined_attrs.insert(key.clone());
+        add(SymbolKind::Attribute, &key, &label, Value::Map(m), format!("attributes/{key}"));
+    }
+
+    // 2. standalone attributes (optional)
+    for a in list(doc, "attributes") {
+        let id = if !text(a, "id").is_empty() { text(a, "id") } else { text(a, "key") };
+        if id.is_empty() || defined_attrs.contains(id) {
+            continue;
+        }
+        let mut def = without(a, &["id", "key", "label", "note"]);
+        if let Value::Map(m) = &mut def {
+            if let Some(ty) = m.get("type").and_then(Value::as_str).map(|s| normalize_type(s).to_string()) {
+                m.insert("type".to_string(), ty.into());
+            }
+        }
+        add(SymbolKind::Attribute, id, text(a, "label"), def, format!("attributes/{id}"));
+    }
+
+    // 3. units (optional)
+    for u in list(doc, "units") {
+        let id = match u {
+            Value::Str(s) => s.as_str(),
+            _ => text(u, "id"),
+        };
+        let label = if u.as_map().is_some() { text(u, "label") } else { "" };
+        let def = if u.as_map().is_some() { without(u, &["id", "label", "note"]) } else { Value::Map(BTreeMap::new()) };
+        add(SymbolKind::Unit, id, label, def, format!("units/{id}"));
+    }
+
+    // 4. resources
+    for r in list(doc, "resources") {
+        let id = text(r, "id");
+        let mut def = without(r, &["id", "label", "note"]);
+        if let Value::Map(m) = &mut def {
+            if m.get("unit").and_then(Value::as_str).map_or(false, str::is_empty) {
+                m.remove("unit");
+            }
+        }
+        add(SymbolKind::Resource, id, text(r, "label"), def, format!("resources/{id}"));
+    }
+
+    // 5. relationship_kinds -> Relationship
+    for rk in list(doc, "relationship_kinds") {
+        let id = text(rk, "id");
+        let mut def = without(rk, &["id", "label", "note"]);
+        if let Value::Map(m) = &mut def {
+            for k in ["from", "to"] {
+                if m.get(k).and_then(Value::as_str).map_or(false, str::is_empty) {
+                    m.remove(k);
+                }
+            }
+        }
+        add(SymbolKind::Relationship, id, text(rk, "label"), def, format!("relationship_kinds/{id}"));
+    }
+
+    // 6. predicates (optional)
+    for p in list(doc, "predicates") {
+        let id = match p {
+            Value::Str(s) => s.as_str(),
+            _ => text(p, "id"),
+        };
+        let label = if p.as_map().is_some() { text(p, "label") } else { "" };
+        let mut def = if p.as_map().is_some() { without(p, &["id", "label", "note"]) } else { Value::Map(BTreeMap::new()) };
+        if let Value::Map(m) = &mut def {
+            if let Some(ty) = m.get("type").and_then(Value::as_str).map(|s| normalize_type(s).to_string()) {
+                m.insert("type".to_string(), ty.into());
+            }
+            for k in ["subject", "unit"] {
+                if m.get(k).and_then(Value::as_str).map_or(false, str::is_empty) {
+                    m.remove(k);
+                }
+            }
+        }
+        add(SymbolKind::Predicate, id, label, def, format!("predicates/{id}"));
+    }
+
+    // 7. actions (world_actions and actor actions)
+    for wa in list(doc, "world_actions") {
+        let id = text(wa, "id");
+        let mut m = BTreeMap::new();
+        if let Some(cmd) = wa.get("command").and_then(Value::as_str) {
+            m.insert("command".to_string(), cmd.into());
+        }
+        let inputs = list(wa, "inputs");
+        if !inputs.is_empty() {
+            let params: Vec<Value> = inputs
+                .iter()
+                .filter_map(|i| match i {
+                    Value::Str(name) => Some(Value::map([("name", name.as_str().into()), ("type", FieldType::Any.as_str().into())])),
+                    Value::Map(_) => {
+                        let name = text(i, "name");
+                        let ty = i.get("type").or_else(|| i.get("kind")).and_then(Value::as_str).map(normalize_type).unwrap_or("any");
+                        Some(Value::map([("name", name.into()), ("type", ty.into())]))
+                    }
+                    _ => None,
+                })
+                .collect();
+            m.insert("parameters".to_string(), Value::List(params));
+        }
+        defined_actions.insert(id.to_string());
+        add(SymbolKind::Action, id, text(wa, "label"), Value::Map(m), format!("world_actions/{id}"));
+    }
+    for a in list(doc, "actions") {
+        let id = text(a, "id");
+        if id.is_empty() || defined_actions.contains(id) {
+            continue;
+        }
+        let mut m = BTreeMap::new();
+        if let Some(p) = a.get("performs").and_then(|p| p.get("command")).and_then(Value::as_str) {
+            m.insert("performs".to_string(), p.into());
+        }
+        let caps = list(a, "capabilities");
+        if !caps.is_empty() {
+            m.insert("capabilities".to_string(), Value::List(caps.to_vec()));
+        }
+        defined_actions.insert(id.to_string());
+        add(SymbolKind::Action, id, text(a, "label"), Value::Map(m), format!("actions/{id}"));
+    }
+    for ha in list(doc, "host_actions") {
+        let id = match ha {
+            Value::Str(s) => s.as_str(),
+            _ => text(ha, "id"),
+        };
+        if id.is_empty() || defined_actions.contains(id) {
+            continue;
+        }
+        let label = if ha.as_map().is_some() { text(ha, "label") } else { "" };
+        let mut def = if ha.as_map().is_some() { without(ha, &["id", "label", "note"]) } else { Value::Map(BTreeMap::new()) };
+        if let Value::Map(m) = &mut def {
+            if let Some(Value::List(params)) = m.get("parameters").cloned() {
+                m.insert("parameters".to_string(), normalize_field_list(&params));
+            }
+        }
+        defined_actions.insert(id.to_string());
+        add(SymbolKind::Action, id, label, def, format!("host_actions/{id}"));
+    }
+
+    // 8. result_types (optional)
+    for rt in list(doc, "result_types") {
+        let id = text(rt, "id");
+        let mut def = without(rt, &["id", "label", "note"]);
+        if let Value::Map(m) = &mut def {
+            if let Some(Value::List(fields)) = m.get("fields").cloned() {
+                m.insert("fields".to_string(), normalize_field_list(&fields));
+            }
+        }
+        add(SymbolKind::ResultType, id, text(rt, "label"), def, format!("result_types/{id}"));
+    }
+
+    // 9. event_types -> Event
+    for ev in list(doc, "event_types") {
+        let id = text(ev, "id");
+        let mut def = without(ev, &["id", "label", "note"]);
+        if let Value::Map(m) = &mut def {
+            if let Some(Value::List(fields)) = m.get("fields").cloned() {
+                m.insert("fields".to_string(), normalize_field_list(&fields));
+            }
+        }
+        add(SymbolKind::Event, id, text(ev, "label"), def, format!("event_types/{id}"));
+    }
+
+    // 10. capabilities (optional)
+    for c in list(doc, "capabilities") {
+        let id = match c {
+            Value::Str(s) => s.as_str(),
+            _ => text(c, "id"),
+        };
+        let label = if c.as_map().is_some() { text(c, "label") } else { "" };
+        let def = if c.as_map().is_some() { without(c, &["id", "label", "note"]) } else { Value::Map(BTreeMap::new()) };
+        add(SymbolKind::Capability, id, label, def, format!("capabilities/{id}"));
+    }
+
+    // 11. authority_scopes (optional)
+    for s in list(doc, "authority_scopes") {
+        let id = match s {
+            Value::Str(x) => x.as_str(),
+            _ => text(s, "id"),
+        };
+        let label = if s.as_map().is_some() { text(s, "label") } else { "" };
+        let def = if s.as_map().is_some() { without(s, &["id", "label", "note"]) } else { Value::Map(BTreeMap::new()) };
+        add(SymbolKind::AuthorityScope, id, label, def, format!("authority_scopes/{id}"));
+    }
+
+    // 12. time_types (optional)
+    for t in list(doc, "time_types") {
+        let id = text(t, "id");
+        let def = without(t, &["id", "label", "note"]);
+        add(SymbolKind::TimeType, id, text(t, "label"), def, format!("time_types/{id}"));
+    }
+
+    // 13. observer_policies (optional)
+    for op in list(doc, "observer_policies") {
+        let id = match op {
+            Value::Str(x) => x.as_str(),
+            _ => text(op, "id"),
+        };
+        let label = if op.as_map().is_some() { text(op, "label") } else { "" };
+        let def = if op.as_map().is_some() { without(op, &["id", "label", "note"]) } else { Value::Map(BTreeMap::new()) };
+        add(SymbolKind::ObserverPolicy, id, label, def, format!("observer_policies/{id}"));
+    }
+
+    // 14. transitions (optional)
+    for tr in list(doc, "transitions") {
+        let id = text(tr, "id");
+        let def = without(tr, &["id", "label", "note"]);
+        add(SymbolKind::Transition, id, text(tr, "label"), def, format!("transitions/{id}"));
+    }
+
+    (vocab, diags)
+}
+
+/// The project's symbol file in NEXUS's `blackaxiom.symbols` format (v2).
+pub fn symbol_file(doc: &Value) -> Value {
+    let (owner, version) = project_owner_version(doc);
+    let (vocab, _) = project_vocabulary(doc);
+    vocab.to_file(&owner, &version)
+}
+
+/// Composes NEXUS's built-in vocabulary, each enabled engine's built-in vocabulary, and the project's
+/// own symbols, for reference checking.
+pub fn full_vocabulary(doc: &Value) -> (Vocabulary, Vec<Diagnostic>) {
+    let mut vocab = nexus::builtin_vocabulary();
+    if uses(doc, "world") {
+        for s in edict::builtin_vocabulary().symbols() {
+            let _ = vocab.define(s.clone());
+        }
+    }
+    if uses(doc, "actors") {
+        for s in animus::builtin_vocabulary().symbols() {
+            let _ = vocab.define(s.clone());
+        }
+    }
+    if uses(doc, "narrative") {
+        for s in omen::builtin_vocabulary().symbols() {
+            let _ = vocab.define(s.clone());
+        }
+    }
+    let (project, mut diags) = project_vocabulary(doc);
+    for s in project.symbols() {
+        if let Err(e) = vocab.define(s.clone()) {
+            diags.push(Diagnostic {
+                severity: Severity::Error,
+                source: "vocabulary",
+                path: format!("{}/{}", s.kind.as_str(), s.id),
+                message: e.message,
+            });
+        }
+    }
+    (vocab, diags)
+}
+
+/// Extracts `unresolved` references from an engine's `check_vocabulary` error.
+pub fn unresolved_from_error(err: &nexus::NexusError) -> Vec<Reference> {
+    err.details
+        .get("unresolved")
+        .and_then(Value::as_list)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|v| {
+            let kind = v.get("kind").and_then(Value::as_str).and_then(SymbolKind::parse)?;
+            let id = v.get("id").and_then(Value::as_str)?;
+            let at = v.get("at").and_then(Value::as_str)?;
+            Some(Reference::new(kind, id, at))
+        })
+        .collect()
+}
+
+// ------------------------------------------------------------------------------------------- Studio index
 
 /// One reference to a symbol: what kind of thing is referred to, its identifier, and the definition using it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,6 +540,7 @@ fn use_value(u: &Use) -> Value {
 
 /// Every shared definition with its uses in each view, and every reference that has no definition.
 pub fn index(doc: &Value) -> Value {
+    let (vocab, _) = full_vocabulary(doc);
     let mut uses = world_uses(doc);
     uses.extend(narrative_uses(doc));
     uses.extend(actor_uses(doc));
@@ -148,9 +557,11 @@ pub fn index(doc: &Value) -> Value {
         }
     }
     let known = |u: &Use| match u.kind {
-        "event_type" => edict::schema::event(&u.id).is_some() || list(doc, "event_types").iter().any(|d| text(d, "id") == u.id),
-        "entity_type" => crate::narrative::BUILTIN_ENTITY_TYPES.contains(&u.id.as_str()) || list(doc, "entity_types").iter().any(|d| text(d, "id") == u.id),
-        kind => KINDS.iter().any(|(section, k)| *k == kind && list(doc, section).iter().any(|d| text(d, "id") == u.id)),
+        "event_type" => vocab.contains(SymbolKind::Event, &u.id),
+        "entity_type" => vocab.contains(SymbolKind::EntityType, &u.id),
+        "relationship_kind" => vocab.contains(SymbolKind::Relationship, &u.id),
+        "resource" => vocab.contains(SymbolKind::Resource, &u.id),
+        _ => true,
     };
     let undeclared = uses
         .iter()

@@ -16,7 +16,7 @@ use nexus::{json, Intent, QualifiedId, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const SETUP_ISSUER: &str = "host:package_setup";
-pub const SYMBOLS_FORMAT: &str = "blackaxiom.symbols";
+
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
@@ -51,8 +51,7 @@ pub struct Compiled {
     pub package: Option<WorldPackage>,
     /// Rule identifiers in the order the runtime evaluates them.
     pub rule_order: Vec<String>,
-    /// Definitions this package owns, for other tools to import.
-    pub symbols: Value,
+
 }
 
 impl Compiled {
@@ -443,8 +442,7 @@ pub fn compile(doc: &Value) -> Compiled {
             }
         }
     }
-    let symbols = symbols(doc, out_package.as_ref());
-    Compiled { diagnostics: d.0, package: out_package, rule_order, symbols }
+    Compiled { diagnostics: d.0, package: out_package, rule_order }
 }
 
 fn field_names(v: &Value, list_key: &str, name_key: &str, path: &str, d: &mut Diags) {
@@ -701,30 +699,4 @@ fn check_scenarios(doc: &Value, ix: &Index, profile: DomainProfile, d: &mut Diag
     }
 }
 
-/// The definitions this package owns, each with its identity, kind, owner, version and a content hash.
-fn symbols(doc: &Value, package: Option<&WorldPackage>) -> Value {
-    let pkg = doc.get("project").cloned().unwrap_or(Value::Null);
-    let (owner, version) = (text(&pkg, "id").to_string(), text(&pkg, "version").to_string());
-    let mut out = Vec::new();
-    for (section, kind) in [("entity_types", "entity_type"), ("resources", "resource"), ("relationship_kinds", "relationship_kind"), ("event_types", "event_type")] {
-        for def in list(doc, section) {
-            let definition = without(def, &["id", "note"]);
-            out.push(Value::map([
-                ("id", text(def, "id").into()),
-                ("kind", kind.into()),
-                ("owner", owner.as_str().into()),
-                ("version", version.as_str().into()),
-                ("hash", json::hash(&without(def, &["label", "note"])).into()),
-                ("definition", definition),
-            ]));
-        }
-    }
-    Value::map([
-        ("format", SYMBOLS_FORMAT.into()),
-        ("format_version", 1.into()),
-        ("package_id", owner.as_str().into()),
-        ("version", version.as_str().into()),
-        ("package_hash", package.map_or(Value::Null, |p| p.package_hash().into())),
-        ("symbols", Value::List(out)),
-    ])
-}
+
