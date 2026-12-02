@@ -257,7 +257,7 @@ fn every_record_collection_is_written_from_the_society_commands() {
     }
     let p = package(&doc);
     assert!(p.setup.is_empty(), "{:?}", p.setup);
-    let listed: Vec<(&str, usize)> = INITIAL_COLLECTIONS.iter().filter_map(|c| (!p.initial.entries(c.collection).is_empty()).then(|| (c.collection, p.initial.entries(c.collection).len()))).collect();
+    let listed: Vec<(&str, usize)> = INITIAL_COLLECTIONS.iter().filter_map(|c| (!p.initial.entries(c.collection).is_empty()).then_some((c.collection, p.initial.entries(c.collection).len()))).collect();
     assert_eq!(
         listed,
         [
@@ -344,7 +344,7 @@ fn the_records_name_shared_symbols_and_the_vocabulary_covers_them() {
     assert_eq!(named(Action, "example:trade"), ["actions/example:trade", "initial_records/offers/offer:stall"]);
     assert_eq!(named(Action, "core:deactivate_individual"), ["initial_records/holds/hold:captain"]);
     for r in refs.iter().filter(|r| r.at.starts_with("initial_records/")) {
-        let collection = r.at.splitn(3, '/').nth(1).unwrap();
+        let collection = r.at.split('/').nth(1).unwrap();
         assert!(INITIAL_COLLECTIONS.iter().any(|c| c.collection == collection), "{}", r.at);
     }
     let (vocab, diags) = scribe::symbols::full_vocabulary(&doc);
