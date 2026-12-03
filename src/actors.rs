@@ -414,6 +414,22 @@ struct Pending {
     due: i64,
 }
 
+/// The identity map: which world entity each actor stands for (`actors[].entity`), agent id -> world entity id.
+/// The project's symbol file carries it as data (`bindings`), so a host can route an actor's action to the world
+/// from the export alone; an actor with no entity is not in it. [bindings] keeps the same pairing in link's own shape
+/// until link goes (ARCHITECTURE.md, blackaxiom-link: what it is doing).
+pub fn identity_map(doc: &Value) -> Value {
+    Value::Map(
+        list(doc, "actors")
+            .iter()
+            .filter_map(|a| {
+                let entity = text(a, "entity");
+                (!entity.is_empty()).then(|| (text(a, "id").to_string(), entity.into()))
+            })
+            .collect(),
+    )
+}
+
 fn strs<'a>(items: impl IntoIterator<Item = &'a String>) -> Value {
     Value::List(items.into_iter().map(|s| s.as_str().into()).collect())
 }

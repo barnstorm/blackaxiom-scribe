@@ -4,6 +4,11 @@
 //! (plus `observer_policy` and `transition`) and writes one `blackaxiom.symbols` v2 file for any project,
 //! with or without the world module. Each enabled engine checks its compiled package's references against
 //! the composed vocabulary (NEXUS + enabled engine built-ins + project symbols).
+//!
+//! The file also carries, as data, what a host needs to route an actor's action to the world without blackaxiom-link's
+//! frozen action template and bindings file (D4-2, D6): each actor action's definition says which world command
+//! carries it out and with which parameters (`performs: {command, params}`, the authored mapping verbatim, with a
+//! legend of the placeholders it uses), and the file's `bindings` is the identity map (agent id -> world entity id).
 
 use crate::workspace::{list, text, uses};
 use crate::world::{Diagnostic, Severity};
@@ -256,8 +261,11 @@ pub fn project_vocabulary(doc: &Value) -> (Vocabulary, Vec<Diagnostic>) {
             continue;
         }
         let mut m = BTreeMap::new();
-        if let Some(p) = a.get("performs").and_then(|p| p.get("command")).and_then(Value::as_str) {
-            m.insert("performs".to_string(), p.into());
+        if let Some(performs) = performs_definition(a.get("performs")) {
+            if let Some(legend) = placeholder_legend(performs.get("params").unwrap_or(&Value::Null)) {
+                m.insert("placeholders".to_string(), legend);
+            }
+            m.insert("performs".to_string(), performs);
         }
         let caps = list(a, "capabilities");
         if !caps.is_empty() {
@@ -359,11 +367,77 @@ pub fn project_vocabulary(doc: &Value) -> (Vocabulary, Vec<Diagnostic>) {
     (vocab, diags)
 }
 
-/// The project's symbol file in NEXUS's `blackaxiom.symbols` format (v2).
+/// An actor action's `performs` as its symbol's definition carries it: `{command, params}`, the authored mapping to
+/// the world command verbatim. The mapping is data, not a formula: a host that carries the action out reads it and
+/// fills its placeholders (see [placeholder_legend]). `None` when the action performs no command.
+pub(crate) fn performs_definition(performs: Option<&Value>) -> Option<Value> {
+    let p = performs.filter(|p| p.get("command").and_then(Value::as_str).is_some_and(|c| !c.is_empty()))?;
+    let params = match p.get("params") {
+        Some(Value::Map(m)) => Value::Map(m.clone()),
+        _ => Value::Map(BTreeMap::new()),
+    };
+    Some(Value::Map(BTreeMap::from([("command".to_string(), text(p, "command").into()), ("params".to_string(), params)])))
+}
+
+/// The legend of every placeholder a `performs.params` mapping uses, as text for the definition: `{name}` is the
+/// intent's parameter `name` (an action target the actor chose from what it believes); `$actor` or `{actor}` is the
+/// world entity of the acting actor (the identity map `bindings` in the symbol file); `$account` is that entity's
+/// account. Other text is a literal. `None` when the mapping uses none.
+pub(crate) fn placeholder_legend(params: &Value) -> Option<Value> {
+    let mut tokens = BTreeSet::new();
+    collect_placeholders(params, &mut tokens);
+    if tokens.is_empty() {
+        return None;
+    }
+    Some(Value::Map(tokens.iter().map(|t| (t.clone(), placeholder_meaning(t).into())).collect()))
+}
+
+fn collect_placeholders(v: &Value, out: &mut BTreeSet<String>) {
+    match v {
+        Value::Str(s) => {
+            // A whole value `$actor` or `$account` (or a `$word` this file does not know: it stays a literal).
+            if let Some(word) = s.strip_prefix('$') {
+                if !word.is_empty() && !word.contains(['{', '}', ' ']) {
+                    out.insert(s.clone());
+                }
+            }
+            // `{name}` anywhere in the text.
+            let mut rest = s.as_str();
+            while let Some(i) = rest.find('{') {
+                let Some(j) = rest[i..].find('}').map(|j| i + j) else { break };
+                let name = &rest[i + 1..j];
+                if !name.is_empty() && !name.contains(['{', '}', ' ']) {
+                    out.insert(format!("{{{name}}}"));
+                }
+                rest = &rest[j + 1..];
+            }
+        }
+        Value::Map(m) => m.values().for_each(|x| collect_placeholders(x, out)),
+        Value::List(l) => l.iter().for_each(|x| collect_placeholders(x, out)),
+        _ => {}
+    }
+}
+
+fn placeholder_meaning(token: &str) -> String {
+    match token {
+        "$actor" | "{actor}" => "the world entity of the acting actor: the identity map `bindings` in this file, read with the intent's actor id".to_string(),
+        "$account" => "the account of the acting actor's world entity: `account:` followed by that entity id".to_string(),
+        t if t.starts_with('$') => format!("a literal: {t} is not a placeholder this file knows"),
+        t => format!("the intent's parameter `{}`: the action target the actor chose from what it believes", &t[1..t.len() - 1]),
+    }
+}
+
+/// The project's symbol file in NEXUS's `blackaxiom.symbols` format (v2), with the project's identity map beside
+/// the symbols: `bindings`, agent id -> world entity id (`crate::actors::identity_map`). NEXUS's reader takes no
+/// notice of it and loads the file whole as before; a host reads it as data.
 pub fn symbol_file(doc: &Value) -> Value {
     let (owner, version) = project_owner_version(doc);
     let (vocab, _) = project_vocabulary(doc);
-    vocab.to_file(&owner, &version)
+    let mut file = vocab.to_file(&owner, &version);
+    if let Value::Map(m) = &mut file {
+        m.insert("bindings".to_string(), crate::actors::identity_map(doc));
+    }
+    file
 }
 
 /// Composes NEXUS's built-in vocabulary, each enabled engine's built-in vocabulary, and the project's
