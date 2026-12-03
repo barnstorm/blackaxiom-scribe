@@ -34,6 +34,12 @@ commands a setup list would hold and runs them at tick 1, so the world is the on
 (`tests/initial_records.rs`). `setup` keeps only what only a command can say: a change made to a record after it is
 created, an event before the first tick, a record nobody gave an id.
 
+**The actor's side, as data.** The project's symbol file (`dist\<name>.symbols.json`) also carries what a host needs to carry an
+actor's action out without blackaxiom-link's frozen template and bindings file: each action definition's `performs` is
+`{command, params}`, the authored parameter mapping verbatim, with a `placeholders` legend of each `{target}`-style or
+`$actor` / `$account` reference it uses; and the file's `bindings` is the identity map, agent id -> world entity id, for
+every actor that stands for a world entity (`tests/export_bindings.rs`).
+
 The design rules this studio follows are in [AUTHORING_GUIDANCE.md](AUTHORING_GUIDANCE.md). How the packages divide the work: [BlackAxiom architecture](https://github.com/barnstorm/blackaxiom-nexus/blob/main/ARCHITECTURE.md).
 
 ## Run
