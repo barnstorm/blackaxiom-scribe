@@ -154,14 +154,19 @@ pub(crate) fn without(v: &Value, keys: &[&str]) -> Value {
 }
 
 /// Checks identifiers of a section and returns the definitions by id. Duplicates and malformed ids are errors.
+/// A relationship kind is the one section whose id may be bare: it names a dimension of the world (EDICT's
+/// `core:define_dimension`), and those names are bare (D6: bare keys are ids). It still needs a name without spaces.
 fn ids<'a>(doc: &'a Value, section: &str, d: &mut Diags) -> BTreeMap<&'a str, &'a Value> {
     let mut out = BTreeMap::new();
     for (i, v) in list(doc, section).iter().enumerate() {
         let id = text(v, "id");
         let path = format!("{section}/{}", if id.is_empty() { format!("#{i}") } else { id.to_string() });
+        let bare_dimension_name = section == "relationship_kinds" && !id.is_empty() && !id.chars().any(char::is_whitespace);
         if let Err(e) = QualifiedId::parse(id) {
-            d.error(&path, format!("identifier must look like namespace:name ({})", e.message));
-            continue;
+            if !bare_dimension_name {
+                d.error(&path, format!("identifier must look like namespace:name ({})", e.message));
+                continue;
+            }
         }
         if out.insert(id, v).is_some() {
             d.error(&path, format!("{id} is defined more than once"));
@@ -222,7 +227,7 @@ pub fn compile(doc: &Value) -> Compiled {
         relationships: relationships.keys().copied().collect(),
     };
 
-    check_types(&ix, &mut d);
+    check_types(doc, &ix, &mut d);
     for (id, e) in &ix.events {
         if schema::event(id).is_some() {
             d.error(&format!("event_types/{id}"), "this event type belongs to the engine and cannot be redefined");
@@ -513,7 +518,11 @@ fn field_names(v: &Value, list_key: &str, name_key: &str, path: &str, d: &mut Di
     }
 }
 
-fn check_types(ix: &Index, d: &mut Diags) {
+/// Entity types and relationship kinds as authoring declares them. A relationship kind runs between two entity
+/// types: one the project declares, or one an enabled engine defines (`individual`, EDICT's). What counts is the
+/// composed vocabulary (NEXUS, the enabled engines' built-ins, the project: `symbols::full_vocabulary`), not a
+/// list of the project's own.
+fn check_types(doc: &Value, ix: &Index, d: &mut Diags) {
     for (id, t) in &ix.types {
         let path = format!("entity_types/{id}");
         field_names(t, "attributes", "key", &path, d);
@@ -523,10 +532,12 @@ fn check_types(ix: &Index, d: &mut Diags) {
             }
         }
     }
+    let (vocab, _) = crate::symbols::full_vocabulary(doc);
     for (id, k) in &ix.rel_kinds {
         for end in ["from", "to"] {
-            if !ix.types.contains_key(text(k, end)) {
-                d.error(&format!("relationship_kinds/{id}/{end}"), format!("entity type {:?} is not defined", text(k, end)));
+            let ty = text(k, end);
+            if !ix.types.contains_key(ty) && !vocab.contains(nexus::SymbolKind::EntityType, ty) {
+                d.error(&format!("relationship_kinds/{id}/{end}"), format!("entity type {ty:?} is defined neither in this project nor by an engine"));
             }
         }
     }

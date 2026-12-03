@@ -233,6 +233,52 @@ fn bundle_carries_the_nexus_symbol_file() {
     v.add_file(symbols).expect("bundle symbols load into NEXUS Vocabulary");
 }
 
+/// A relationship kind is the name of a dimension of the world (EDICT's `core:define_dimension`), which is bare
+/// (D6: bare keys are ids), and it may run between the engine's own entity types (`individual`, EDICT's). Neither
+/// is in the project's `entity_types`, so neither is held to them: the id may be bare, and an end is accepted when
+/// the composed vocabulary holds it (NEXUS, the enabled engines' built-ins, the project). The symbol keeps the bare
+/// name the world uses, so the vocabulary check covers the world's uses of the dimension.
+#[test]
+fn a_relationship_kind_is_a_bare_dimension_name_and_may_end_at_an_engine_entity_type() {
+    let mut doc = all_twelve_kinds_project(true);
+    if let Value::Map(root) = &mut doc {
+        if let Some(Value::Map(p)) = root.get_mut("project") {
+            p.insert("profile".into(), "persistent_society".into());
+        }
+        root.insert("relationship_kinds".into(), json::parse(r#"[
+          {"id": "trust", "label": "Trust", "from": "individual", "to": "individual", "min": -1000, "max": 1000},
+          {"id": "example:supplies", "label": "Supplies", "from": "example:depot", "to": "example:depot"}
+        ]"#).unwrap());
+        root.insert("society".into(), json::parse(r#"[
+          {"id": "setup:ada", "command": "core:create_individual", "params": {"id": "individual:ada", "display_name": "Ada"}},
+          {"id": "setup:ben", "command": "core:create_individual", "params": {"id": "individual:ben", "display_name": "Ben"}},
+          {"id": "setup:trust", "command": "core:define_dimension", "params": {"name": "trust", "initial": 0}},
+          {"id": "setup:trusts", "command": "core:set_dimension", "params": {"from": "individual:ben", "to": "individual:ada", "dimension": "trust", "value": 700}}
+        ]"#).unwrap());
+    }
+    let b = scribe::build(&doc);
+    assert_eq!(b.errors(), 0, "{:?}", b.diagnostics());
+    assert!(b.unresolved.is_empty(), "{:?}", b.unresolved);
+    let (vocab, diags) = scribe::symbols::full_vocabulary(&doc);
+    assert!(diags.is_empty(), "{:?}", diags);
+    let trust = vocab.get(SymbolKind::Relationship, "trust").expect("the bare dimension name is the symbol");
+    assert_eq!(trust.definition.get("from").and_then(Value::as_str), Some("individual"));
+    assert_eq!(trust.definition.get("to").and_then(Value::as_str), Some("individual"));
+    assert!(vocab.get(SymbolKind::Relationship, "example:supplies").is_some(), "a namespaced kind is still accepted");
+
+    // An end nothing holds is still an error, and the other sections keep the namespace rule.
+    let mut doc = all_twelve_kinds_project(true);
+    if let Value::Map(root) = &mut doc {
+        root.insert("relationship_kinds".into(), json::parse(r#"[{"id": "trust", "label": "Trust", "from": "nobody:ghost", "to": "individual"}]"#).unwrap());
+        root.insert("entity_types".into(), json::parse(r#"[{"id": "individual", "label": "Bare"}]"#).unwrap());
+    }
+    let b = scribe::build(&doc);
+    let d = b.diagnostics();
+    assert!(d.iter().any(|x| x.path == "relationship_kinds/trust/from" && x.message.contains("nobody:ghost")), "{:?}", d);
+    assert!(!d.iter().any(|x| x.path == "relationship_kinds/trust/to"), "{:?}", d);
+    assert!(d.iter().any(|x| x.path == "entity_types/individual" && x.message.contains("namespace")), "entity_types keep the namespace rule: {:?}", d);
+}
+
 #[test]
 fn alife_example_validates_with_every_reference_resolved() {
     let p = Project::load(std::path::Path::new("examples/alife")).expect("load alife");
