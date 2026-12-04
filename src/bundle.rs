@@ -1,10 +1,10 @@
-//! Exporting a project as one runnable bundle for a host (`link::living`): the world package, the actor package and
-//! bindings, and the narrative's graphs as data. A game loads the bundle with the BlackAxiom extension; SCRIBE's own
-//! living runs load it the same way, so a proof run tests exactly what the game runs.
+//! Exporting a project as one runnable bundle for a host: the world package, the actor package and bindings, and
+//! the narrative's graphs as data, in the format and under the hash NEXUS owns (§15). A game loads the bundle with
+//! the BlackAxiom extension.
 
 use crate::workspace::{list, uses};
 use crate::Build;
-use link::living::{bundle_hash, BUNDLE_FORMAT};
+use nexus::{bundle_hash, BUNDLE_FORMAT};
 use nexus::Value;
 use std::collections::BTreeMap;
 

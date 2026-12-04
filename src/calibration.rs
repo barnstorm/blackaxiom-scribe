@@ -1,6 +1,6 @@
 //! Calibration: does an action end the same way when the simulation resolves it as it does in play?
 //!
-//! A game saves its outcome telemetry (`link::living::Living::telemetry`): one record per action, with who carried
+//! A game saves its outcome telemetry (`blackaxiom_host::Session::telemetry`): one record per action, with who carried
 //! it out, whether it succeeded, the code, how long it took and what the host measured. A calibration runs one of
 //! the project's living runs over many seeds to get the abstract outcomes of the same actions, and compares the two
 //! with ANIMUS's own checks (`animus::calibration`, A10). The studio decides nothing here: it gathers the two sets

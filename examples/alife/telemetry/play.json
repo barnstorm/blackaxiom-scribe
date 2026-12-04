@@ -1,12 +1,12 @@
 {
-  "bundle_hash": "0b27222a45d348004b99ccb835e4d7b01337fa696f11a91ab0e37fea9f1b8676",
+  "bundle_hash": "8daed8d052087a44f7edaea599ca0e0384de31c2e9a0c84aebc76ac21f054de9",
   "format": "blackaxiom.outcome_telemetry",
   "records": [
     {
       "action": "action:take_work",
       "actor": "agent:ada",
       "code": "OK",
-      "completed_tick": 3,
+      "completed_tick": 2,
       "duration": 1,
       "executor": "executor:default",
       "intent": "intent.1",
@@ -15,14 +15,14 @@
       "parameters": {
         "target": "offer:stall"
       },
-      "requested_tick": 2
+      "requested_tick": 1
     },
     {
       "action": "action:patrol",
       "actor": "agent:cal",
       "code": "PRECONDITION_FAILED",
-      "completed_tick": 3,
-      "duration": 1,
+      "completed_tick": 2,
+      "duration": 0,
       "executor": "executor:default",
       "intent": "intent.3",
       "measures": null,
@@ -36,8 +36,8 @@
       "action": "action:patrol",
       "actor": "agent:gil",
       "code": "OK",
-      "completed_tick": 3,
-      "duration": 1,
+      "completed_tick": 2,
+      "duration": 0,
       "executor": "executor:default",
       "intent": "intent.4",
       "measures": null,
@@ -51,8 +51,8 @@
       "action": "action:trade",
       "actor": "agent:ada",
       "code": "OK",
-      "completed_tick": 4,
-      "duration": 1,
+      "completed_tick": 3,
+      "duration": 0,
       "executor": "executor:default",
       "intent": "intent.5",
       "measures": null,
@@ -64,7 +64,7 @@
       "action": "action:take_work",
       "actor": "agent:ben",
       "code": "OK",
-      "completed_tick": 4,
+      "completed_tick": 3,
       "duration": 2,
       "executor": "host:view",
       "intent": "intent.2",
@@ -75,14 +75,14 @@
       "parameters": {
         "target": "offer:stall"
       },
-      "requested_tick": 2
+      "requested_tick": 1
     },
     {
       "action": "action:trade",
       "actor": "agent:ben",
       "code": "OK",
-      "completed_tick": 6,
-      "duration": 2,
+      "completed_tick": 5,
+      "duration": 1,
       "executor": "host:view",
       "intent": "intent.6",
       "measures": {

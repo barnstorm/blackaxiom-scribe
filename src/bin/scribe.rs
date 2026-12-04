@@ -50,9 +50,9 @@ fn run() -> Result<bool, String> {
             Ok(b.errors() == 0)
         }
         "bundle" => {
-            // The project as one runnable bundle for the stopgap composition (blackaxiom-link), kept until hosts
-            // compose themselves from the exports. A host is an implementor of slots, never the reason for an
-            // export's shape: the per-module packages and the symbol file are the exports. scribe bundle <dir> <file>.
+            // The project as one runnable bundle of data for a host (NEXUS's format and hash). A host is an implementor
+            // of slots, never the reason for an export's shape: the per-module packages and the symbol file are the
+            // exports a host composes itself; the bundle is them together. scribe bundle <dir> <file>.
             let p = Project::load(&dir()?)?;
             let out = args.get(2).filter(|a| !a.starts_with("--")).ok_or("missing output file (scribe bundle <project> <file>)")?;
             let b = scribe::build(&p.doc);

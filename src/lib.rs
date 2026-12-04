@@ -116,11 +116,22 @@ pub fn build(doc: &Value) -> Build {
     }
 }
 
+/// The name of a project's export files: its world id, or `project`.
+pub(crate) fn export_name(doc: &Value) -> String {
+    let name = text(doc.get("project").unwrap_or(&Value::Null), "world_id").to_string();
+    if name.is_empty() { "project".to_string() } else { name }
+}
+
 /// Writes the package of each used module to `<dir>/dist`, with the project's one NEXUS symbol file. The
 /// narrative is written as the readable content pack (`.cngpack.json`, the baseline) and as `.cngb` (the extra).
 /// Fails if the project has errors or unresolved required references (AA-004).
 pub fn export(dir: &Path, doc: &Value) -> Result<Vec<PathBuf>, String> {
-    let b = build(doc);
+    write_export(&build(doc), doc, &dir.join("dist"))
+}
+
+/// Writes what `export` writes, into `dist`, from a build already made (a living run exports into a temporary
+/// folder and opens a host session on it).
+pub fn write_export(b: &Build, doc: &Value, dist: &Path) -> Result<Vec<PathBuf>, String> {
     if b.errors() > 0 {
         return Err(format!("{} error(s) must be fixed before export", b.errors()));
     }
@@ -134,10 +145,8 @@ pub fn export(dir: &Path, doc: &Value) -> Result<Vec<PathBuf>, String> {
             first.at
         ));
     }
-    let dist = dir.join("dist");
-    std::fs::create_dir_all(&dist).map_err(|e| format!("{}: {e}", dist.display()))?;
-    let name = text(doc.get("project").unwrap_or(&Value::Null), "world_id").to_string();
-    let name = if name.is_empty() { "project".to_string() } else { name };
+    std::fs::create_dir_all(dist).map_err(|e| format!("{}: {e}", dist.display()))?;
+    let name = export_name(doc);
     let mut files = Vec::new();
     if let Some(w) = &b.world {
         let package = w.package.as_ref().ok_or("the world did not compile")?;

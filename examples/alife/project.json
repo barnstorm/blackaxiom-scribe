@@ -180,8 +180,8 @@
      "host": {"requests": "complete"},
      "steps": [
        {"tick": 3, "command": "core:emit", "params": {"event_type": "example:brawl", "payload": {"place": "place:market", "culprit": "individual:ben"}}},
-       {"tick": 5, "command": "core:deactivate_individual", "params": {"individual": "individual:dee"}},
-       {"tick": 5, "command": "core:deactivate_individual", "params": {"individual": "individual:eve"}}
+       {"tick": 4, "command": "core:deactivate_individual", "params": {"individual": "individual:dee"}},
+       {"tick": 4, "command": "core:deactivate_individual", "params": {"individual": "individual:eve"}}
      ],
      "expect": [
        {"id": "seen_there", "label": "Those in the market know who started it", "kind": "belief", "actor": "agent:ada", "fact": "place:market.brawl_by", "equals": "individual:ben"},

@@ -1,5 +1,5 @@
-//! A living run puts the world, the actors and the narrative together through the game's own adapters, and checks
-//! what emerges against the run's expectations.
+//! A living run puts the world, the actors and the narrative together through the host session the game uses, and
+//! checks what emerges against the run's expectations.
 
 use nexus::{json, Value};
 use scribe::workspace::list;
@@ -91,56 +91,88 @@ fn the_three_engines_run_together_and_expectations_are_checked() {
     assert_eq!(report.get("world_hash"), again.get("world_hash"));
 }
 
-/// The exported bundle opens in the game's runtime, and a save replays to the same world, actors and next week.
+/// A run that saves in the middle carries on from the loaded session to the same world.
 #[test]
-fn an_exported_bundle_runs_saves_and_loads_the_same() {
-    use link::living::Living;
+fn a_run_that_saves_and_loads_in_the_middle_ends_as_one_that_did_not() {
+    let d = doc();
+    let b = scribe::build(&d);
+    let plain = list(&d, "living_runs")[0].clone();
+    let mut with_save = plain.clone();
+    if let Value::Map(m) = &mut with_save {
+        m.insert("save_load_at".into(), 2.into());
+    }
+    let (a, r) = (scribe::living::run(&b, &d, &plain).unwrap(), scribe::living::run(&b, &d, &with_save).unwrap());
+    assert_eq!(r.get("reloaded_at"), Some(&Value::Int(2)), "the run carried on from its own save");
+    assert_eq!((r.get("world_hash"), r.get("actors"), r.get("telemetry")), (a.get("world_hash"), a.get("actors"), a.get("telemetry")), "loaded or not, the run ends the same");
+}
+
+/// The export opens in the host session, and a save loads into the same world and the same next week; a save from
+/// another export is refused.
+#[test]
+fn an_export_opens_in_the_session_saves_and_loads_the_same() {
+    use blackaxiom_host::Session;
     let d = doc();
     let b = scribe::build(&d);
     let bundle = scribe::bundle::export(&b, &d, None).unwrap();
     assert_eq!(bundle.get("graphs"), Some(&Value::List(vec!["example:response".into()])), "every graph starts by default");
-    // Through text, as a host reads it from a file.
-    let bundle = json::parse(&json::encode(&bundle)).unwrap();
-    let mut a = Living::open(&bundle, 7).unwrap();
-    a.step().unwrap();
+    let dir = std::env::temp_dir().join(format!("scribe-living-save-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    scribe::export(&dir, &d).unwrap();
+    let folder = dir.join("dist").to_str().unwrap().to_string();
+    let graphs = ["example:response".to_string()];
+    let mut a = Session::open(&folder, "living", 7, None, &graphs).unwrap();
+    a.set_action_route("performs").unwrap();
+    assert_eq!(a.tick(), 1, "the world's setup ran when the session opened");
+    a.step_tick(2, 1000).unwrap();
     let r = a.submit(&json::parse(r#"{"type": "core:set_attr", "params": {"entity": "store:2", "key": "guarded", "value": false}}"#).unwrap()).unwrap();
     assert_eq!(r.get("status").and_then(Value::as_str), Some("queued"), "{r:?}");
-    a.step().unwrap();
-    let save = json::parse(&json::encode(&a.save())).unwrap();
+    a.step_tick(3, 1000).unwrap();
+    let save = json::parse(&json::encode(&a.save().unwrap())).unwrap();
 
-    let mut b2 = Living::load(&bundle, &save).unwrap();
+    let (mut b2, loaded) = Session::load(&folder, "living", &save, None, false).unwrap();
     assert_eq!(b2.world_hash(), a.world_hash());
-    assert_eq!(b2.kernel().state_hash(), a.kernel().state_hash());
-    let (na, nb) = (a.step().unwrap(), b2.step().unwrap());
+    let mut restored: Vec<String> = list(&loaded, "restored").iter().filter_map(Value::as_str).map(str::to_string).collect();
+    restored.sort();
+    assert_eq!(restored, vec!["agency", "coordinator", "narrative", "world"], "{loaded:?}");
+    let (na, nb) = (a.step_tick(4, 1000).unwrap(), b2.step_tick(4, 1000).unwrap());
     assert_eq!(json::encode(&na), json::encode(&nb), "the same save gives the same next week");
-    assert_eq!(b2.save().get("log"), a.save().get("log"));
 
-    // A save from another bundle is not silently replayed on this one.
-    let mut other = bundle.clone();
-    if let Value::Map(m) = &mut other {
-        m.insert("project".into(), "local:other".into());
-    }
-    let err = Living::load(&other, &save).err().unwrap();
-    assert!(err.message.contains("BUNDLE_CHANGED"), "{}", err.message);
+    // A save from another export is not silently loaded on this one.
+    let sym_path = dir.join("dist").join("living.symbols.json");
+    let sym = std::fs::read_to_string(&sym_path).unwrap();
+    std::fs::write(&sym_path, format!("{{\"export_note\": \"another export\",{}", &sym[1..])).unwrap();
+    let err = Session::load(&folder, "living", &save, None, false).err().unwrap();
+    assert!(err.message.contains("EXPORT_CHANGED"), "{}", err.message);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// An individual reads as one thing through the runtime: its record's name and status beside the attributes set on it.
+/// An individual reads as one thing through the session's world: its record's name and status beside the attributes
+/// set on it.
 #[test]
 fn an_individual_shows_its_record_beside_its_attributes() {
-    use link::living::Living;
+    use blackaxiom_host::Session;
     let text = json::encode(&doc()).replace("\"profile\":\"minimal\"", "\"profile\":\"persistent_society\"");
     let d = json::parse(&text).unwrap();
-    let bundle = scribe::bundle::export(&scribe::build(&d), &d, None).unwrap();
-    let mut a = Living::open(&bundle, 7).unwrap();
+    let b = scribe::build(&d);
+    assert_eq!(b.errors(), 0, "{:?}", b.diagnostics());
+    let bundle_graphs: Vec<String> = Vec::new();
+    let dir = std::env::temp_dir().join(format!("scribe-living-entity-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    scribe::export(&dir, &d).unwrap();
+    let folder = dir.join("dist").to_str().unwrap().to_string();
+    let mut a = Session::open(&folder, "living", 7, None, &bundle_graphs).unwrap();
     for c in [r#"{"type": "core:create_individual", "params": {"id": "individual:ana", "display_name": "Ana Holt"}}"#,
               r#"{"type": "core:set_attr", "params": {"entity": "individual:ana", "key": "trade", "value": "net-mender"}}"#] {
         let r = a.submit(&json::parse(c).unwrap()).unwrap();
         assert_eq!(r.get("status").and_then(Value::as_str), Some("queued"), "{r:?}");
     }
-    a.step().unwrap();
-    let ana = a.entity("individual:ana");
-    let at = |k: &str| ana.get("attrs").and_then(|x| x.get(k)).cloned();
-    assert_eq!(at("display_name"), Some("Ana Holt".into()), "{ana:?}");
-    assert_eq!(at("status"), Some("active".into()));
-    assert_eq!(at("trade"), Some("net-mender".into()));
+    a.step_tick(2, 1000).unwrap();
+    let world = a.edict_world().unwrap();
+    let st = world.state();
+    let e = st.entities.get("individual:ana").expect("the individual is an entity");
+    assert_eq!(e.attrs.get("trade"), Some(&"net-mender".into()), "{:?}", e.attrs);
+    let rec = st.records.iter().find_map(|(_, recs)| recs.get("individual:ana")).expect("its society record");
+    assert_eq!(rec.get("display_name"), Some(&"Ana Holt".into()), "{rec:?}");
+    assert_eq!(rec.get("status"), Some(&"active".into()), "{rec:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
