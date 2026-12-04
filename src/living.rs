@@ -24,7 +24,9 @@
 //! tick 5, loads the save, and carries on from the loaded copy, so the run also proves that its state survives a save.
 //!
 //! Further expectation kinds: 'belief' (an actor believes 'fact', 'equals' a value, or is 'absent'), 'actor_count',
-//! 'fidelity', 'report_count', 'assignment_count', 'outcome_count' and 'record_count'.
+//! 'fidelity', 'report_count', 'assignment_count', 'outcome_count' and 'record_count'; and 'each_tick': every stepped
+//! tick from 'from' (a tick; by default the first stepped tick) has one of 'event_types', unless it has one of
+//! 'unless'. Its report names the ticks it read ('ticks') and those without ('ticks_without').
 //!
 //! Each tick:
 //! 1. The run's steps for that tick are submitted to the world.
@@ -494,10 +496,13 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
                 (count_ok(e, n), Value::from(n))
             }
             "each_tick" => {
-                // Every stepped tick has one of event_types, unless it has one of unless (an excused week).
+                // Every stepped tick from 'from' (by default the first stepped tick) has one of event_types, unless
+                // it has one of unless (an excused week). The report names the ticks it read.
                 let types: Vec<&str> = list(e, "event_types").iter().filter_map(Value::as_str).collect();
                 let unless: Vec<&str> = list(e, "unless").iter().filter_map(Value::as_str).collect();
-                let missing: Vec<Value> = ticks
+                let from = e.get("from").and_then(Value::as_int);
+                let read: Vec<&Value> = ticks.iter().filter(|t| from.map_or(true, |f| t.get("tick").and_then(Value::as_int).map_or(true, |n| n >= f))).collect();
+                let missing: Vec<Value> = read
                     .iter()
                     .filter(|t| {
                         let evs = list(t, "events");
@@ -506,7 +511,8 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
                     })
                     .map(|t| t.get("tick").cloned().unwrap_or(Value::Null))
                     .collect();
-                (missing.is_empty(), Value::map([("ticks_without", Value::List(missing))]))
+                let read: Vec<Value> = read.iter().map(|t| t.get("tick").cloned().unwrap_or(Value::Null)).collect();
+                (missing.is_empty(), Value::map([("ticks", Value::List(read)), ("ticks_without", Value::List(missing))]))
             }
             "basis_cites" => {
                 // Every intent for action (with status, if given) cites a belief with this predicate in its basis.

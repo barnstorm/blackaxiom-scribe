@@ -106,6 +106,41 @@ fn a_run_that_saves_and_loads_in_the_middle_ends_as_one_that_did_not() {
     assert_eq!((r.get("world_hash"), r.get("actors"), r.get("telemetry")), (a.get("world_hash"), a.get("actors"), a.get("telemetry")), "loaded or not, the run ends the same");
 }
 
+
+
+/// `each_tick` reads every stepped tick from `from`, by default the first stepped tick, and its report names the
+/// ticks it read. In the fixture stepped to tick 3 the seizure is at tick 2 and the alarm at tick 3: the narrative's
+/// request is routed at B6 and answered at the next boundary (NEXUS 11), so a proof that every tick has the alarm
+/// reads from tick 3.
+#[test]
+fn each_tick_reads_from_a_stated_tick() {
+    let d = doc();
+    let run = |expect: Value| -> Value {
+        let mut spec = list(&d, "living_runs")[0].clone();
+        if let Value::Map(m) = &mut spec {
+            m.insert("until".into(), 2.into());
+            m.insert("expect".into(), Value::List(vec![expect]));
+        }
+        let b = scribe::build(&d);
+        scribe::living::run(&b, &d, &spec).unwrap()
+    };
+    let each = |extra: &str| json::parse(&format!(r#"{{"id": "each", "kind": "each_tick", "event_types": ["example:alarm"]{extra}}}"#)).unwrap();
+    let seen = |r: &Value| {
+        let e = &list(r, "expectations")[0];
+        (e.get("passed").cloned(), e.get("observed").cloned())
+    };
+    let v = |s: &str| Some(json::parse(s).unwrap());
+    // Without from: every stepped tick is read, and tick 2 lacks the alarm.
+    assert_eq!(seen(&run(each(""))), (Some(Value::Bool(false)), v(r#"{"ticks": [2, 3], "ticks_without": [2]}"#)));
+    // From tick 3: only tick 3 is read, and it has it.
+    assert_eq!(seen(&run(each(r#", "from": 3"#))), (Some(Value::Bool(true)), v(r#"{"ticks": [3], "ticks_without": []}"#)));
+    // From before the first stepped tick reads every stepped tick; from past the last reads none (and nothing is missing).
+    assert_eq!(seen(&run(each(r#", "from": 1"#))), (Some(Value::Bool(false)), v(r#"{"ticks": [2, 3], "ticks_without": [2]}"#)));
+    assert_eq!(seen(&run(each(r#", "from": 9"#))), (Some(Value::Bool(true)), v(r#"{"ticks": [], "ticks_without": []}"#)));
+    // A tick that has one of unless is excused, from wherever it reads: tick 2 has the seizure.
+    assert_eq!(seen(&run(each(r#", "unless": ["example:seize"]"#))), (Some(Value::Bool(true)), v(r#"{"ticks": [2, 3], "ticks_without": []}"#)));
+}
+
 /// The export opens in the host session, and a save loads into the same world and the same next week; a save from
 /// another export is refused.
 #[test]
