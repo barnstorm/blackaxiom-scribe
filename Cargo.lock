@@ -19,6 +19,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "blackaxiom-host"
+version = "0.1.0"
+dependencies = [
+ "blackaxiom-animus",
+ "blackaxiom-edict",
+ "blackaxiom-nexus",
+ "blackaxiom-omen",
+]
+
+[[package]]
 name = "blackaxiom-link"
 version = "0.1.0"
 dependencies = [
@@ -58,6 +68,7 @@ version = "0.1.0"
 dependencies = [
  "blackaxiom-animus",
  "blackaxiom-edict",
+ "blackaxiom-host",
  "blackaxiom-link",
  "blackaxiom-nexus",
  "blackaxiom-omen",

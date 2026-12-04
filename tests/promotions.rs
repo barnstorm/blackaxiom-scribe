@@ -1,8 +1,9 @@
-//! A promotion rule is data SCRIBE owns and validates itself: the reader gives the diagnostics the link's reader
-//! gave (a mistake is reported at the rule's path), and what a rule means in play is the host's.
+//! A promotion rule is one definition, the host's (blackaxiom_host::PromotionRule): the data the session answers
+//! "who becomes an actor" from. SCRIBE reads the project's promotions with it and checks their references, so a
+//! mistake is reported at the rule's path as before.
 
+use blackaxiom_host::session::{PromotionRule, WhenFull};
 use nexus::{json, Value};
-use scribe::actors::{PromotionRule, WhenFull};
 
 fn rule(body: &str) -> Value {
     json::parse(body).unwrap()
@@ -10,13 +11,14 @@ fn rule(body: &str) -> Value {
 
 #[test]
 fn a_rule_reads_as_declared_and_with_its_defaults() {
-    let bare = PromotionRule::from_value(&rule(r#"{"id":"promotion:witness","label":"Whoever sees it","event_type":"example:brawl","archetype":"archetype:resident"}"#)).unwrap();
-    assert_eq!((bare.id.as_str(), bare.label.as_str(), bare.event_type.as_str(), bare.individual.as_str(), bare.archetype.as_str()), ("promotion:witness", "Whoever sees it", "example:brawl", "$subject", "archetype:resident"));
+    let bare = PromotionRule::from_value(&rule(r#"{"id":"promotion:witness","label":"Whoever sees it","note":"for the author","event_type":"example:brawl","archetype":"archetype:resident"}"#)).unwrap();
+    assert_eq!((bare.id.as_str(), bare.event_type.as_str(), bare.individual.as_str(), bare.archetype.as_str()), ("promotion:witness", "example:brawl", "$subject", "archetype:resident"));
     assert_eq!((bare.agent_prefix.as_deref(), bare.cap, bare.when_full), (None, 0, WhenFull::Refuse));
-    assert!(bare.needs.is_empty() && bare.beliefs.is_empty(), "{bare:?}");
+    assert!(bare.needs.is_empty() && bare.beliefs.is_empty() && bare.capabilities.is_empty() && bare.policies.is_empty(), "{bare:?}");
     let full = PromotionRule::from_value(&rule(
-        r#"{"id":"promotion:stone","note":"a note","event_type":"corvasse:townsfolk_helped","individual":"helper","archetype":"archetype:townsperson",
+        r#"{"id":"promotion:stone","event_type":"corvasse:townsfolk_helped","individual":"helper","archetype":"archetype:townsperson",
             "agent_prefix":"agent","cap":3,"when_full":"retire_oldest","needs":{"hunger":400,"rest":"nought"},
+            "capabilities":["c:fight"],"policies":["belief:individual:pell"],
             "beliefs":[{"subject":"{individual}","predicate":"helped","value":"{place}"},{"subject":"town:x","predicate":"raided"}]}"#,
     ))
     .unwrap();
@@ -26,11 +28,15 @@ fn a_rule_reads_as_declared_and_with_its_defaults() {
     assert!(full.needs.get("rest").is_none(), "{:?}", full.needs);
     assert_eq!(full.beliefs.len(), 2);
     assert_eq!(full.beliefs[1], ("town:x".to_string(), "raided".to_string(), Value::Bool(true)));
-    // A negative cap is no cap.
+    assert_eq!((full.capabilities.len(), full.policies.len()), (1, 1));
+    // The id a promoted actor gets, and who an event names.
+    assert_eq!(full.agent_id("individual:pell"), "agent:pell");
+    assert_eq!(bare.agent_id("individual:dee"), "individual:dee");
+    // A negative cap is no cap; no when_full is refuse.
     assert_eq!(PromotionRule::from_value(&rule(r#"{"id":"p:x","event_type":"e:x","archetype":"a:x","cap":-2}"#)).unwrap().cap, 0);
 }
 
-/// Every mistake is reported at the rule's path with the words it had under the link's reader.
+/// Every mistake is reported at the rule's path with the words the reader gives, and the references as before.
 #[test]
 fn a_mistaken_rule_is_reported_at_its_path_as_before() {
     let base = json::parse(&std::fs::read_to_string("examples/alife/project.json").unwrap()).unwrap();
@@ -53,7 +59,7 @@ fn a_mistaken_rule_is_reported_at_its_path_as_before() {
     assert!(says(&with(&format!(r#"[{{"id":"promotion:x","event_type":"example:brawl"}}]"#)), "promotions/promotion:x", "promotion promotion:x names no archetype"));
     assert!(says(&with(&format!(r#"[{{"id":"promotion:x",{good},"beliefs":[{{"subject":"a"}}]}}]"#)), "promotions/promotion:x", "promotion promotion:x: a belief needs a predicate"));
     assert!(says(&with(&format!(r#"[{{"id":"promotion:x",{good},"beliefs":[{{"predicate":"p"}}]}}]"#)), "promotions/promotion:x", "a belief needs a subject"));
-    assert!(says(&with(&format!(r#"[{{"id":"promotion:x",{good},"when_full":"evict"}}]"#)), "promotions/promotion:x", "when_full must be refuse or retire_oldest, not evict"));
+    assert!(says(&with(&format!(r#"[{{"id":"promotion:x",{good},"when_full":"evict"}}]"#)), "promotions/promotion:x", "when_full is refuse or retire_oldest, not \"evict\""));
     // Its references: the editor at the rule.
     assert!(says(&with(r#"[{"id":"promotion:x","event_type":"example:brawl","archetype":"archetype:nobody"}]"#), "promotions/promotion:x", "archetype \"archetype:nobody\" does not exist"));
     assert!(says(&with(&format!(r#"[{{"id":"promotion:x","event_type":"example:noclub","archetype":"archetype:resident"}}]"#)), "promotions/promotion:x", "event type \"example:noclub\" is not declared"));
