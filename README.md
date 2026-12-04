@@ -119,7 +119,7 @@ Tests: `tests/alife_runs.rs`.
 
 These are gaps in authoring, not in the engines. Something with no form here may still be specified and run by its engine; check the engine before concluding it is missing.
 
-- Actors: inference rules, routines and activities have no form; an actor's groups and sensor rules are edited as JSON; world events do not yet reach actors as observations (a run tells them facts, and confirms an action's expected result when it succeeds); actor actions do not yet feed narrative trials.
+- Actors: routines and activities have no form (the actor package has no definitions for them yet); inference rules are the actors view's `inference_rules` section (ANIMUS spec 8: premises, output, confidence factor), and a rule that does not load is reported at its entry; an actor's groups and sensor rules are edited as JSON; world events do not yet reach actors as observations (a run tells them facts, and confirms an action's expected result when it succeeds); actor actions do not yet feed narrative trials.
 - World: forms for society commands (places, individuals and institutions are editable as JSON), declarative actions, importing symbols from another project.
 - Living runs: steps, the stand-in host's policy and expectations are JSON fields inside the run's form.
 - Narrative: constraints and outcome groups are kept and compiled but have no form; trials have no pass/fail expectations.

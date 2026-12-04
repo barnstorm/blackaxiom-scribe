@@ -204,8 +204,9 @@ fn package_value(doc: &Value) -> Value {
         if !perception.is_empty() {
             m.insert("perception_rules".into(), Value::List(perception));
         }
-        // How beliefs fade, which actors get how much detail, and the groups that hand out work.
-        for section in ["belief_decay", "collectives"] {
+        // How beliefs fade, what an actor concludes from what it believes (spec 8 inference rules), which actors
+        // get how much detail, and the groups that hand out work.
+        for section in ["inference_rules", "belief_decay", "collectives"] {
             if !list(doc, section).is_empty() {
                 m.insert(section.into(), Value::List(plain(section)));
             }
@@ -361,8 +362,10 @@ pub fn compile(doc: &Value) -> ActorsCompiled {
             }
             Some(p)
         }
+        // A load error names its place when the loader could (`details.path`, `inference_rules/0`): the author is taken there.
         Err(e) => {
-            push(Severity::Error, "runtime", "actors".into(), e.message);
+            let path = e.details.get("path").and_then(Value::as_str).map(doc_path).unwrap_or_else(|| "actors".into());
+            push(Severity::Error, "runtime", path, e.message);
             None
         }
     };

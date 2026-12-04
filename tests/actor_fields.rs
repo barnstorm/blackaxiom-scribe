@@ -60,3 +60,39 @@ fn drives_targets_profiles_and_sensors_reach_the_actor_package() {
     assert_eq!(k.profile_for("agent:b").0.len(), 2);
     assert!(k.perception_rules.iter().any(|r| r.id == "perception:insult"));
 }
+
+/// Inference rules (ANIMUS spec 8: a rule declares its premises, its output and its confidence factor) are
+/// authored in the actors view's `inference_rules` section and reach the actor package; a malformed rule is
+/// reported where it stands.
+#[test]
+fn inference_rules_reach_the_actor_package_and_a_bad_one_is_reported() {
+    let rule = json::parse(r#"{"id": "inference:heard_it", "label": "Hearing of an insult makes it mine",
+        "premises": [{"subject": "{who}", "predicate": "insulted_me", "value": true}],
+        "output": {"subject": "{who}", "predicate": "angry", "value": true}, "confidence_factor": 800}"#).unwrap();
+    let mut doc = doc();
+    if let Value::Map(m) = &mut doc {
+        m.insert("inference_rules".into(), Value::List(vec![rule.clone()]));
+    }
+    let c = compile(&doc);
+    assert!(c.diagnostics.iter().all(|d| d.severity != scribe::world::Severity::Error), "{:?}", c.diagnostics);
+    let pkg = c.package.expect("compiles");
+    assert_eq!(pkg.inference_rules.len(), 1);
+    assert_eq!(pkg.inference_rules[0].id, "inference:heard_it");
+    assert_eq!(pkg.inference_rules[0].confidence_factor, 800);
+    let k = pkg.instantiate().unwrap();
+    assert!(k.inference_rules.iter().any(|r| r.id == "inference:heard_it"));
+    // A rule with no output is refused at its place in the section.
+    let mut bad = doc.clone();
+    if let Value::Map(m) = &mut bad {
+        let mut broken = rule.clone();
+        if let Value::Map(b) = &mut broken {
+            b.remove("output");
+        }
+        m.insert("inference_rules".into(), Value::List(vec![broken]));
+    }
+    let c = compile(&bad);
+    assert!(c.package.is_none(), "refused");
+    let d = c.diagnostics.iter().find(|d| d.path.starts_with("inference_rules")).unwrap_or_else(|| panic!("{:?}", c.diagnostics));
+    assert!(d.message.contains("output"), "{}", d.message);
+}
+
