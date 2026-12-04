@@ -204,9 +204,10 @@ fn package_value(doc: &Value) -> Value {
         if !perception.is_empty() {
             m.insert("perception_rules".into(), Value::List(perception));
         }
-        // How beliefs fade, what an actor concludes from what it believes (spec 8 inference rules), which actors
-        // get how much detail, and the groups that hand out work.
-        for section in ["inference_rules", "belief_decay", "collectives"] {
+        // What an actor concludes from what it believes (spec 8 inference rules), how beliefs fade, which actors
+        // get how much detail, the groups that hand out work, and persistent activities and their routines
+        // (addendum A4.1, A4.4).
+        for section in ["inference_rules", "belief_decay", "collectives", "activities", "routines"] {
             if !list(doc, section).is_empty() {
                 m.insert(section.into(), Value::List(plain(section)));
             }

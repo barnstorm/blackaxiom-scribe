@@ -96,3 +96,47 @@ fn inference_rules_reach_the_actor_package_and_a_bad_one_is_reported() {
     assert!(d.message.contains("output"), "{}", d.message);
 }
 
+
+/// Activities and routines are authored in the actors view's `activities` and `routines` sections (addendum A4.1,
+/// A4.4) and reach the actor package: a routine names an archetype or an actor and the activity it repeats; a
+/// kernel built from the package registers one routine per actor named. A routine that names an activity the
+/// project does not define is refused at its entry, and so is an activity that serves an undefined goal.
+#[test]
+fn activities_and_routines_reach_the_actor_package_and_register_per_actor() {
+    let mut doc = doc();
+    if let Value::Map(m) = &mut doc {
+        m.insert("activities".into(), Value::List(vec![json::parse(r#"{"id": "activity:patrol", "subject_archetypes": ["archetype:soldier"], "required_capabilities": ["fight"], "goals": ["goal:hunt"], "progress_units": 3, "conflict_scope": "duty"}"#).unwrap()]));
+        m.insert("routines".into(), Value::List(vec![json::parse(r#"{"id": "routine:rounds", "archetype": "archetype:soldier", "activity": "activity:patrol", "interval_ticks": 5, "first_tick": 2}"#).unwrap()]));
+    }
+    let c = compile(&doc);
+    assert!(c.diagnostics.iter().all(|d| d.severity != scribe::world::Severity::Error), "{:?}", c.diagnostics);
+    let pkg = c.package.expect("compiles");
+    assert_eq!(pkg.activities.len(), 1);
+    assert_eq!(pkg.activities[0].required_capabilities, vec!["fight".to_string()]);
+    assert_eq!(pkg.routines.len(), 1);
+    let k = pkg.instantiate().unwrap();
+    let patrol_routines: Vec<_> = k.routines.values().filter(|r| r.activity_def_id == "activity:patrol").collect();
+    // One per actor of that archetype: agent:a is a soldier; agent:b is a clerk with the soldier's profile, and a
+    // routine names archetypes, not profiles.
+    assert_eq!(patrol_routines.len(), 1, "{:?}", k.routines.keys().collect::<Vec<_>>());
+    assert_eq!(patrol_routines[0].subject_id, "agent:a");
+    assert!(patrol_routines.iter().all(|r| r.goal_refs == vec!["goal:hunt".to_string()] && r.required_units == 3 && r.conflict_scope == "duty"));
+    // A routine naming an activity the project does not define is refused at its entry.
+    let mut bad = doc.clone();
+    if let Value::Map(m) = &mut bad {
+        m.insert("routines".into(), Value::List(vec![json::parse(r#"{"id": "routine:rounds", "archetype": "archetype:soldier", "activity": "activity:none", "interval_ticks": 5}"#).unwrap()]));
+    }
+    let c = compile(&bad);
+    assert!(c.package.is_none(), "refused");
+    let d = c.diagnostics.iter().find(|d| d.path.starts_with("routines")).unwrap_or_else(|| panic!("{:?}", c.diagnostics));
+    assert!(d.message.contains("activity:none"), "{}", d.message);
+    // And an activity serving a goal the project does not define.
+    let mut bad = doc.clone();
+    if let Value::Map(m) = &mut bad {
+        m.insert("activities".into(), Value::List(vec![json::parse(r#"{"id": "activity:patrol", "goals": ["goal:none"], "progress_units": 3}"#).unwrap()]));
+    }
+    let c = compile(&bad);
+    assert!(c.package.is_none(), "refused");
+    let d = c.diagnostics.iter().find(|d| d.path.starts_with("activities")).unwrap_or_else(|| panic!("{:?}", c.diagnostics));
+    assert!(d.message.contains("goal:none"), "{}", d.message);
+}
