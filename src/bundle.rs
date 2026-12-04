@@ -1,11 +1,11 @@
-//! Exporting a project as one runnable bundle for a host: the world package, the actor package and bindings, and
-//! the narrative's graphs as data, in the format and under the hash NEXUS owns (§15). A game loads the bundle with
-//! the BlackAxiom extension.
+//! Exporting a project as one runnable bundle for a host: the world package, the actor package, the symbol file and
+//! the narrative's graphs as data, and the project's promotion rules and perceive_setup flag as data beside them. A game loads the bundle
+//! with the BlackAxiom extension (its format and hash are NEXUS's, §15); SCRIBE's own living runs load the export
+//! folders through the host session.
 
 use crate::workspace::{list, uses};
 use crate::Build;
-use nexus::{bundle_hash, BUNDLE_FORMAT};
-use nexus::Value;
+use nexus::{bundle_hash, BUNDLE_FORMAT, Value};
 use std::collections::BTreeMap;
 
 /// The narrative as a readable content pack (SCRIBE §17: the declarative package is the baseline; `.cngb` is
@@ -31,6 +31,18 @@ pub fn readable_narrative(build: &Build) -> Option<(Value, Vec<String>)> {
     ))
 }
 
+/// The project's promotion rules as the bundle and a host read them: each rule as declared, without what only the
+/// author reads (its label and note). Data only: a host gives a rule its meaning.
+pub fn promotions(doc: &Value) -> Value {
+    Value::List(list(doc, "promotions").iter().map(|p| crate::world::compile::without(p, &["label", "note"])).collect())
+}
+
+/// Whether the project's actors see the world's setup (who is where, what is offered) when a session opens on
+/// the bundle: the project's flag, as data for the host.
+pub fn perceive_setup(doc: &Value) -> Value {
+    (doc.get("perceive_setup") == Some(&Value::Bool(true))).into()
+}
+
 /// The bundle for a project. `graphs` names the narrative graphs to start when the bundle opens; `None` starts the
 /// project's `bundle.graphs` list, or every graph when it has none.
 pub fn export(build: &Build, doc: &Value, graphs: Option<Vec<String>>) -> Result<Value, String> {
@@ -48,11 +60,10 @@ pub fn export(build: &Build, doc: &Value, graphs: Option<Vec<String>>) -> Result
         ));
     }
     let world = build.world.as_ref().and_then(|w| w.package.as_ref()).ok_or("the world has errors, so it cannot be exported")?;
-    let (actors, bindings) = if uses(doc, "actors") {
-        let pkg = build.actors.as_ref().and_then(|a| a.package.as_ref()).ok_or("the actors have errors, so they cannot be exported")?;
-        (pkg.to_value(), crate::actors::bindings(doc))
+    let actors = if uses(doc, "actors") {
+        build.actors.as_ref().and_then(|a| a.package.as_ref()).ok_or("the actors have errors, so they cannot be exported")?.to_value()
     } else {
-        (Value::Null, Value::Null)
+        Value::Null
     };
     let mut narrative = Value::Null;
     let mut all_graphs = Vec::new();
@@ -70,6 +81,8 @@ pub fn export(build: &Build, doc: &Value, graphs: Option<Vec<String>>) -> Result
     if let Some(g) = start.iter().find(|g| !all_graphs.contains(g)) {
         return Err(format!("graph {g} is not in the narrative"));
     }
+    // What each action does when really carried out (`performs`) and which world entity each actor stands for (the
+    // identity map) are in the symbol file (SCRIBE cf3e71f): the bundle carries no second copy of them.
     let mut b = Value::map([
         ("format", BUNDLE_FORMAT.into()),
         ("version", 1.into()),
@@ -77,7 +90,8 @@ pub fn export(build: &Build, doc: &Value, graphs: Option<Vec<String>>) -> Result
         ("symbols", build.symbols.clone()),
         ("world", world.to_value()),
         ("actors", actors),
-        ("bindings", bindings),
+        ("promotions", promotions(doc)),
+        ("perceive_setup", perceive_setup(doc)),
         ("narrative", narrative),
         ("graphs", Value::List(start.iter().map(|g| g.as_str().into()).collect())),
     ]);

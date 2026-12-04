@@ -128,13 +128,14 @@ fn an_action_definition_carries_its_parameter_mapping_and_the_file_carries_the_i
     // The uses of the mapping are still indexed (the offer's resource and the event types it names).
     assert!(b.vocabulary.is_empty(), "{:?}", b.vocabulary);
 
-    // 4. The bundle carries both: the same symbol file, and link's bindings document untouched until link goes.
+    // 4. The bundle carries the same symbol file and no separate bindings document: the mapping and the identity map
+    //    are in the file once, and a reader that meets no `bindings` key reads them there.
     let bundle = scribe::bundle::export(&b, &doc, None).expect("bundle succeeds");
     let symbols = bundle.get("symbols").unwrap();
     assert_eq!(symbols.get("bindings"), file.get("bindings"));
     assert_eq!(definition(symbols, "action:take_work").get("performs"), Some(&mapping));
-    let links = bundle.get("bindings").and_then(|b| b.get("actions")).and_then(|a| a.get("action:take_work")).and_then(|a| a.get("performs"));
-    assert_eq!(links, Some(&mapping), "link's bindings keep the authored shape");
+    assert!(bundle.get("bindings").is_none(), "no second copy of performs or of the identity map");
+    assert_eq!(bundle.get("promotions"), Some(&Value::List(vec![])), "no promotion rule is declared here");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
