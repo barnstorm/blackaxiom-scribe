@@ -528,7 +528,7 @@ pub fn run(package: &AgentPackage, doc: &Value, scenario: &Value, world_package:
                         action_type: text(cmd, "command").into(),
                         schema_version: 1,
                         effective_tick: Some(w.tick() + 1),
-                        expected_revision: None,
+                        expected_revisions: Default::default(),
                         execution_epoch: None,
                         parameters: substitute(&cmd.get("params").cloned().unwrap_or(Value::Map(BTreeMap::new())), &entity_of(&p.actor)),
                     };
