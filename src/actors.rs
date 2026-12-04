@@ -20,10 +20,81 @@ use animus::content::{split_fact, AgentPackage};
 use animus::motivation::{plan_verdict, PlanVerdict};
 use animus::{ActionOutcome, GoalDef, IntentStatus, Observation};
 use edict::WorldPackage;
-use nexus::{Intent, Status, Value};
+use nexus::{ErrorCode, Intent, NexusError, Status, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const HOST_ISSUER: &str = "host:actors_run";
+
+/// What a promotion rule does when it already keeps `cap` actors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhenFull {
+    /// The individual stays an ordinary world individual.
+    Refuse,
+    /// The rule's longest-standing actor is retired to make room.
+    RetireOldest,
+}
+
+/// A rule the project declares for who becomes an actor during a run: data only. SCRIBE validates its shape and its
+/// references and carries it in the bundle; what a rule means in play is the host's, who answers the session's
+/// promotion question with it (D4-1, released 2026-12-04).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PromotionRule {
+    pub id: String,
+    pub label: String,
+    /// The world event type that promotes.
+    pub event_type: String,
+    /// Who is promoted: a payload path holding an individual's id (or a list of ids), `$subject` for the event's
+    /// first subject, `$actor` for its actor, or `$witnesses` for everyone the world recorded as present.
+    pub individual: String,
+    pub archetype: String,
+    /// The actor's id is the individual's id, or, if given, that id with its namespace replaced by this one
+    /// (`individual:x` with prefix `agent` becomes `agent:x`).
+    pub agent_prefix: Option<String>,
+    /// Most actors this rule keeps at once; 0 means no limit.
+    pub cap: usize,
+    pub when_full: WhenFull,
+    /// The starting level of each need the actor is created with.
+    pub needs: BTreeMap<String, i64>,
+    /// Beliefs the actor starts with, as `(subject, predicate, value)`. In the subject and in a text value,
+    /// `{individual}` is the individual's id and `{name}` a field of the event's payload.
+    pub beliefs: Vec<(String, String, Value)>,
+}
+
+impl PromotionRule {
+    /// Reads a rule as the project declares it, with the diagnostics the link's reader gave (a mistake is reported
+    /// where it was).
+    pub fn from_value(v: &Value) -> Result<PromotionRule, NexusError> {
+        let bad = |m: String| NexusError::new(ErrorCode::InvalidSchema, m);
+        let text = |k: &str| v.get(k).and_then(Value::as_str).filter(|x| !x.is_empty()).map(str::to_string);
+        let id = text("id").ok_or_else(|| bad("a promotion needs an id".into()))?;
+        let beliefs = v
+            .get("beliefs")
+            .and_then(Value::as_list)
+            .unwrap_or(&[])
+            .iter()
+            .map(|b| {
+                let part = |k: &str| b.get(k).and_then(Value::as_str).filter(|x| !x.is_empty()).map(str::to_string).ok_or_else(|| bad(format!("promotion {id}: a belief needs a {k}")));
+                Ok((part("subject")?, part("predicate")?, b.get("value").cloned().unwrap_or(Value::Bool(true))))
+            })
+            .collect::<Result<Vec<_>, NexusError>>()?;
+        Ok(PromotionRule {
+            event_type: text("event_type").ok_or_else(|| bad(format!("promotion {id} names no event type")))?,
+            individual: text("individual").unwrap_or_else(|| "$subject".into()),
+            archetype: text("archetype").ok_or_else(|| bad(format!("promotion {id} names no archetype")))?,
+            agent_prefix: text("agent_prefix"),
+            cap: v.get("cap").and_then(Value::as_int).unwrap_or(0).max(0) as usize,
+            when_full: match v.get("when_full").and_then(Value::as_str) {
+                None | Some("refuse") => WhenFull::Refuse,
+                Some("retire_oldest") => WhenFull::RetireOldest,
+                Some(o) => return Err(bad(format!("promotion {id}: when_full must be refuse or retire_oldest, not {o}"))),
+            },
+            needs: v.get("needs").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, x)| x.as_int().map(|i| (k.clone(), i))).collect()).unwrap_or_default(),
+            beliefs,
+            id,
+            label: v.get("label").and_then(Value::as_str).unwrap_or_default().to_string(),
+        })
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ActorsCompiled {
@@ -300,14 +371,15 @@ pub fn compile(doc: &Value) -> ActorsCompiled {
             }
         }
     }
-    // Rules that turn a world individual into an actor during a run: the link parses them; the roster must have the archetype.
+    // Rules for who becomes an actor during a run: data SCRIBE validates (the host gives it its meaning); the roster
+    // must have the archetype, the world the event type and the actor engine the needs.
     let mut seen_promotions = BTreeSet::new();
     for p in list(doc, "promotions") {
         let path = format!("promotions/{}", text(p, "id"));
         if !seen_promotions.insert(text(p, "id")) {
             push(Severity::Error, "editor", path.clone(), format!("{} is defined more than once", text(p, "id")));
         }
-        match link::PromotionRule::from_value(&crate::world::compile::without(p, &["label", "note"])) {
+        match PromotionRule::from_value(p) {
             Err(e) => push(Severity::Error, "runtime", path.clone(), e.message),
             Ok(rule) => {
                 if !defined("archetypes", &rule.archetype) {
