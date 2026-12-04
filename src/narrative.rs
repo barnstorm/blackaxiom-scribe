@@ -114,8 +114,33 @@ pub fn compile(doc: &Value) -> NarrativeCompiled {
         });
     }
     diagnostics.extend(reference_checks(doc));
-    let ok = !diagnostics.iter().any(|d| d.severity == Severity::Error);
-    NarrativeCompiled { diagnostics, package: if ok { result.package } else { None } }
+    let mut package = if diagnostics.iter().any(|d| d.severity == Severity::Error) { None } else { result.package };
+    // The runtime is the semantic authority (AUT-002): the pack OMEN would load is put through OMEN's own content
+    // validation, and each finding is reported at its definition (a repeat scoped to a role the node does not have,
+    // a definition the runtime refuses, a cycle with no entry). What the runtime refuses here does not export.
+    if let Some(p) = package.as_ref() {
+        match p.lower_to_omen() {
+            Ok(pack) => {
+                let report = OmenDomain::validate_content(&pack);
+                for d in &report.diagnostics {
+                    diagnostics.push(Diagnostic {
+                        severity: if d.severity == "error" { Severity::Error } else { Severity::Warning },
+                        source: "runtime",
+                        path: path_of(doc, &d.definition_id),
+                        message: format!("{}: {}", d.code, d.message),
+                    });
+                }
+                if !report.valid {
+                    package = None;
+                }
+            }
+            Err(e) => {
+                diagnostics.push(Diagnostic { severity: Severity::Error, source: "runtime", path: "graphs".into(), message: format!("the pack does not lower to the runtime's content: {}", e.message) });
+                package = None;
+            }
+        }
+    }
+    NarrativeCompiled { diagnostics, package }
 }
 
 /// References from graphs to shared symbols that do not resolve. OMEN accepts any name, so these are
