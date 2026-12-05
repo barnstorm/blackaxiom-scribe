@@ -423,8 +423,7 @@ struct Pending {
 
 /// The identity map: which world entity each actor stands for (`actors[].entity`), agent id -> world entity id.
 /// The project's symbol file carries it as data (`bindings`), so a host can route an actor's action to the world
-/// from the export alone; an actor with no entity is not in it. [bindings] keeps the same pairing in link's own shape
-/// until link goes (ARCHITECTURE.md, blackaxiom-link: what it is doing).
+/// from the export alone; an actor with no entity is not in it. It is the identity map the session reads.
 pub fn identity_map(doc: &Value) -> Value {
     Value::Map(
         list(doc, "actors")

@@ -5,8 +5,8 @@
 //! with or without the world module. Each enabled engine checks its compiled package's references against
 //! the composed vocabulary (NEXUS + enabled engine built-ins + project symbols).
 //!
-//! The file also carries, as data, what a host needs to route an actor's action to the world without blackaxiom-link's
-//! frozen action template and bindings file (D4-2, D6): each actor action's definition says which world command
+//! The file also carries, as data, what a host needs to route an actor's action to the world without a frozen
+//! action template or a separate bindings file (D4-2, D6): each actor action's definition says which world command
 //! carries it out and with which parameters (`performs: {command, params}`, the authored mapping verbatim, with a
 //! legend of the placeholders it uses), and the file's `bindings` is the identity map (agent id -> world entity id).
 
