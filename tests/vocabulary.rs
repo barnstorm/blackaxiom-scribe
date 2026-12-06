@@ -8,6 +8,7 @@
 use nexus::vocabulary::{AUTHORING_KINDS, SYMBOLS_FORMAT, SYMBOLS_FORMAT_VERSION};
 use nexus::{json, SymbolKind, Value, Vocabulary};
 use scribe::workspace::{template, Project};
+use scribe::world::Severity;
 use std::path::PathBuf;
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -277,6 +278,93 @@ fn a_relationship_kind_is_a_bare_dimension_name_and_may_end_at_an_engine_entity_
     assert!(d.iter().any(|x| x.path == "relationship_kinds/trust/from" && x.message.contains("nobody:ghost")), "{:?}", d);
     assert!(!d.iter().any(|x| x.path == "relationship_kinds/trust/to"), "{:?}", d);
     assert!(d.iter().any(|x| x.path == "entity_types/individual" && x.message.contains("namespace")), "entity_types keep the namespace rule: {:?}", d);
+}
+
+/// A world action and an actor action under one id are two definitions of one name, and one name has one
+/// definition (NEXUS 15). D6 rules how the two go together: the actor's action is the shared action symbol and its
+/// `performs` names the world action that carries it out, so the world action has a name of its own (as
+/// `examples/alife` pairs `action:trade` with `example:trade`). One id for both is an error at both places, the
+/// vocabulary's to report; `scribe validate` shows it; export and bundle refuse it, so no file or bundle is written
+/// with the actor action's `performs` missing; and nothing is left out without a word.
+#[test]
+fn a_world_action_and_an_actor_action_with_one_id_are_an_error_at_both_places_and_nothing_is_exported() {
+    let mut doc = template("stock").unwrap();
+    if let Value::Map(m) = &mut doc {
+        m.insert("world_actions".into(), json::parse(r#"[{"id":"example:order_from_supplier","label":"Order","command":"core:emit","inputs":[],"parameters":{"event_type":"example:low_stock"}}]"#).unwrap());
+    }
+    let b = scribe::build(&doc);
+    let d = b.diagnostics();
+    let errors = |path: &str| d.iter().filter(|x| x.severity == Severity::Error && x.path == path).map(|x| x.message.as_str()).collect::<Vec<_>>();
+    let at_world = errors("world_actions/example:order_from_supplier");
+    let at_actor = errors("actions/example:order_from_supplier");
+    assert_eq!((at_world.len(), at_actor.len()), (1, 1), "{d:#?}");
+    for (message, other) in [(&at_world[0], "actions/example:order_from_supplier"), (&at_actor[0], "world_actions/example:order_from_supplier")] {
+        assert!(message.contains("example:order_from_supplier") && message.contains(other), "each place names the other: {message}");
+    }
+    assert!(at_actor[0].contains("performs"), "the remedy is D6's mapping: {}", at_actor[0]);
+    assert!(d.iter().filter(|x| x.severity == Severity::Error).all(|x| x.source == "vocabulary"), "the clash is the vocabulary's to report: {d:#?}");
+
+    // Export and bundle refuse it (AA-004), so no symbol file without the actor action's `performs` is written.
+    let dir = temp_dir("same-id");
+    let err = scribe::export(&dir, &doc).err().unwrap_or_else(|| panic!("export must refuse"));
+    assert!(err.contains("error(s) must be fixed before export"), "{err}");
+    let err = scribe::bundle::export(&b, &doc, None).err().unwrap_or_else(|| panic!("the library's bundle refuses a build with errors"));
+    assert!(err.contains("error(s)"), "{err}");
+    assert!(!dir.join("dist").exists(), "a refused export writes nothing");
+
+    // `scribe validate` shows both places, and `scribe export` and `scribe bundle` refuse.
+    let mut p = Project::create(&dir, "stock").unwrap();
+    p.doc = doc.clone();
+    p.save_doc().unwrap();
+    let cli = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_scribe")).args(args).output().unwrap();
+        (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    let dir_s = dir.to_string_lossy().into_owned();
+    let (code, out) = cli(&["validate", &dir_s]);
+    assert_eq!(code, Some(1), "{out}");
+    for path in ["world_actions/example:order_from_supplier", "actions/example:order_from_supplier"] {
+        assert!(out.contains(&format!("error [vocabulary] {path}:")), "{out}");
+    }
+    let (code, out) = cli(&["export", &dir_s]);
+    assert_eq!((code, out.contains("error(s) must be fixed before export")), (Some(2), true), "{out}");
+    let out_file = dir.join("out.json");
+    let (code, out) = cli(&["bundle", &dir_s, &out_file.to_string_lossy()]);
+    assert_eq!((code, out.contains("error(s) must be fixed before an export")), (Some(2), true), "{out}");
+    assert!(!dir.join("dist").exists() && !out_file.exists(), "nothing is written for a refused project");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same rule for a host action: one name has one definition across the three action sections, so a host action
+/// under the id of an actor action, or of a world action, is an error at both places and nothing is exported.
+#[test]
+fn a_host_action_under_another_actions_id_is_an_error_at_both_places() {
+    for (world_actions, host_action, paths) in [
+        // Under the actor action the stock template already has.
+        (None, "example:order_from_supplier", ("actions/example:order_from_supplier", "host_actions/example:order_from_supplier")),
+        // Under a world action alone.
+        (Some("example:clear_shelves"), "example:clear_shelves", ("world_actions/example:clear_shelves", "host_actions/example:clear_shelves")),
+    ] {
+        let mut doc = template("stock").unwrap();
+        if let Value::Map(m) = &mut doc {
+            if let Some(id) = world_actions {
+                m.insert("world_actions".into(), json::parse(&format!(r#"[{{"id":"{id}","command":"core:emit","inputs":[],"parameters":{{"event_type":"example:low_stock"}}}}]"#)).unwrap());
+            }
+            m.insert("host_actions".into(), json::parse(&format!(r#"[{{"id":"{host_action}","label":"Host side"}}]"#)).unwrap());
+        }
+        let b = scribe::build(&doc);
+        let d = b.diagnostics();
+        for path in [paths.0, paths.1] {
+            let found: Vec<&str> = d.iter().filter(|x| x.severity == Severity::Error && x.path == path).map(|x| x.message.as_str()).collect();
+            assert_eq!(found.len(), 1, "{host_action} at {path}: {d:#?}");
+            let other = if path == paths.0 { paths.1 } else { paths.0 };
+            assert!(found[0].contains(host_action) && found[0].contains(other), "{}", found[0]);
+        }
+        let dir = temp_dir("host-clash");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(scribe::export(&dir, &doc).is_err(), "{host_action}: export must refuse");
+        assert!(scribe::bundle::export(&b, &doc, None).is_err(), "{host_action}: bundle must refuse");
+    }
 }
 
 #[test]

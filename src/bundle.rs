@@ -44,10 +44,14 @@ pub fn perceive_setup(doc: &Value) -> Value {
 }
 
 /// The bundle for a project. `graphs` names the narrative graphs to start when the bundle opens; `None` starts the
-/// project's `bundle.graphs` list, or every graph when it has none.
+/// project's `bundle.graphs` list, or every graph when it has none. Fails if the project has errors or unresolved
+/// required references, as `export` does (AA-004): a bundle carries the symbol file whole or not at all.
 pub fn export(build: &Build, doc: &Value, graphs: Option<Vec<String>>) -> Result<Value, String> {
     if !uses(doc, "world") {
         return Err("a bundle needs the world module".into());
+    }
+    if build.errors() > 0 {
+        return Err(format!("{} error(s) must be fixed before a bundle", build.errors()));
     }
     if !build.unresolved.is_empty() {
         let first = &build.unresolved[0];

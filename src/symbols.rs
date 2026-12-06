@@ -86,10 +86,11 @@ fn project_owner_version(doc: &Value) -> (String, String) {
 pub fn project_vocabulary(doc: &Value) -> (Vocabulary, Vec<Diagnostic>) {
     let (owner, version) = project_owner_version(doc);
     let mut vocab = Vocabulary::new();
-    let mut diags = Vec::new();
+    // An action name two of the action sections use: an error at both places, and the later definition stays out
+    // of the file, said (`action_clashes`).
+    let (mut diags, clashing) = action_clashes(doc);
 
     let mut defined_attrs = BTreeSet::new();
-    let mut defined_actions = BTreeSet::new();
     let mut add = |kind: SymbolKind, id: &str, label: &str, def: Value, path: String| {
         if id.is_empty() {
             return;
@@ -229,9 +230,13 @@ pub fn project_vocabulary(doc: &Value) -> (Vocabulary, Vec<Diagnostic>) {
         add(SymbolKind::Predicate, id, label, def, format!("predicates/{id}"));
     }
 
-    // 7. actions (world_actions and actor actions)
+    // 7. actions (world_actions, actor actions and host_actions). One name has one definition: a name two of them
+    // use is an error at both places (`action_clashes`), and the later definition is left out of the file, said.
     for wa in list(doc, "world_actions") {
         let id = text(wa, "id");
+        if clashing.contains(&("world_actions", id.to_string())) {
+            continue;
+        }
         let mut m = BTreeMap::new();
         if let Some(cmd) = wa.get("command").and_then(Value::as_str) {
             m.insert("command".to_string(), cmd.into());
@@ -252,12 +257,11 @@ pub fn project_vocabulary(doc: &Value) -> (Vocabulary, Vec<Diagnostic>) {
                 .collect();
             m.insert("parameters".to_string(), Value::List(params));
         }
-        defined_actions.insert(id.to_string());
         add(SymbolKind::Action, id, text(wa, "label"), Value::Map(m), format!("world_actions/{id}"));
     }
     for a in list(doc, "actions") {
         let id = text(a, "id");
-        if id.is_empty() || defined_actions.contains(id) {
+        if id.is_empty() || clashing.contains(&("actions", id.to_string())) {
             continue;
         }
         let mut m = BTreeMap::new();
@@ -271,7 +275,6 @@ pub fn project_vocabulary(doc: &Value) -> (Vocabulary, Vec<Diagnostic>) {
         if !caps.is_empty() {
             m.insert("capabilities".to_string(), Value::List(caps.to_vec()));
         }
-        defined_actions.insert(id.to_string());
         add(SymbolKind::Action, id, text(a, "label"), Value::Map(m), format!("actions/{id}"));
     }
     for ha in list(doc, "host_actions") {
@@ -279,7 +282,7 @@ pub fn project_vocabulary(doc: &Value) -> (Vocabulary, Vec<Diagnostic>) {
             Value::Str(s) => s.as_str(),
             _ => text(ha, "id"),
         };
-        if id.is_empty() || defined_actions.contains(id) {
+        if id.is_empty() || clashing.contains(&("host_actions", id.to_string())) {
             continue;
         }
         let label = if ha.as_map().is_some() { text(ha, "label") } else { "" };
@@ -289,7 +292,6 @@ pub fn project_vocabulary(doc: &Value) -> (Vocabulary, Vec<Diagnostic>) {
                 m.insert("parameters".to_string(), normalize_field_list(&params));
             }
         }
-        defined_actions.insert(id.to_string());
         add(SymbolKind::Action, id, label, def, format!("host_actions/{id}"));
     }
 
@@ -365,6 +367,48 @@ pub fn project_vocabulary(doc: &Value) -> (Vocabulary, Vec<Diagnostic>) {
     }
 
     (vocab, diags)
+}
+
+/// The three sections that each define action symbols, and what a definition in each is called.
+const ACTION_SECTIONS: [(&str, &str); 3] = [("world_actions", "a world action"), ("actions", "an actor action"), ("host_actions", "a host action")];
+
+/// An action name used by more than one of the action sections is two definitions under one name, and one name has
+/// one definition (NEXUS 15). An actor action is the shared action symbol and its `performs` names the world action
+/// that carries it out (D6), so the two are written under two names (`examples/alife`: `action:trade` performs
+/// `example:trade`). Each later use is an error at its own place and at the first one's; the first definition keeps
+/// its symbol and the later ones are left out of the file, said. A second definition inside one section is that
+/// section's own to report. Returns the diagnostics and the places left out.
+fn action_clashes(doc: &Value) -> (Vec<Diagnostic>, BTreeSet<(&'static str, String)>) {
+    let mut first: BTreeMap<&str, (&'static str, String)> = BTreeMap::new();
+    let (mut diags, mut later) = (Vec::new(), BTreeSet::new());
+    for (section, noun) in ACTION_SECTIONS {
+        for a in list(doc, section) {
+            let id = text(a, "id");
+            if id.is_empty() {
+                continue;
+            }
+            let path = format!("{section}/{id}");
+            match first.get(id) {
+                None => {
+                    first.insert(id, (section, path));
+                }
+                // A second definition inside one section is that section's own to report (its engine refuses it).
+                Some((first_section, _)) if *first_section == section => {}
+                Some((first_section, first_path)) => {
+                    let first_noun = ACTION_SECTIONS.iter().find(|x| x.0 == *first_section).map_or(*first_section, |x| x.1);
+                    let said = format!(
+                        "{id} is defined more than once: {first_noun} in {first_path} and {noun} in {path}; one name has one definition, \
+                         and an actor action names the world action that carries it out in its performs, each under its own id"
+                    );
+                    for at in [first_path.as_str(), path.as_str()] {
+                        diags.push(Diagnostic { severity: Severity::Error, source: "vocabulary", path: at.to_string(), message: said.clone() });
+                    }
+                    later.insert((section, id.to_string()));
+                }
+            }
+        }
+    }
+    (diags, later)
 }
 
 /// An actor action's `performs` as its symbol's definition carries it: `{command, params}`, the authored mapping to
