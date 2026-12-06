@@ -2,7 +2,7 @@
 //! checks what emerges against the run's expectations.
 
 use nexus::{json, Value};
-use scribe::workspace::list;
+use scribe::workspace::{list, text};
 
 fn doc() -> Value {
     json::parse(
@@ -139,6 +139,78 @@ fn each_tick_reads_from_a_stated_tick() {
     assert_eq!(seen(&run(each(r#", "from": 9"#))), (Some(Value::Bool(true)), v(r#"{"ticks": [], "ticks_without": []}"#)));
     // A tick that has one of unless is excused, from wherever it reads: tick 2 has the seizure.
     assert_eq!(seen(&run(each(r#", "unless": ["example:seize"]"#))), (Some(Value::Bool(true)), v(r#"{"ticks": [2, 3], "ticks_without": []}"#)));
+}
+
+
+/// A failed expectation names its evidence (SC-02.T2: a failure identifies the relevant component, condition and
+/// causal reference): a failing `intent_count` or `outcome_count` result carries, beside `observed`, the ticks,
+/// the intents it counted (each with its actor) and the world events that carry each intent. A passing
+/// expectation's result is as it was.
+#[test]
+fn a_failed_expectation_names_the_ticks_the_actor_and_the_cause() {
+    let d = doc();
+    let b = scribe::build(&d);
+    assert_eq!(b.errors(), 0, "{:?}", b.diagnostics());
+    let run = |expect: Value| -> Value {
+        let mut spec = list(&d, "living_runs")[0].clone();
+        if let Value::Map(m) = &mut spec {
+            m.insert("expect".into(), Value::List(vec![expect]));
+        }
+        scribe::living::run(&b, &d, &spec).unwrap()
+    };
+    let one = |r: &Value| list(r, "expectations")[0].clone();
+    // The seizure: one committed intent, at tick 2, and the events the report shows carrying it.
+    let report = run(json::parse(r#"{"id": "twice", "kind": "intent_count", "action": "action:seize", "status": "committed", "min": 2}"#).unwrap());
+    let seizure = list(&report, "ticks").iter().flat_map(|t| list(t, "intents").to_vec()).find(|i| i.get("action") == Some(&"action:seize".into())).unwrap();
+    let carried: Vec<Value> = list(&report, "ticks").iter().flat_map(|t| list(t, "events").to_vec()).filter(|e| e.get("intent") == seizure.get("intent")).collect();
+    assert!(!carried.is_empty(), "the seizure's events carry its intent");
+    let check = |r: &Value, kind: &str| {
+        let e = one(r);
+        assert_eq!((e.get("passed").cloned(), e.get("observed").cloned()), (Some(Value::Bool(false)), Some(Value::Int(1))), "{kind}: {e:?}");
+        let ev = e.get("evidence").cloned().unwrap_or_else(|| panic!("{kind}: a failed expectation names its evidence beside observed: {e:?}"));
+        assert_eq!(ev.get("ticks"), Some(&Value::List(vec![Value::Int(2)])), "{kind}: the ticks it counted at: {ev:?}");
+        let intents = list(&ev, "intents");
+        assert_eq!(intents.len(), 1, "{kind}: the one intent it counted: {ev:?}");
+        assert_eq!(intents[0].get("intent"), seizure.get("intent"), "{kind}: {ev:?}");
+        assert_eq!(intents[0].get("actor"), Some(&"agent:a".into()), "{kind}: {ev:?}");
+        assert_eq!(intents[0].get("tick"), Some(&Value::Int(2)), "{kind}: {ev:?}");
+        let events = list(&intents[0], "events");
+        assert_eq!(events.len(), carried.len(), "{kind}: as many as the report's events that carry the intent: {ev:?}");
+        assert!(events.iter().all(|x| x.as_str().map_or(false, |s| s.starts_with("event:"))), "{kind}: the world's event ids: {ev:?}");
+    };
+    check(&report, "intent_count");
+    check(&run(json::parse(r#"{"id": "twice", "kind": "outcome_count", "action": "action:seize", "min": 2}"#).unwrap()), "outcome_count");
+
+    // The same seizure in the host's hands: the actor is claimed at tick 2, the stand-in host carries its intent out
+    // with a world command, and the world answers the tick after. No world event names the intent itself (the
+    // command stands between), so the events that carry it are found through that command.
+    let mut played = list(&d, "living_runs")[0].clone();
+    if let Value::Map(m) = &mut played {
+        m.insert("steps".into(), json::parse(r#"[{"tick": 2, "kind": "claim", "actor": "agent:a", "executor": "host:view"}]"#).unwrap());
+        m.insert("host".into(), json::parse(r#"{"actions": {"action:seize": {"ok": true, "commands": [{"command": "example:seize", "params": {"target": "{target}"}}]}}}"#).unwrap());
+        m.insert("expect".into(), Value::List(vec![json::parse(r#"{"id": "twice", "kind": "outcome_count", "action": "action:seize", "min": 2}"#).unwrap()]));
+    }
+    let report = scribe::living::run(&b, &d, &played).unwrap();
+    let e = one(&report);
+    assert_eq!((e.get("passed").cloned(), e.get("observed").cloned()), (Some(Value::Bool(false)), Some(Value::Int(1))), "{e:?}");
+    let seizure = list(&report, "ticks").iter().flat_map(|t| list(t, "intents").to_vec()).find(|i| i.get("action") == Some(&"action:seize".into())).unwrap();
+    assert_eq!(seizure.get("route"), Some(&"host".into()), "the host carried it out: {seizure:?}");
+    let id = text(&seizure, "intent").to_string();
+    let done: Vec<String> = list(&report, "ticks").iter().flat_map(|t| list(t, "steps").to_vec()).filter(|s| s.get("status") == Some(&"completed".into())).filter_map(|s| s.get("step").and_then(Value::as_str).map(str::to_string)).collect();
+    assert!(done.contains(&format!("living:host:{id}:0")), "the host's command was carried out: {done:?}");
+    assert!(list(&report, "ticks").iter().flat_map(|t| list(t, "events").to_vec()).all(|x| x.get("intent") != seizure.get("intent")), "no world event names the intent itself");
+    let ev = e.get("evidence").cloned().unwrap_or_else(|| panic!("a failed expectation names its evidence beside observed: {e:?}"));
+    assert_eq!(ev.get("ticks"), Some(&Value::List(vec![Value::Int(2)])), "{ev:?}");
+    let intents = list(&ev, "intents");
+    assert_eq!(intents.len(), 1, "{ev:?}");
+    assert_eq!((intents[0].get("intent"), intents[0].get("actor"), intents[0].get("tick")), (seizure.get("intent"), Some(&"agent:a".into()), Some(&Value::Int(2))), "{ev:?}");
+    let events = list(&intents[0], "events");
+    assert!(!events.is_empty() && events.iter().all(|x| x.as_str().map_or(false, |s| s.starts_with("event:"))), "the world's answer to the host's command carries the intent: {ev:?}");
+    // A passing expectation's result is as it was.
+    let e = one(&run(json::parse(r#"{"id": "once", "kind": "intent_count", "action": "action:seize", "status": "committed", "min": 1}"#).unwrap()));
+    assert_eq!(e.get("passed"), Some(&Value::Bool(true)));
+    let keys: Vec<&str> = e.as_map().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys, ["id", "label", "observed", "passed"], "{e:?}");
 }
 
 /// The export opens in the host session, and a save loads into the same world and the same next week; a save from

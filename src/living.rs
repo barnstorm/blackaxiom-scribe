@@ -28,6 +28,11 @@
 //! tick from 'from' (a tick; by default the first stepped tick) has one of 'event_types', unless it has one of
 //! 'unless'. Its report names the ticks it read ('ticks') and those without ('ticks_without').
 //!
+//! A failed expectation names its evidence: a failed 'intent_count' or 'outcome_count' result carries 'evidence'
+//! beside 'observed', the ticks it counted at, and each intent it counted with its actor, the tick it is reported
+//! at and the world events that carry it: those whose correlation is the intent, or a command the stand-in host
+//! submitted for it. A passing expectation's result is as it was.
+//!
 //! Each tick:
 //! 1. The run's steps for that tick are submitted to the world.
 //! 2. The session steps one tick (B0 to B7): the narrative routes its requests, the actors decide, the world answers
@@ -214,6 +219,8 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
     let save_load_at = spec.get("save_load_at").and_then(Value::as_int);
     let mut awaiting: Vec<Awaiting> = Vec::new();
     let mut settled: BTreeMap<String, bool> = BTreeMap::new();
+    // The commands the stand-in host submitted for an intent: the world's events for them carry the intent.
+    let mut host_commands: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut reloaded_at = Value::Null;
 
     let host = spec.get("host").cloned().unwrap_or(Value::Null);
@@ -308,6 +315,7 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
                 settled.insert(id.clone(), ok);
                 host_done.push(Value::from(id.as_str()));
             } else {
+                host_commands.insert(id.clone(), commands.clone());
                 awaiting.push(Awaiting { intent: id, commands, ok, code: code.to_string(), measures });
             }
         }
@@ -475,8 +483,30 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
     // Expectations.
     let mut state = world.state().clone();
     let all_events = world.events();
+    // The tick each intent is reported at, for the evidence of a failed expectation.
+    let intent_tick: BTreeMap<&str, i64> = ticks.iter().flat_map(|t| list(t, "intents").iter().filter_map(|i| Some((text(i, "intent"), t.get("tick").and_then(Value::as_int)?)))).collect();
+    // The evidence of a failed expectation about intents or outcomes: the ticks, each intent counted with its actor and
+    // the tick it is reported at, and the world events that carry it: those whose correlation is the intent, or a
+    // command the stand-in host submitted for it.
+    let evidence_of = |counted: &[&Value]| {
+        let intents: Vec<Value> = counted
+            .iter()
+            .map(|i| {
+                let id = text(i, "intent");
+                let carries = |x: &nexus::Event| x.correlation_id.as_deref() == Some(id) || host_commands.get(id).is_some_and(|cs| cs.iter().any(|c| x.correlation_id.as_deref() == Some(c.as_str())));
+                let events: Vec<Value> = all_events.iter().filter(|x| carries(x)).map(|x| x.event_id.as_str().into()).collect();
+                Value::map([("intent", id.into()), ("actor", i.get("actor").cloned().unwrap_or(Value::Null)), ("tick", intent_tick.get(id).map_or(Value::Null, |t| (*t).into())), ("events", Value::List(events))])
+            })
+            .collect();
+        let mut at: Vec<i64> = intents.iter().filter_map(|i| i.get("tick").and_then(Value::as_int)).collect();
+        at.sort_unstable();
+        at.dedup();
+        Value::map([("ticks", Value::List(at.into_iter().map(Value::from).collect())), ("intents", Value::List(intents))])
+    };
     let mut results = Vec::new();
     for e in list(spec, "expect") {
+        // What the expectation counted, when it counts intents or outcomes: the evidence if it fails.
+        let mut counted: Option<Vec<&Value>> = None;
         let (passed, observed) = match text(e, "kind") {
             "event_count" => {
                 // One event type, or several in event_types counted together.
@@ -488,11 +518,13 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
                 (count_ok(e, n), Value::from(n))
             }
             "intent_count" => {
-                let n = intent_log
+                let hits: Vec<&Value> = intent_log
                     .iter()
                     .filter(|i| (text(e, "action").is_empty() || text(i, "action") == text(e, "action")) && (text(e, "status").is_empty() || text(i, "status") == text(e, "status")))
                     .filter(|i| (text(e, "actor").is_empty() || text(i, "actor") == text(e, "actor")) && (text(e, "route").is_empty() || text(i, "route") == text(e, "route")))
-                    .count() as i64;
+                    .collect();
+                let n = hits.len() as i64;
+                counted = Some(hits);
                 (count_ok(e, n), Value::from(n))
             }
             "each_tick" => {
@@ -572,7 +604,9 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
                 (count_ok(e, n), Value::from(n))
             }
             "outcome_count" => {
-                let n = list(&telemetry, "records").iter().filter(|r| matches(r, e, &["action", "actor", "executor", "ok", "code"])).count() as i64;
+                let hits: Vec<&Value> = list(&telemetry, "records").iter().filter(|r| matches(r, e, &["action", "actor", "executor", "ok", "code"])).collect();
+                let n = hits.len() as i64;
+                counted = Some(hits);
                 (count_ok(e, n), Value::from(n))
             }
             "record_count" => {
@@ -590,7 +624,12 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
             },
             other => (false, Value::from(format!("unknown expectation kind {other:?}").as_str())),
         };
-        results.push(Value::map([("id", text(e, "id").into()), ("label", e.get("label").cloned().unwrap_or(Value::Null)), ("passed", passed.into()), ("observed", observed)]));
+        let mut row = Value::map([("id", text(e, "id").into()), ("label", e.get("label").cloned().unwrap_or(Value::Null)), ("passed", passed.into()), ("observed", observed)]);
+        // A failed expectation about intents or outcomes names its evidence; a passing one's result is as it was.
+        if let (false, Some(counted), Value::Map(m)) = (passed, counted, &mut row) {
+            m.insert("evidence".into(), evidence_of(&counted));
+        }
+        results.push(row);
     }
     let failed = results.iter().filter(|r| r.get("passed") != Some(&Value::Bool(true))).count() as i64;
     Ok(Value::map([
