@@ -461,3 +461,68 @@ fn studio_runs_the_cast() {
     assert_eq!(list(&report, "ticks").len(), 6);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A section with no form in the page is still part of the one document the page posts whole: a perception rule,
+/// an inference rule, an activity and a routine, each authored only in `project.json`, are still in the saved file
+/// after an edit made through the studio, and a world rule's label leaves the actors package as it was.
+#[test]
+fn an_undisplayed_field_survives_a_studio_edit() {
+    let dir = temp_dir("undisplayed");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut p = Project::create(&dir, "stock").unwrap();
+    let Value::Map(four) = json::parse(
+        r#"{
+          "perception": [
+            {"id": "perception:attribute", "label": "Seeing a change", "event_type": "entity.attribute_set",
+             "subject": {"payload": "entity"}, "predicate": {"payload": "key"}, "value": {"payload": "value"}}
+          ],
+          "inference_rules": [
+            {"id": "inference:stocked", "label": "What is stocked was ordered",
+             "premises": [{"subject": "{store}", "predicate": "stocked", "value": true}],
+             "output": {"subject": "{store}", "predicate": "placed", "value": true}, "confidence_factor": 800}
+          ],
+          "activities": [
+            {"id": "activity:rounds", "label": "Walking the aisles", "subject_archetypes": ["example:store_manager"],
+             "required_capabilities": ["ordering"], "goals": ["example:keep_shelves_stocked"], "progress_units": 3, "conflict_scope": "duty"}
+          ],
+          "routines": [
+            {"id": "routine:rounds", "label": "A daily round", "archetype": "example:store_manager",
+             "activity": "activity:rounds", "interval_ticks": 5, "first_tick": 2}
+          ]
+        }"#,
+    )
+    .unwrap()
+    else {
+        unreachable!()
+    };
+    if let Value::Map(m) = &mut p.doc {
+        for (k, v) in &four {
+            m.insert(k.clone(), v.clone());
+        }
+    }
+    p.save_doc().unwrap();
+    let mut studio = StudioState::new(Project::load(&dir).unwrap());
+    let actors_hash = |s: &StudioState| s.state_json().get("actors_hash").cloned().unwrap();
+    let before = actors_hash(&studio);
+    assert!(before.as_str().is_some(), "the actors compile: {:?}", studio.state_json().get("diagnostics"));
+    let diagnostics = |s: &StudioState| -> Vec<(String, String)> { list(&s.state_json(), "diagnostics").iter().map(|d| (text(d, "severity").to_string(), text(d, "path").to_string())).collect() };
+    assert!(!diagnostics(&studio).iter().any(|(sev, _)| sev == "error"), "the four sections compile: {:?}", diagnostics(&studio));
+    for section in ["perception", "inference_rules", "activities", "routines"] {
+        assert!(!diagnostics(&studio).iter().any(|(_, path)| path.starts_with(section)), "{section} is reported: {:?}", diagnostics(&studio));
+    }
+
+    // An edit in the world view: the page posts the whole document with a rule's label changed.
+    let mut doc = studio.project.doc.clone();
+    set(&mut doc, &["rules", "1", "label"], "Restock sooner".into());
+    assert_eq!(text(&list(&doc, "rules")[1], "id"), "example:restock");
+    assert_eq!(studio.handle("POST", "/api/doc", &json::encode(&Value::map([("doc", doc)]))).0, 200);
+
+    let saved = Project::load(&dir).unwrap().doc;
+    for (k, v) in &four {
+        assert_eq!(saved.get(k), Some(v), "the saved project.json still holds {k}");
+    }
+    let restock = list(&saved, "rules").iter().find(|r| text(r, "id") == "example:restock").unwrap();
+    assert_eq!(text(restock, "label"), "Restock sooner");
+    assert_eq!(actors_hash(&studio), before, "a world rule's label is not in the actors package");
+    let _ = std::fs::remove_dir_all(&dir);
+}
