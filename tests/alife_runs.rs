@@ -274,6 +274,24 @@ fn the_studio_runs_living_runs_and_calibrations_and_reports_mistakes_by_path() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Headless and through the authoring interface give one report (SC-02.T3): `scribe run examples/alife run:watch
+/// --json`, `scribe::living::run` on the same document and build, and the page's `POST /api/living_run` return the
+/// same JSON.
+#[test]
+fn the_cli_and_the_studio_give_the_same_report_for_one_run() {
+    use scribe::studio::StudioState;
+    let (p, b) = project();
+    let headless = json::encode(&living(&p, &b, "run:watch"));
+    let mut studio = StudioState::new(p.clone());
+    let (status, report) = studio.handle("POST", "/api/living_run", r#"{"run_id":"run:watch"}"#);
+    assert_eq!(status, 200, "{report:?}");
+    assert_eq!(json::encode(&report), headless, "the page's report is the headless one");
+    let dir = example().to_string_lossy().into_owned();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_scribe")).args(["run", &dir, "run:watch", "--json"]).output().unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(json::encode(&json::parse(&String::from_utf8_lossy(&out.stdout)).unwrap()), headless, "the CLI's report is the headless one");
+}
+
 /// Word of mouth through the whole runtime: the bystander promoted for seeing the brawl tells the captain over a
 /// channel, the world delivers it a tick later, and the captain's actor believes it through the link's world-belief
 /// sensor, at the confidence the channel carried and with the teller as its source.
