@@ -1,7 +1,8 @@
 //! Exporting a project as one runnable bundle for a host: the world package, the actor package, the symbol file and
 //! the narrative's graphs as data, and the project's promotion rules and perceive_setup flag as data beside them. A game loads the bundle
 //! with the BlackAxiom extension (its format and hash are NEXUS's, §15); SCRIBE's own living runs load the export
-//! folders through the host session.
+//! folders through the host session. The bundle also carries the project's manifest and the lock of its dependencies,
+//! the same two documents `scribe export` writes (`crate::imports`), so a bundle says what it was built from.
 
 use crate::workspace::{list, uses};
 use crate::Build;
@@ -85,6 +86,7 @@ pub fn export(build: &Build, doc: &Value, graphs: Option<Vec<String>>) -> Result
     if let Some(g) = start.iter().find(|g| !all_graphs.contains(g)) {
         return Err(format!("graph {g} is not in the narrative"));
     }
+    let manifest = crate::imports::manifest(build, doc)?;
     // What each action does when really carried out (`performs`) and which world entity each actor stands for (the
     // identity map) are in the symbol file (SCRIBE cf3e71f): the bundle carries no second copy of them.
     let mut b = Value::map([
@@ -98,6 +100,8 @@ pub fn export(build: &Build, doc: &Value, graphs: Option<Vec<String>>) -> Result
         ("perceive_setup", perceive_setup(doc)),
         ("narrative", narrative),
         ("graphs", Value::List(start.iter().map(|g| g.as_str().into()).collect())),
+        ("manifest", manifest.to_value()),
+        ("lock", build.imports.lock(&manifest.pack_id)),
     ]);
     let h = bundle_hash(&b);
     if let Value::Map(m) = &mut b {

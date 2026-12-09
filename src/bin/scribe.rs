@@ -1,7 +1,10 @@
 //! scribe new <dir> [--template NAME]     create a project
 //! scribe validate <dir>                         compile and list diagnostics
 //! scribe run <dir> [id] [--json]                 run world scenarios (EDICT), narrative trials (OMEN), actor runs (ANIMUS)
-//! scribe export <dir>                           write each used module's package and the symbol table to dist/
+//! scribe export <dir>                           write the locked package set to dist/: each used module's package,
+//!                                               the symbol file, the manifest and the lock of the imports
+//! scribe bundle <dir> <file>                    write the project as one bundle of data for a host
+//! scribe lock <dir>                             pin the project to its imports as they resolve now
 //! scribe studio <dir> [--port N] [--template T] open the local web studio (creates the project if absent)
 //! scribe catalog                                print the EDICT command and event catalog
 
@@ -33,7 +36,7 @@ fn run() -> Result<bool, String> {
         }
         "validate" => {
             let p = Project::load(&dir()?)?;
-            let b = scribe::build(&p.doc);
+            let b = p.build();
             print_diagnostics(&b.diagnostics());
             if let Some(pkg) = b.world.as_ref().and_then(|w| w.package.as_ref()) {
                 println!("world valid, package {}", pkg.package_hash());
@@ -55,7 +58,7 @@ fn run() -> Result<bool, String> {
             // exports a host composes itself; the bundle is them together. scribe bundle <dir> <file>.
             let p = Project::load(&dir()?)?;
             let out = args.get(2).filter(|a| !a.starts_with("--")).ok_or("missing output file (scribe bundle <project> <file>)")?;
-            let b = scribe::build(&p.doc);
+            let b = p.build();
             if b.errors() > 0 {
                 print_diagnostics(&b.diagnostics());
                 return Err(format!("{} error(s) must be fixed before an export", b.errors()));
@@ -65,13 +68,27 @@ fn run() -> Result<bool, String> {
             println!("exported {out}, bundle {}", bundle.get("hash").and_then(Value::as_str).unwrap_or(""));
             Ok(true)
         }
+        "lock" => {
+            // Accepting what the imports resolve to now is an explicit act (AA-027): the lock beside the document is
+            // written again, and what changed against the old one is listed.
+            let p = Project::load(&dir()?)?;
+            let result = scribe::imports::write_lock(&p.dir, &p.doc)?;
+            for c in list(&result, "changed") {
+                println!("changed {}: {} {} -> {} {}", text(c, "package"), text(c, "locked_version"), text(c, "locked_hash"), text(c, "found_version"), text(c, "found_hash"));
+            }
+            let lock = result.get("lock").cloned().unwrap_or(Value::Null);
+            println!("locked {} package(s), lock {}", list(&lock, "packages").len(), text(&lock, "lockfile_hash"));
+            Ok(true)
+        }
         "run" => {
             let p = Project::load(&dir()?)?;
-            let b = scribe::build(&p.doc);
+            let b = p.build();
             if b.errors() > 0 {
                 print_diagnostics(&b.diagnostics());
                 return Err(format!("{} error(s) must be fixed before a run", b.errors()));
             }
+            // The runs read the document the modules were compiled from: the project's own with its imports in place.
+            let p = Project { doc: b.composed.clone(), ..p };
             let wanted = args.get(2).filter(|a| !a.starts_with("--"));
             let json = args.iter().any(|a| a == "--json");
             let world_pkg = b.world.as_ref().and_then(|w| w.package.as_ref());
@@ -213,7 +230,7 @@ fn run() -> Result<bool, String> {
             Ok(true)
         }
         _ => {
-            println!("usage: scribe new|validate|run|export|studio <dir> ...  |  scribe catalog");
+            println!("usage: scribe new|validate|run|export|bundle|lock|studio <dir> ...  |  scribe catalog");
             Ok(false)
         }
     }

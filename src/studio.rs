@@ -5,7 +5,7 @@
 //! made in one view is immediately available in the others. Runs execute on fresh runtime instances.
 
 use crate::workspace::{list, text, Project, PROJECT_FORMAT, TEMPLATES};
-use crate::{build, Build};
+use crate::Build;
 use nexus::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -28,7 +28,8 @@ fn err(message: impl Into<String>) -> (u16, Value) {
 
 impl StudioState {
     pub fn new(project: Project) -> Self {
-        let built = build(&project.doc);
+        // From the project's folder, so that its imports resolve.
+        let built = project.build();
         StudioState { project, built, undo: Vec::new(), redo: Vec::new() }
     }
 
@@ -45,7 +46,10 @@ impl StudioState {
             ("narrative_hash", narrative.and_then(|n| n.package.as_ref()).map_or(Value::Null, |p| p.package_hash.as_str().into())),
             ("actors_hash", actors.and_then(|a| a.package.as_ref()).map_or(Value::Null, |p| p.package_hash().into())),
             ("rule_order", Value::List(world.iter().flat_map(|w| w.rule_order.iter()).map(|s| s.as_str().into()).collect())),
-            ("symbols", crate::symbols::index(&self.project.doc)),
+            // The index reads the composed document: an imported definition is listed with its owner, told from a
+            // local one (AA-022).
+            ("symbols", crate::symbols::index(&self.built.composed)),
+            ("imports", self.imports_json()),
             ("catalog", edict::schema::catalog()),
             ("can_undo", (!self.undo.is_empty()).into()),
             ("can_redo", (!self.redo.is_empty()).into()),
@@ -53,9 +57,22 @@ impl StudioState {
         ])
     }
 
+    /// What the project's imports resolved to, for the page: each dependency as pinned, NEXUS's lock hash,
+    /// whether a lock stands beside the document, and every refusal with both sides named.
+    fn imports_json(&self) -> Value {
+        let i = &self.built.imports;
+        Value::map([
+            ("declared", Value::List(list(&self.project.doc, "imports").to_vec())),
+            ("packages", Value::List(i.packages.iter().map(|m| Value::map([("pack_id", m.pack_id.as_str().into()), ("version", m.version.as_str().into()), ("content_hash", m.content_hash.as_str().into())])).collect())),
+            ("lockfile_hash", i.lockfile_hash.as_str().into()),
+            ("locked", self.project.dir.join(crate::imports::LOCK_FILE).exists().into()),
+            ("findings", Value::List(i.findings.clone())),
+        ])
+    }
+
     fn set_doc(&mut self, doc: Value) -> Result<(), String> {
         self.project.doc = doc;
-        self.built = build(&self.project.doc);
+        self.built = self.project.build();
         self.project.save_doc()
     }
 
@@ -124,7 +141,7 @@ impl StudioState {
                     Ok(s) => s,
                     Err(e) => return err(e),
                 };
-                match crate::world::run::run(package, &self.project.doc, &scenario) {
+                match crate::world::run::run(package, &self.built.composed, &scenario) {
                     Ok(report) => (200, report),
                     Err(e) => err(e),
                 }
@@ -139,7 +156,7 @@ impl StudioState {
                     Err(e) => return err(e),
                 };
                 let world_package = self.built.world.as_ref().and_then(|w| w.package.as_ref());
-                match crate::narrative::run(package, &self.project.doc, &trial, world_package) {
+                match crate::narrative::run(package, &self.built.composed, &trial, world_package) {
                     Ok(report) => (200, report),
                     Err(e) => err(e),
                 }
@@ -154,7 +171,7 @@ impl StudioState {
                     Err(e) => return err(e),
                 };
                 let world_package = self.built.world.as_ref().and_then(|w| w.package.as_ref());
-                match crate::actors::run(package, &self.project.doc, &run, world_package) {
+                match crate::actors::run(package, &self.built.composed, &run, world_package) {
                     Ok(report) => (200, report),
                     Err(e) => err(e),
                 }
@@ -167,7 +184,7 @@ impl StudioState {
                     Ok(r) => r,
                     Err(e) => return err(e),
                 };
-                match crate::living::run(&self.built, &self.project.doc, &run) {
+                match crate::living::run(&self.built, &self.built.composed, &run) {
                     Ok(report) => (200, report),
                     Err(e) => err(e),
                 }
@@ -180,7 +197,7 @@ impl StudioState {
                     Ok(c) => c,
                     Err(e) => return err(e),
                 };
-                match crate::calibration::run(&self.built, &self.project.doc, &spec, Some(&self.project.dir)) {
+                match crate::calibration::run(&self.built, &self.built.composed, &spec, Some(&self.project.dir)) {
                     Ok(report) => (200, report),
                     Err(e) => err(e),
                 }
@@ -208,6 +225,15 @@ impl StudioState {
                     200,
                     Value::map([("ok", true.into()), ("files", Value::List(files.iter().map(|f| f.display().to_string().as_str().into()).collect()))]),
                 ),
+                Err(e) => err(e),
+            },
+            // Pins the project to its imports as they resolve now (AA-027: a changed dependency is shown, and accepting
+            // it is this explicit act). The answer lists what changed against the lock that was there.
+            ("POST", "/api/lock") => match crate::imports::write_lock(&self.project.dir, &self.project.doc) {
+                Ok(result) => {
+                    self.built = self.project.build();
+                    (200, Value::map([("ok", true.into()), ("changed", result.get("changed").cloned().unwrap_or(Value::List(Vec::new()))), ("imports", self.imports_json())]))
+                }
                 Err(e) => err(e),
             },
             _ => (404, Value::map([("error", "not found".into())])),

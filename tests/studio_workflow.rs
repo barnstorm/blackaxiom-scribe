@@ -293,7 +293,8 @@ fn a_project_that_uses_one_module_needs_nothing_from_the_other() {
     assert_eq!(b.errors(), 0, "{:?}", b.diagnostics());
     let files = scribe::export(&p.dir, &p.doc).unwrap();
     assert!(b.actors.is_none());
-    assert_eq!(files.len(), 3, "readable narrative pack, binary package and the project's NEXUS symbol file");
+    assert_eq!(files.len(), 5, "readable narrative pack, binary package, the project's NEXUS symbol file, its manifest and its lock");
+    assert!(files[3].ends_with(scribe::imports::MANIFEST_FILE) && files[4].ends_with(scribe::imports::LOCK_FILE), "{files:?}");
     let cngb = files.iter().find(|f| f.to_string_lossy().ends_with(".cngb")).unwrap();
     scribe::PortablePackage::decode_binary(&std::fs::read(cngb).unwrap()).unwrap();
     // The readable pack is the baseline (SCRIBE §17): OMEN loads it with no editor code, and so can a host.

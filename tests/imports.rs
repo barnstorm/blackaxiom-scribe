@@ -1,0 +1,534 @@
+//! Reusable content composition (BA-CAR-001 SC-05; SCRIBE 4, 16; NEXUS 15; guidance AA-011, AA-022, AA-027).
+//!
+//! A project names the packages it imports in `imports` (package id, the exact version it requires, and the folder
+//! inside the project that holds the package's export). The packages and their dependencies are resolved by NEXUS's
+//! `ContentRegistry`; the imported symbol files are merged by NEXUS's `Vocabulary::add_file`; an imported definition
+//! keeps its owner, its version and its hash. `scribe export` writes the locked set: the packages of the engines the
+//! project uses, one symbol file, the project's NEXUS manifest and the lock of its dependencies.
+//!
+//! The fixture: `shared:base` (a unit, an entity type, a resource), `shared:harvest` and `shared:market`, which both
+//! import it, and `local:farm`, which imports those two and uses what all three define in its world, its actors and
+//! its narrative.
+
+use nexus::{json, ContentManifest, ContentRegistry, SymbolKind, Value, Vocabulary};
+use scribe::imports::{LOCK_FILE, MANIFEST_FILE};
+use scribe::workspace::{list, text};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("scribe-imports-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn parse(s: &str) -> Value {
+    json::parse(s).unwrap()
+}
+
+fn read(path: &Path) -> Value {
+    parse(&std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
+}
+
+fn set(v: &mut Value, path: &[&str], to: Value) {
+    let Some((head, rest)) = path.split_first() else {
+        *v = to;
+        return;
+    };
+    match v {
+        Value::Map(m) => set(m.entry(head.to_string()).or_insert(Value::Null), rest, to),
+        Value::List(l) => set(&mut l[head.parse::<usize>().unwrap()], rest, to),
+        other => panic!("cannot descend into {other:?} at {head}"),
+    }
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        if e.path().is_dir() {
+            copy_dir(&e.path(), &to.join(e.file_name()));
+        } else {
+            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
+    }
+}
+
+fn write_project(dir: &Path, doc: &Value) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("project.json"), scribe::workspace::pretty(doc)).unwrap();
+}
+
+/// A package that only defines shared symbols: no engine module is turned on.
+fn symbols_only(id: &str, version: &str, world_id: &str, body: &str) -> Value {
+    parse(&format!(
+        r#"{{"format": "scribe.project", "format_version": 1,
+            "project": {{"id": "{id}", "version": "{version}", "label": "{id}", "world_id": "{world_id}", "seed": 1, "profile": "minimal"}},
+            "modules": {{"world": false, "narrative": false, "actors": false}},
+            {body}}}"#
+    ))
+}
+
+fn base(version: &str) -> Value {
+    symbols_only(
+        "shared:base",
+        version,
+        "base",
+        r#""units": [{"id": "sack", "label": "Sack"}],
+           "entity_types": [{"id": "shared:holder", "label": "Holder", "holds_resources": true,
+                             "attributes": [{"key": "capacity", "type": "int", "unit": "sack"}]}],
+           "resources": [{"id": "shared:grain", "label": "Grain", "unit": "sack", "precision": 1, "allow_debt": false, "max_per_account": null}]"#,
+    )
+}
+
+const IMPORT_BASE: &str = r#""imports": [{"package": "shared:base", "version": "1.0.0", "path": "packages/base"}],"#;
+
+fn harvest() -> Value {
+    symbols_only(
+        "shared:harvest",
+        "1.0.0",
+        "harvest",
+        &format!(
+            r#"{IMPORT_BASE}
+           "event_types": [{{"id": "harvest:gathered", "label": "Gathered",
+                            "fields": [{{"name": "account", "kind": "account"}}, {{"name": "amount", "kind": "integer"}}]}}],
+           "capabilities": [{{"id": "harvesting", "label": "Harvesting"}}],
+           "predicates": [{{"id": "stocked", "label": "Stocked", "type": "bool", "subject": "shared:holder"}}]"#
+        ),
+    )
+}
+
+fn market() -> Value {
+    symbols_only(
+        "shared:market",
+        "1.0.0",
+        "market",
+        &format!(
+            r#"{IMPORT_BASE}
+           "entity_types": [{{"id": "market:stall", "label": "Stall", "holds_resources": true, "attributes": []}}],
+           "relationship_kinds": [{{"id": "market:supplies", "label": "supplies", "from": "shared:holder", "to": "market:stall"}}],
+           "event_types": [{{"id": "market:sold", "label": "Sold", "fields": [{{"name": "account", "kind": "account"}}]}}]"#
+        ),
+    )
+}
+
+/// The importing project: its world, its actors and its narrative each use what the imported packages define, and it
+/// defines none of it again.
+fn farm() -> Value {
+    parse(
+        r#"{
+  "format": "scribe.project", "format_version": 1,
+  "project": {"id": "local:farm", "version": "0.3.0", "label": "Farm", "world_id": "farm", "seed": 1, "profile": "minimal"},
+  "modules": {"world": true, "narrative": true, "actors": true},
+  "imports": [
+    {"package": "shared:harvest", "version": "1.0.0", "path": "packages/harvest"},
+    {"package": "shared:market", "version": "1.0.0", "path": "packages/market"}
+  ],
+  "entity_types": [], "relationship_kinds": [], "resources": [],
+  "event_types": [{"id": "local:tallied", "label": "Tallied", "fields": []}],
+  "entities": [
+    {"id": "farm:north", "type": "shared:holder", "attrs": {"capacity": 40}, "balances": {"shared:grain": 5}},
+    {"id": "stall:one", "type": "market:stall", "attrs": {}, "balances": {}}
+  ],
+  "relationships": [{"id": "rel:north_one", "kind": "market:supplies", "from": "farm:north", "to": "stall:one"}],
+  "rules": [
+    {"id": "local:sell_what_is_gathered", "label": "Sell what is gathered", "trigger": "harvest:gathered", "priority": 100,
+     "effects": [
+       {"type": "core:transfer", "args": {"from": "account:farm:north", "to": "account:stall:one", "resource": "shared:grain", "quantity": 2}},
+       {"type": "core:emit", "args": {"event_type": "market:sold", "payload": {"map": {"account": {"lit": "account:stall:one"}}}}}]}
+  ],
+  "checks": [], "scenarios": [],
+  "graphs": [
+    {"id": "local:sale", "label": "A sale is noticed", "version": 1, "arcs": ["a"], "obligations": [],
+     "nodes": [
+       {"id": "local:sale_noticed", "label": "Sale noticed", "arc_id": "a", "kind": "observe", "policy": "observational", "priority": 10,
+        "eligibility": {"op": "event_occurred", "event_type": "market:sold"},
+        "outcomes": [{"id": "noticed", "order": 1,
+          "effects": [{"type": "establish_assertion", "proposition": "local:sale_seen", "perspective": "operations"}]}]}
+     ],
+     "edges": []}
+  ],
+  "trials": [],
+  "needs": [],
+  "goals": [{"id": "goal:keep_stocked", "label": "Keep stocked", "wants": {"farm:north.stocked": true}, "urgency": 100}],
+  "actions": [
+    {"id": "action:gather", "label": "Gather", "requires": {"farm:north.stocked": false}, "produces": {"farm:north.stocked": true},
+     "capabilities": ["harvesting"],
+     "performs": {"command": "core:emit", "params": {"event_type": "harvest:gathered", "payload": {"account": "$account", "amount": 2}}}}
+  ],
+  "archetypes": [{"id": "archetype:farmer", "label": "Farmer", "entity_type": "shared:holder", "capabilities": ["harvesting"]}],
+  "actors": [{"id": "agent:farmer", "archetype": "archetype:farmer", "entity": "farm:north", "knows": {"farm:north.stocked": false}}],
+  "actor_runs": []
+}"#,
+    )
+}
+
+/// Exports `doc` from `dir` and returns its `dist` folder.
+fn exported(dir: &Path, doc: &Value) -> PathBuf {
+    write_project(dir, doc);
+    let b = scribe::build_in(Some(dir), doc);
+    assert_eq!(b.errors(), 0, "{}: {:?}", dir.display(), b.diagnostics());
+    assert!(b.unresolved.is_empty(), "{}: {:?}", dir.display(), b.unresolved);
+    scribe::export(dir, doc).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+    dir.join("dist")
+}
+
+/// The three shared packages exported under `root`, each importing what it uses: `(base, harvest, market)` dist folders.
+fn shared_packages(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let base_dist = exported(&root.join("base"), &base("1.0.0"));
+    copy_dir(&base_dist, &root.join("harvest/packages/base"));
+    let harvest_dist = exported(&root.join("harvest"), &harvest());
+    copy_dir(&base_dist, &root.join("market/packages/base"));
+    let market_dist = exported(&root.join("market"), &market());
+    (base_dist, harvest_dist, market_dist)
+}
+
+/// The farm project under `root/farm` with its two imports in place.
+fn farm_project(root: &Path) -> PathBuf {
+    let (_, harvest_dist, market_dist) = shared_packages(root);
+    let dir = root.join("farm");
+    copy_dir(&harvest_dist, &dir.join("packages/harvest"));
+    copy_dir(&market_dist, &dir.join("packages/market"));
+    write_project(&dir, &farm());
+    dir
+}
+
+fn manifest_of(folder: &Path) -> ContentManifest {
+    ContentManifest::from_value(&read(&folder.join(MANIFEST_FILE))).unwrap()
+}
+
+fn finding<'a>(b: &'a scribe::Build, code: &str) -> &'a Value {
+    b.imports.findings.iter().find(|f| text(f, "code") == code).unwrap_or_else(|| panic!("no {code} finding in {:?}", b.imports.findings))
+}
+
+fn has_error_at(b: &scribe::Build, path: &str) -> bool {
+    b.diagnostics().iter().any(|d| d.severity == scribe::world::Severity::Error && d.path == path)
+}
+
+/// Every definition file a manifest names, read from its folder.
+fn definitions(folder: &Path, m: &ContentManifest) -> BTreeMap<String, Value> {
+    m.definitions.keys().map(|p| (p.clone(), read(&folder.join(p)))).collect()
+}
+
+// ----------------------------------------------------------------------------------------------------- SC-05.T1
+
+/// SC-05.T1: "A project imports two compatible packages with shared dependencies and exports a valid locked package
+/// set."
+#[test]
+fn a_project_imports_two_packages_with_shared_dependencies_and_exports_a_locked_set() {
+    let root = temp_dir("t1");
+    let dir = farm_project(&root);
+    let doc = farm();
+    let b = scribe::build_in(Some(&dir), &doc);
+    assert_eq!(b.errors(), 0, "{:?}", b.diagnostics());
+    assert!(b.unresolved.is_empty(), "every name the three engines use resolves: {:?}", b.unresolved);
+    assert!(b.imports.findings.is_empty(), "{:?}", b.imports.findings);
+    // NEXUS's registry resolved the set: the shared dependency once, before the two packages that need it.
+    let order: Vec<&str> = b.imports.packages.iter().map(|m| m.pack_id.as_str()).collect();
+    assert_eq!(order, ["shared:base", "shared:harvest", "shared:market"]);
+
+    let files = scribe::export(&dir, &doc).unwrap();
+    let dist = dir.join("dist");
+    for f in ["farm.edictpack.json", "farm.symbols.json", "farm.cngpack.json", "farm.animuspack.json", MANIFEST_FILE, LOCK_FILE] {
+        assert!(files.iter().any(|p| p.ends_with(f)) && dist.join(f).exists(), "{f} is written: {files:?}");
+    }
+
+    // The lock: each dependency pinned by version and content hash, as its own manifest states them.
+    let lock = read(&dist.join(LOCK_FILE));
+    assert_eq!(text(&lock, "format"), "blackaxiom.lock");
+    let pinned: Vec<(String, String, String)> = list(&lock, "packages").iter().map(|p| (text(p, "pack_id").into(), text(p, "version").into(), text(p, "content_hash").into())).collect();
+    let stated = |folder: &str| {
+        let m = manifest_of(&root.join(folder).join("dist"));
+        (m.pack_id.clone(), m.version.clone(), m.content_hash.clone())
+    };
+    assert_eq!(pinned, vec![stated("base"), stated("harvest"), stated("market")]);
+    assert_eq!(read(&dir.join(LOCK_FILE)), lock, "the project keeps the same lock beside its document");
+
+    // The set is valid by NEXUS alone: the locked packages and the project's manifest resolve, the lock hash is the
+    // registry's, and every definition file is the one the manifest pins.
+    let manifest = manifest_of(&dist);
+    assert_eq!((manifest.pack_id.as_str(), manifest.version.as_str()), ("local:farm", "0.3.0"));
+    let wanted: BTreeMap<String, String> = [("shared:harvest", "1.0.0"), ("shared:market", "1.0.0")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    assert_eq!(manifest.dependencies, wanted);
+    for section in ["edict", "animus", "omen", "nexus"] {
+        assert!(manifest.engine_sections.contains_key(section), "an engine section for {section}: {:?}", manifest.engine_sections.keys());
+    }
+    let mut deps = ContentRegistry::new();
+    for p in list(&lock, "packages") {
+        deps.add(ContentManifest::from_value(p).unwrap()).unwrap();
+    }
+    assert_eq!(deps.lockfile_hash().unwrap(), text(&lock, "lockfile_hash"), "the lock hash is NEXUS's over the locked packages");
+    let mut set = deps.clone();
+    set.add(manifest.clone()).unwrap();
+    let resolved: Vec<String> = set.resolve().unwrap().iter().map(|m| m.pack_id.clone()).collect();
+    assert_eq!(resolved, ["shared:base", "shared:harvest", "shared:market", "local:farm"]);
+    set.validate_definitions("local:farm", &definitions(&dist, &manifest)).unwrap();
+    assert!(manifest.definitions.len() >= 4, "{:?}", manifest.definitions);
+
+    // One symbol file, each name once, each imported definition under its owner, version and hash.
+    let symbols = read(&dist.join("farm.symbols.json"));
+    let mut vocab = Vocabulary::new();
+    vocab.add_file(&symbols).unwrap();
+    let mut names: Vec<(String, String)> = list(&symbols, "symbols").iter().map(|s| (text(s, "kind").into(), text(s, "id").into())).collect();
+    let count = names.len();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), count, "no symbol identity is written twice");
+    let mut owners = Vocabulary::new();
+    owners.add_file(&read(&root.join("base/dist/base.symbols.json"))).unwrap();
+    let grain = vocab.get(SymbolKind::Resource, "shared:grain").expect("the shared dependency's resource");
+    let own = owners.get(SymbolKind::Resource, "shared:grain").unwrap();
+    assert_eq!((grain.owner.as_str(), grain.version.as_str(), &grain.hash), ("shared:base", "1.0.0", &own.hash));
+    assert_eq!(vocab.get(SymbolKind::Event, "harvest:gathered").map(|s| s.owner.as_str()), Some("shared:harvest"));
+    assert_eq!(vocab.get(SymbolKind::Relationship, "market:supplies").map(|s| s.owner.as_str()), Some("shared:market"));
+    assert_eq!(vocab.get(SymbolKind::Event, "local:tallied").map(|s| s.owner.as_str()), Some("local:farm"));
+    let imported: Vec<&str> = vocab.imported("local:farm").map(|s| s.id.as_str()).collect();
+    for id in ["shared:holder", "shared:grain", "sack", "capacity", "harvest:gathered", "harvesting", "stocked", "market:stall", "market:supplies", "market:sold"] {
+        assert!(imported.contains(&id), "{id} is imported, not local: {imported:?}");
+    }
+    // The studio tells an imported definition from a local one (AA-022).
+    let index = scribe::symbols::index(&b.composed);
+    let defined = |id: &str| list(&index, "defined").iter().find(|d| text(d, "id") == id).cloned().unwrap_or_else(|| panic!("{id} is not in the index"));
+    assert_eq!(defined("shared:grain").get("owner"), Some(&"shared:base".into()));
+    assert_eq!(defined("shared:grain").get("imported"), Some(&Value::Bool(true)));
+    assert_eq!(defined("local:tallied").get("imported"), Some(&Value::Bool(false)));
+
+    // The world package holds what the imported definitions say exists: EDICT alone gives the farm its grain.
+    let world = edict::WorldPackage::from_value(&read(&dist.join("farm.edictpack.json"))).unwrap().instantiate(false).unwrap();
+    assert_eq!(world.state().accounts["account:farm:north"].balance("shared:grain"), 5);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ----------------------------------------------------------------------------------------------------- SC-05.T2
+
+/// SC-05.T2: "Missing dependencies, incompatible versions and conflicting definitions produce diagnostics without
+/// silent replacement."
+#[test]
+fn missing_incompatible_and_conflicting_imports_produce_diagnostics_without_replacement() {
+    let root = temp_dir("t2");
+    let dir = farm_project(&root);
+    let good = farm();
+    let refused = |doc: &Value, why: &str| {
+        let err = scribe::export(&dir, doc).err().unwrap_or_else(|| panic!("{why}: the export is refused"));
+        assert!(!dir.join("dist").exists(), "{why}: nothing is written ({err})");
+        let b = scribe::build_in(Some(&dir), doc);
+        assert!(scribe::bundle::export(&b, doc, None).is_err(), "{why}: no bundle either");
+    };
+
+    // A missing dependency: the harvest package is there, the lock that carries its dependency is not, and nothing
+    // else supplies shared:base.
+    let lock_path = dir.join("packages/harvest").join(LOCK_FILE);
+    let kept = std::fs::read_to_string(&lock_path).unwrap();
+    std::fs::remove_file(&lock_path).unwrap();
+    let mut only_harvest = good.clone();
+    set(&mut only_harvest, &["imports"], parse(r#"[{"package": "shared:harvest", "version": "1.0.0", "path": "packages/harvest"}]"#));
+    let b = scribe::build_in(Some(&dir), &only_harvest);
+    let f = finding(&b, "MISSING_DEPENDENCY");
+    assert_eq!((text(f, "package"), text(f, "requires")), ("shared:harvest", "shared:base"), "{f:?}");
+    assert!(has_error_at(&b, "imports/shared:harvest"), "{:?}", b.diagnostics());
+    refused(&only_harvest, "a missing dependency");
+    std::fs::write(&lock_path, kept).unwrap();
+    // A package whose folder is not there is missing too.
+    let mut nowhere = good.clone();
+    set(&mut nowhere, &["imports", "1", "path"], "packages/nowhere".into());
+    let b = scribe::build_in(Some(&dir), &nowhere);
+    assert_eq!(text(finding(&b, "MISSING_PACKAGE"), "package"), "shared:market");
+    assert!(has_error_at(&b, "imports/shared:market"));
+    refused(&nowhere, "a missing package");
+
+    // An incompatible version: the project requires 2.0.0 of a package whose folder holds 1.0.0.
+    let mut wants_two = good.clone();
+    set(&mut wants_two, &["imports", "0", "version"], "2.0.0".into());
+    let b = scribe::build_in(Some(&dir), &wants_two);
+    let f = finding(&b, "INCOMPATIBLE_VERSION");
+    assert_eq!((text(f, "package"), text(f, "requires"), text(f, "required_version"), text(f, "found_version")), ("local:farm", "shared:harvest", "2.0.0", "1.0.0"), "{f:?}");
+    assert!(has_error_at(&b, "imports/shared:harvest"));
+    refused(&wants_two, "an incompatible version");
+
+    // Two packages built against two versions of the shared dependency: both are named, neither is chosen.
+    let other = temp_dir("t2-other");
+    let base_two = exported(&other.join("base"), &{
+        let mut d = base("1.1.0");
+        set(&mut d, &["resources", "0", "precision"], 10.into());
+        d
+    });
+    copy_dir(&base_two, &other.join("market/packages/base"));
+    let market_two = exported(&other.join("market"), &{
+        let mut d = market();
+        set(&mut d, &["imports", "0", "version"], "1.1.0".into());
+        d
+    });
+    let market_kept = root.join("market-kept");
+    copy_dir(&dir.join("packages/market"), &market_kept);
+    std::fs::remove_dir_all(dir.join("packages/market")).unwrap();
+    copy_dir(&market_two, &dir.join("packages/market"));
+    let b = scribe::build_in(Some(&dir), &good);
+    let f = finding(&b, "CONFLICTING_PACKAGE");
+    let (one, two) = (manifest_of(&root.join("base/dist")), manifest_of(&base_two));
+    assert_eq!(text(f, "package"), "shared:base", "{f:?}");
+    assert_eq!((text(f, "known_version"), text(f, "known_hash"), text(f, "known_from")), ("1.0.0", one.content_hash.as_str(), "shared:harvest"), "{f:?}");
+    assert_eq!((text(f, "offered_version"), text(f, "offered_hash"), text(f, "offered_from")), ("1.1.0", two.content_hash.as_str(), "shared:market"), "{f:?}");
+    let f = finding(&b, "INCOMPATIBLE_VERSION");
+    assert_eq!((text(f, "package"), text(f, "requires"), text(f, "required_version"), text(f, "found_version")), ("shared:market", "shared:base", "1.1.0", "1.0.0"), "{f:?}");
+    // The symbol the two copies disagree on is named with both owners' versions and hashes, and the first stays.
+    let f = finding(&b, "CONFLICTING_DEFINITION");
+    assert_eq!((text(f, "kind"), text(f, "id")), ("resource", "shared:grain"), "{f:?}");
+    assert_eq!((text(f, "known_owner"), text(f, "known_version"), text(f, "offered_owner"), text(f, "offered_version")), ("shared:base", "1.0.0", "shared:base", "1.1.0"), "{f:?}");
+    assert!(!text(f, "known_hash").is_empty() && text(f, "known_hash") != text(f, "offered_hash"), "{f:?}");
+    let kept_grain = b.imports.vocabulary.get(SymbolKind::Resource, "shared:grain").unwrap();
+    assert_eq!((kept_grain.version.as_str(), kept_grain.hash.as_str()), ("1.0.0", text(f, "known_hash")), "nothing is replaced");
+    refused(&good, "two versions of one dependency");
+    std::fs::remove_dir_all(dir.join("packages/market")).unwrap();
+    copy_dir(&market_kept, &dir.join("packages/market"));
+
+    // A conflicting definition: the project defines a name an imported package owns, differently.
+    let mut redefines = good.clone();
+    set(&mut redefines, &["resources"], parse(r#"[{"id": "shared:grain", "label": "Grain", "unit": "sack", "precision": 100, "allow_debt": true, "max_per_account": null}]"#));
+    let b = scribe::build_in(Some(&dir), &redefines);
+    let f = finding(&b, "CONFLICTING_DEFINITION");
+    assert_eq!((text(f, "kind"), text(f, "id"), text(f, "known_owner"), text(f, "known_version"), text(f, "offered_owner"), text(f, "offered_version")), ("resource", "shared:grain", "shared:base", "1.0.0", "local:farm", "0.3.0"), "{f:?}");
+    assert!(has_error_at(&b, "resources/shared:grain"), "reported at the place that defines it again: {:?}", b.diagnostics());
+    let written = list(&b.symbols, "symbols").iter().find(|s| text(s, "id") == "shared:grain").cloned().unwrap();
+    assert_eq!((text(&written, "owner"), text(&written, "hash")), ("shared:base", text(f, "known_hash")), "the imported definition is not replaced");
+    refused(&redefines, "a conflicting definition");
+
+    // An import folder whose content is not what its manifest pins is refused as it stands.
+    let sym_path = dir.join("packages/market/market.symbols.json");
+    let sym = std::fs::read_to_string(&sym_path).unwrap();
+    std::fs::write(&sym_path, sym.replace("\"Sold\"", "\"Sold on\"")).unwrap();
+    let b = scribe::build_in(Some(&dir), &good);
+    assert_eq!(text(finding(&b, "CONTENT_MISMATCH"), "package"), "shared:market");
+    refused(&good, "a changed import");
+    std::fs::write(&sym_path, sym).unwrap();
+
+    // With everything back in place the same project exports, and the lock it wrote then holds the next build to it:
+    // a dependency that changes under the lock is named with both hashes and nothing is exported over it.
+    scribe::export(&dir, &good).unwrap();
+    let exported_manifest = std::fs::read_to_string(dir.join("dist").join(MANIFEST_FILE)).unwrap();
+    let changed = exported(&other.join("harvest"), &{
+        copy_dir(&root.join("base/dist"), &other.join("harvest/packages/base"));
+        let mut d = harvest();
+        set(&mut d, &["capabilities"], parse(r#"[{"id": "harvesting", "label": "Harvesting"}, {"id": "threshing", "label": "Threshing"}]"#));
+        d
+    });
+    std::fs::remove_dir_all(dir.join("packages/harvest")).unwrap();
+    copy_dir(&changed, &dir.join("packages/harvest"));
+    let b = scribe::build_in(Some(&dir), &good);
+    let f = finding(&b, "LOCK_MISMATCH");
+    assert_eq!((text(f, "package"), text(f, "found_hash")), ("shared:harvest", manifest_of(&changed).content_hash.as_str()), "{f:?}");
+    assert_eq!(text(f, "locked_hash"), manifest_of(&root.join("harvest/dist")).content_hash, "{f:?}");
+    assert!(scribe::export(&dir, &good).is_err(), "a dependency changed under the lock");
+    assert_eq!(std::fs::read_to_string(dir.join("dist").join(MANIFEST_FILE)).unwrap(), exported_manifest, "the export made under the lock is left as it was");
+    // The studio shows the same finding, and accepting the change is an explicit act there (as `scribe lock` is
+    // headless): the lock is written again, what changed is listed, and the project builds against it.
+    let mut studio = scribe::studio::StudioState::new(scribe::Project::load(&dir).unwrap());
+    let shown = studio.state_json().get("imports").cloned().unwrap();
+    assert_eq!(list(&shown, "findings").iter().map(|f| text(f, "code")).collect::<Vec<_>>(), ["LOCK_MISMATCH"], "{shown:?}");
+    assert_eq!(shown.get("locked"), Some(&Value::Bool(true)));
+    let (status, accepted) = studio.handle("POST", "/api/lock", "");
+    assert_eq!(status, 200, "{accepted:?}");
+    assert_eq!(list(&accepted, "changed").len(), 1, "{accepted:?}");
+    assert_eq!(text(&list(&accepted, "changed")[0], "package"), "shared:harvest");
+    let after = studio.state_json();
+    assert!(list(after.get("imports").unwrap(), "findings").is_empty(), "{after:?}");
+    assert_eq!(list(after.get("imports").unwrap(), "packages").len(), 3);
+    let b = scribe::build_in(Some(&dir), &good);
+    assert_eq!(b.errors(), 0, "{:?}", b.diagnostics());
+    // A lock is not written over imports that do not resolve.
+    assert!(scribe::imports::write_lock(&dir, &wants_two).is_err());
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&other);
+}
+
+// ----------------------------------------------------------------------------------------------------- SC-05.T3
+
+/// SC-05.T3: "Rebuilding from identical content and dependency locks produces equivalent package hashes. The exported
+/// packages load without SCRIBE."
+#[test]
+fn rebuilding_from_identical_content_and_lock_produces_identical_hashes_and_loads_alone() {
+    let root = temp_dir("t3");
+    let dir = farm_project(&root);
+    let doc = farm();
+    scribe::export(&dir, &doc).unwrap();
+
+    // The same document, the same lock and the same import folders, in another place.
+    let again = root.join("elsewhere/farm");
+    copy_dir(&dir.join("packages"), &again.join("packages"));
+    std::fs::copy(dir.join("project.json"), again.join("project.json")).unwrap();
+    std::fs::copy(dir.join(LOCK_FILE), again.join(LOCK_FILE)).unwrap();
+    let reloaded = scribe::Project::load(&again).unwrap();
+    assert_eq!(reloaded.doc, doc);
+    scribe::export(&again, &reloaded.doc).unwrap();
+    let names: Vec<String> = {
+        let mut n: Vec<String> = std::fs::read_dir(dir.join("dist")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        n.sort();
+        n
+    };
+    assert!(names.len() >= 7, "{names:?}");
+    for n in &names {
+        assert_eq!(std::fs::read(dir.join("dist").join(n)).unwrap(), std::fs::read(again.join("dist").join(n)).unwrap(), "{n} is the same file from the same content and lock");
+    }
+    let (a, b) = (scribe::build_in(Some(&dir), &doc), scribe::build_in(Some(&again), &doc));
+    let hashes = |b: &scribe::Build| {
+        (
+            b.world.as_ref().unwrap().package.as_ref().unwrap().package_hash(),
+            b.actors.as_ref().unwrap().package.as_ref().unwrap().package_hash(),
+            b.narrative.as_ref().unwrap().package.as_ref().unwrap().package_hash.clone(),
+            text(&b.symbols, "hash").to_string(),
+            b.imports.lockfile_hash.clone(),
+        )
+    };
+    assert_eq!(hashes(&a), hashes(&b));
+    assert_eq!(scribe::bundle::export(&a, &doc, None).unwrap().get("hash"), scribe::bundle::export(&b, &doc, None).unwrap().get("hash"));
+    // The bundle carries the same manifest and lock the export wrote.
+    let bundle = scribe::bundle::export(&a, &doc, None).unwrap();
+    assert_eq!(bundle.get("manifest"), Some(&read(&dir.join("dist").join(MANIFEST_FILE))));
+    assert_eq!(bundle.get("lock"), Some(&read(&dir.join("dist").join(LOCK_FILE))));
+
+    // From here on no SCRIBE code takes part: NEXUS reads the manifest, the lock and the symbol file; each engine
+    // loads its own package; and the host session runs the three together on the exported folder.
+    let dist = again.join("dist");
+    let manifest = manifest_of(&dist);
+    let mut set = ContentRegistry::new();
+    for p in list(&read(&dist.join(LOCK_FILE)), "packages") {
+        set.add(ContentManifest::from_value(p).unwrap()).unwrap();
+    }
+    set.add(manifest.clone()).unwrap();
+    set.resolve().unwrap();
+    set.validate_definitions(&manifest.pack_id, &definitions(&dist, &manifest)).unwrap();
+    let mut vocab = Vocabulary::new();
+    vocab.add_file(&read(&dist.join("farm.symbols.json"))).unwrap();
+    let world_pkg = edict::WorldPackage::from_value(&read(&dist.join("farm.edictpack.json"))).unwrap();
+    assert_eq!(world_pkg.package_hash(), hashes(&a).0);
+    world_pkg.check_vocabulary(&{
+        let mut v = nexus::builtin_vocabulary();
+        for s in edict::builtin_vocabulary().symbols().chain(vocab.symbols()) {
+            v.define(s.clone()).unwrap();
+        }
+        v
+    })
+    .unwrap();
+    world_pkg.instantiate(false).unwrap();
+    let agents = animus::content::AgentPackage::from_value(&read(&dist.join("farm.animuspack.json"))).unwrap();
+    assert_eq!(agents.package_hash(), hashes(&a).1);
+    assert!(agents.instantiate().unwrap().agents.contains_key("agent:farmer"));
+    let pack = omen::load::content_pack(&read(&dist.join("farm.cngpack.json"))).unwrap();
+    assert!(pack.graphs.contains_key("local:sale"));
+
+    let mut s = blackaxiom_host::Session::open(dist.to_str().unwrap(), "farm", 1, None, &["local:sale".to_string()]).unwrap();
+    s.set_action_route("performs").unwrap();
+    for tick in 2..=5 {
+        s.step_tick(tick, 1000).unwrap();
+    }
+    // The farmer gathers (an imported capability, an imported event type), the rule sells two sacks of the imported
+    // resource each time, and nothing is made or lost.
+    let st = s.edict_world().unwrap().state();
+    let (farm, stall) = (st.accounts["account:farm:north"].balance("shared:grain"), st.accounts["account:stall:one"].balance("shared:grain"));
+    assert!(stall >= 2 && stall % 2 == 0 && farm + stall == 5, "the farmer gathered and the rule sold it: farm {farm}, stall {stall}");
+    let narrative = s.query("narrative", &Value::map([])).unwrap();
+    let instances = list(&narrative, "items")[0].get("instances").and_then(Value::as_map).cloned().unwrap();
+    let seen = instances.values().any(|i| list(i, "assertions").iter().any(|a| text(a, "proposition") == "local:sale_seen"));
+    assert!(seen, "the narrative noticed the sale the imported event type names: {instances:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}

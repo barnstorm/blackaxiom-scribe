@@ -5,6 +5,7 @@
 //! in every other view, and one edit (for example a rename) updates all its references together:
 //!
 //! - shared symbols: `entity_types`, `resources`, `event_types`, `relationship_kinds`
+//! - `imports`: the packages whose shared definitions the project uses without owning them (`crate::imports`)
 //! - world (EDICT): `entities`, `relationships`, `rules`, `checks`, `scenarios`
 //! - narrative (OMEN): `graphs`, `trials`
 //! - actors (ANIMUS): `needs`, `goals`, `actions`, `archetypes`, `actors`, `actor_runs`
@@ -57,6 +58,11 @@ impl Project {
         let p = Project { dir: dir.to_path_buf(), doc, layout: Value::Map(BTreeMap::new()) };
         p.save_doc()?;
         Ok(p)
+    }
+
+    /// Compiles the project from its folder, so that its imports resolve (`crate::build_in`).
+    pub fn build(&self) -> crate::Build {
+        crate::build_in(Some(&self.dir), &self.doc)
     }
 
     pub fn save_doc(&self) -> Result<(), String> {

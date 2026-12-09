@@ -4,6 +4,7 @@
 //! - `narrative`, `compiler`, `analysis`: OMEN conditional narrative graphs, compiled to a portable package.
 //! - `actors`: ANIMUS actors (needs, goals, actions, archetypes and actors), compiled to an agent package.
 //! - `symbols`: the definitions both views share, and where each is used.
+//! - `imports`: the packages a project imports, the lock that pins them and the project's own manifest.
 //! - `workspace`, `studio`: the project document and the local web studio over it.
 //!
 //! A project turns on the modules it uses. Each engine runtime is the semantic authority for its content,
@@ -14,6 +15,7 @@ pub mod analysis;
 pub mod compiler;
 pub mod bundle;
 pub mod calibration;
+pub mod imports;
 pub mod living;
 pub mod narrative;
 pub mod project;
@@ -33,7 +35,7 @@ pub use workspace::Project;
 
 use nexus::Value;
 use std::path::{Path, PathBuf};
-use workspace::{pretty, text, uses, write_atomic};
+use workspace::{list, pretty, text, uses, write_atomic};
 
 /// Every module of a project compiled. A module the project does not use is not compiled.
 #[derive(Clone, Debug)]
@@ -47,8 +49,15 @@ pub struct Build {
     pub vocabulary: Vec<world::Diagnostic>,
     /// Unresolved shared-symbol references (allowed in drafts as warnings, AA-026; refused on export/bundle, AA-004).
     pub unresolved: Vec<nexus::Reference>,
-    /// The project's NEXUS symbol file (`blackaxiom.symbols` v2), built for any project.
+    /// The project's NEXUS symbol file (`blackaxiom.symbols` v2), built for any project: what it owns and, pinned,
+    /// what it imports.
     pub symbols: Value,
+    /// What the project's imports resolved to (NEXUS 15): the dependencies in resolved order, their lock hash, the
+    /// imported vocabulary, and every refusal as a finding. Empty for a project that imports nothing.
+    pub imports: imports::Resolution,
+    /// The document the modules were compiled from: the project's own with its imported definitions in place
+    /// (`imports::Resolution::compose`). The project's own document when it imports nothing.
+    pub composed: Value,
 }
 
 impl Build {
@@ -58,6 +67,7 @@ impl Build {
         out.extend(self.actors.iter().flat_map(|a| a.diagnostics.clone()));
         out.extend(self.joins.iter().cloned());
         out.extend(self.vocabulary.iter().cloned());
+        out.extend(self.imports.diagnostics.iter().cloned());
         out
     }
 
@@ -66,7 +76,21 @@ impl Build {
     }
 }
 
+/// Compiles a document that stands alone. A project that imports packages is built from its folder
+/// ([`build_in`]): without the folder its imports cannot be read, and each one is reported.
 pub fn build(doc: &Value) -> Build {
+    build_in(None, doc)
+}
+
+/// Compiles the project in `dir` (the folder that holds `project.json`): its imports are resolved from there
+/// (`imports::resolve`), and every module is compiled from the document with the imported definitions in place.
+pub fn build_in(dir: Option<&Path>, local: &Value) -> Build {
+    let mut imports = imports::resolve(dir, local);
+    let composed = imports.compose(local);
+    let doc = &composed;
+    // A local definition of a name an imported package defines differently: reported at the definition by the
+    // vocabulary below, and kept here as a finding that names both sides.
+    imports.findings.extend(symbols::project_vocabulary_detailed(doc).2);
     let world = uses(doc, "world").then(|| world::compile(doc));
     let narrative = uses(doc, "narrative").then(|| narrative::compile(doc));
     let actors = uses(doc, "actors").then(|| actors::compile(doc));
@@ -113,6 +137,8 @@ pub fn build(doc: &Value) -> Build {
         vocabulary,
         unresolved,
         symbols: symbols::symbol_file(doc),
+        imports,
+        composed,
     }
 }
 
@@ -122,11 +148,20 @@ pub(crate) fn export_name(doc: &Value) -> String {
     if name.is_empty() { "project".to_string() } else { name }
 }
 
-/// Writes the package of each used module to `<dir>/dist`, with the project's one NEXUS symbol file. The
-/// narrative is written as the readable content pack (`.cngpack.json`, the baseline) and as `.cngb` (the extra).
-/// Fails if the project has errors or unresolved required references (AA-004).
+/// Writes the locked package set of the project in `dir` to `<dir>/dist`: the package of each used module, the
+/// project's one NEXUS symbol file (what it owns and, pinned, what it imports), its manifest and the lock of its
+/// dependencies (NEXUS 15). The narrative is written as the readable content pack (`.cngpack.json`, the baseline)
+/// and as `.cngb` (the extra). Fails, with nothing written, if the project has errors or unresolved required
+/// references (AA-004), a problem in its imports among them. A project that imports is pinned to what it built
+/// against: the first export writes the lock beside the document, and later builds are held to it (AA-027).
 pub fn export(dir: &Path, doc: &Value) -> Result<Vec<PathBuf>, String> {
-    write_export(&build(doc), doc, &dir.join("dist"))
+    let b = build_in(Some(dir), doc);
+    let files = write_export(&b, doc, &dir.join("dist"))?;
+    let lock = dir.join(imports::LOCK_FILE);
+    if !list(doc, "imports").is_empty() && !lock.exists() {
+        write_atomic(&lock, &pretty(&b.imports.lock(&symbols::project_owner_version(doc).0)))?;
+    }
+    Ok(files)
 }
 
 /// Writes what `export` writes, into `dist`, from a build already made (a living run exports into a temporary
@@ -145,36 +180,31 @@ pub fn write_export(b: &Build, doc: &Value, dist: &Path) -> Result<Vec<PathBuf>,
             first.at
         ));
     }
+    // Everything is made before anything is written: the definition files, then the manifest that pins them.
+    let documents = imports::export_documents(b, doc)?;
+    let manifest = imports::manifest(b, doc)?;
     std::fs::create_dir_all(dist).map_err(|e| format!("{}: {e}", dist.display()))?;
     let name = export_name(doc);
     let mut files = Vec::new();
-    if let Some(w) = &b.world {
-        let package = w.package.as_ref().ok_or("the world did not compile")?;
-        let pack = dist.join(format!("{name}.edictpack.json"));
-        write_atomic(&pack, &pretty(&package.to_value()))?;
-        files.push(pack);
+    for (file, value) in &documents {
+        let path = dist.join(file);
+        write_atomic(&path, &pretty(value))?;
+        files.push(path);
+        // The readable content pack is the baseline (SCRIBE §17): OMEN loads it alone, and so can a host. The binary
+        // package stays as the extra, written beside it.
+        if file.ends_with(".cngpack.json") {
+            let package = b.narrative.as_ref().and_then(|n| n.package.as_ref()).ok_or("the narrative did not compile")?;
+            let bin = dist.join(format!("{name}.cngb"));
+            std::fs::write(&bin, package.encode_binary()).map_err(|e| format!("{}: {e}", bin.display()))?;
+            files.push(bin);
+        }
     }
-    let symbols_path = dist.join(format!("{name}.symbols.json"));
-    write_atomic(&symbols_path, &pretty(&b.symbols))?;
-    files.push(symbols_path);
-    if let Some((readable, _)) = bundle::readable_narrative(&b) {
-        // The readable content pack is the baseline (SCRIBE §17): OMEN loads it alone, and so can a host.
-        let pack = dist.join(format!("{name}.cngpack.json"));
-        write_atomic(&pack, &pretty(&readable))?;
-        files.push(pack);
-        // The binary package stays as the extra.
-        let package = b.narrative.as_ref().and_then(|n| n.package.as_ref()).ok_or("the narrative did not compile")?;
-        let bin = dist.join(format!("{name}.cngb"));
-        std::fs::write(&bin, package.encode_binary()).map_err(|e| format!("{}: {e}", bin.display()))?;
-        files.push(bin);
-    }
-    if let Some(a) = &b.actors {
-        let package = a.package.as_ref().ok_or("the actors did not compile")?;
-        let pack = dist.join(format!("{name}.animuspack.json"));
-        write_atomic(&pack, &pretty(&package.to_value()))?;
-        let bindings = dist.join(format!("{name}.actorbindings.json"));
-        write_atomic(&bindings, &pretty(&actors::bindings(doc)))?;
-        files.extend([pack, bindings]);
-    }
+    // The manifest and the lock of the dependencies make the folder a locked package set (NEXUS 15): NEXUS alone
+    // resolves it and holds every definition file to its hash, and another project imports it as it stands.
+    let manifest_path = dist.join(imports::MANIFEST_FILE);
+    write_atomic(&manifest_path, &pretty(&manifest.to_value()))?;
+    let lock_path = dist.join(imports::LOCK_FILE);
+    write_atomic(&lock_path, &pretty(&b.imports.lock(&manifest.pack_id)))?;
+    files.extend([manifest_path, lock_path]);
     Ok(files)
 }

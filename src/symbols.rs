@@ -71,7 +71,7 @@ fn normalize_field_list(items: &[Value]) -> Value {
     )
 }
 
-fn project_owner_version(doc: &Value) -> (String, String) {
+pub(crate) fn project_owner_version(doc: &Value) -> (String, String) {
     let proj = doc.get("project").unwrap_or(&Value::Null);
     let owner = text(proj, "id");
     let version = text(proj, "version");
@@ -81,25 +81,50 @@ fn project_owner_version(doc: &Value) -> (String, String) {
     )
 }
 
-/// Builds the project's own `nexus::Vocabulary` from every symbol-owning section of `doc`,
-/// covering all twelve authoring kinds plus `observer_policy` and `transition`.
+/// Builds the project's `nexus::Vocabulary` from every symbol-owning section of `doc`, covering all twelve
+/// authoring kinds plus `observer_policy` and `transition`: the definitions the project owns and, each under its own
+/// owner, version and hash, the definitions it imports (`crate::imports`; `doc` is then the composed document).
 pub fn project_vocabulary(doc: &Value) -> (Vocabulary, Vec<Diagnostic>) {
+    let (vocab, diags, _) = project_vocabulary_detailed(doc);
+    (vocab, diags)
+}
+
+/// As [`project_vocabulary`], with a finding for each local definition NEXUS's vocabulary refused because an
+/// imported package defines that name differently: both owners, versions and hashes (the diagnostic at the
+/// definition says the same in words). The imported definition stays.
+pub(crate) fn project_vocabulary_detailed(doc: &Value) -> (Vocabulary, Vec<Diagnostic>, Vec<Value>) {
     let (owner, version) = project_owner_version(doc);
     let mut vocab = Vocabulary::new();
+    // The imported symbol files first, as they were merged when the imports were resolved (a file that did not
+    // load then is not among them). A section entry placed from one of them is that symbol already.
+    for file in crate::imports::resolved_files(doc) {
+        let _ = vocab.add_file(file);
+    }
+    let imported = crate::imports::resolved_entries(doc);
     // An action name two of the action sections use: an error at both places, and the later definition stays out
     // of the file, said (`action_clashes`).
     let (mut diags, clashing) = action_clashes(doc);
+    let mut conflicts = Vec::new();
 
     let mut defined_attrs = BTreeSet::new();
     let mut add = |kind: SymbolKind, id: &str, label: &str, def: Value, path: String| {
-        if id.is_empty() {
+        if id.is_empty() || imported.contains(&path) {
             return;
         }
         match Symbol::new(kind, id, &owner, &version, def) {
             Ok(sym) => {
                 let sym = if label.is_empty() { sym } else { sym.with_label(label) };
                 if let Err(e) = vocab.define(sym) {
-                    diags.push(Diagnostic { severity: Severity::Error, source: "vocabulary", path, message: e.message });
+                    // Another package owns the name with another definition: both are named, and nothing is replaced.
+                    let foreign = e.details.get("known_owner").and_then(Value::as_str).is_some_and(|o| o != owner);
+                    let message = if foreign {
+                        let (finding, message) = crate::imports::definition_conflict(&e, &path);
+                        conflicts.push(finding);
+                        message
+                    } else {
+                        e.message
+                    };
+                    diags.push(Diagnostic { severity: Severity::Error, source: "vocabulary", path, message });
                 }
             }
             Err(e) => {
@@ -115,6 +140,10 @@ pub fn project_vocabulary(doc: &Value) -> (Vocabulary, Vec<Diagnostic>) {
         let id = text(et, "id");
         let def = without(et, &["id", "label", "note", "attributes"]);
         add(SymbolKind::EntityType, id, text(et, "label"), def, format!("entity_types/{id}"));
+        // An imported entity type's attributes are imported symbols already.
+        if imported.contains(&format!("entity_types/{id}")) {
+            continue;
+        }
         for a in list(et, "attributes") {
             let (key, label, ty, unit) = match a {
                 Value::Str(k) => (k.as_str(), "", None, None),
@@ -366,7 +395,7 @@ pub fn project_vocabulary(doc: &Value) -> (Vocabulary, Vec<Diagnostic>) {
         add(SymbolKind::Transition, id, text(tr, "label"), def, format!("transitions/{id}"));
     }
 
-    (vocab, diags)
+    (vocab, diags, conflicts)
 }
 
 /// The three sections that each define action symbols, and what a definition in each is called.
@@ -473,7 +502,9 @@ fn placeholder_meaning(token: &str) -> String {
 
 /// The project's symbol file in NEXUS's `blackaxiom.symbols` format (v2), with the project's identity map beside
 /// the symbols: `bindings`, agent id -> world entity id (`crate::actors::identity_map`). NEXUS's reader takes no
-/// notice of it and loads the file whole as before; a host reads it as data.
+/// notice of it and loads the file whole as before; a host reads it as data. The file holds what the project owns
+/// and, pinned under its owner, version and hash, what it imports (`doc` is then the composed document), so whoever
+/// loads the export needs no other symbol file.
 pub fn symbol_file(doc: &Value) -> Value {
     let (owner, version) = project_owner_version(doc);
     let (vocab, _) = project_vocabulary(doc);
@@ -662,14 +693,25 @@ pub fn index(doc: &Value) -> Value {
     let mut uses = world_uses(doc);
     uses.extend(narrative_uses(doc));
     uses.extend(actor_uses(doc));
+    let (project, _) = project_owner_version(doc);
+    let symbol_kind = |kind: &str| match kind {
+        "entity_type" => SymbolKind::EntityType,
+        "resource" => SymbolKind::Resource,
+        "event_type" => SymbolKind::Event,
+        _ => SymbolKind::Relationship,
+    };
     let mut defined = Vec::new();
     for (section, kind) in KINDS {
         for def in list(doc, section) {
             let id = text(def, "id");
+            // Who owns the definition, and whether it is the project's own or an imported one (AA-021, AA-022).
+            let owner = vocab.get(symbol_kind(kind), id).map_or(project.as_str(), |s| s.owner.as_str());
             defined.push(Value::map([
                 ("id", id.into()),
                 ("kind", kind.into()),
                 ("label", text(def, "label").into()),
+                ("owner", owner.into()),
+                ("imported", (owner != project).into()),
                 ("used_by", Value::List(uses.iter().filter(|u| u.kind == kind && u.id == id).map(use_value).collect())),
             ]));
         }

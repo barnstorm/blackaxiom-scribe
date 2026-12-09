@@ -40,6 +40,42 @@ actor's action out without blackaxiom-link's frozen template and bindings file: 
 `$actor` / `$account` reference it uses; and the file's `bindings` is the identity map, agent id -> world entity id, for
 every actor that stands for a world entity (`tests/export_bindings.rs`).
 
+**Imports, the manifest and the lock.** A project can use the shared definitions of other packages without owning
+them (`src/imports.rs`; NEXUS 15; guidance AA-011, AA-022, AA-027). It names them in `imports`:
+
+```json
+"imports": [{"package": "shared:base", "version": "1.0.0", "path": "packages/base"}]
+```
+
+- `package` is the package's id, `version` the exact version the project requires, and `path` the folder inside the
+  project that holds the package's export (what `scribe export` wrote for it). The path is relative, with `/`
+  separators, and does not leave the project.
+- NEXUS decides everything about the set: `ContentRegistry` resolves it (a missing dependency, another version and a
+  cycle are refused) and gives the lock hash, holds each folder to the definition hashes its manifest pins, and
+  `Vocabulary::add_file` merges each symbol file whole or not at all. SCRIBE reads the folders and reports each
+  refusal with both sides named (`MISSING_PACKAGE`, `MISSING_DEPENDENCY`, `INCOMPATIBLE_VERSION`,
+  `CONFLICTING_PACKAGE`, `CONFLICTING_DEFINITION`, `CONTENT_MISMATCH`, `LOCK_MISMATCH`): as diagnostics at
+  `imports/<package>` or at the local definition, and as data in the build's `imports.findings` and the studio's
+  state. Nothing is replaced, and nothing is exported while one stands.
+- Namespace, compatibility and conflict: a definition's identity is its kind and its qualified name, and its owner is
+  the package that defines it; a dependency is compatible when it is the exact version required and its content is
+  the content pinned; one name has one definition, so a second definition under a known name is a conflict whoever
+  offers it.
+- What an import brings is its package's shared vocabulary. An imported definition of what exists (an entity type and
+  its attributes, a resource, a unit, a relationship kind, an event type, a predicate, a capability and the other
+  kinds) keeps its owner, version and hash, is listed as imported, and is compiled by the engines as a local one is:
+  a project can hold an imported resource or instantiate an imported entity type. An imported action is a signature:
+  what carries it out stays in its owner's packages. Rules, graphs and actors are not imported.
+- `scribe export` writes a locked package set: the packages, one symbol file (what the project owns and, pinned,
+  what it imports), `blackaxiom.manifest.json` (a `nexus::ContentManifest`: id, version, the imports as pinned
+  dependencies, the hash of every definition file, a section per engine) and `blackaxiom.lock.json` (the manifests
+  of its dependencies in resolved order, under NEXUS's lock hash). `scribe bundle` carries the same manifest and
+  lock. Another project imports the folder as it stands; NEXUS alone validates it; each engine loads its package
+  without SCRIBE (`tests/imports.rs`).
+- The first export of a project that imports writes `blackaxiom.lock.json` beside `project.json`, and every later
+  build is held to it: a dependency that changed is reported with the locked and the found version and hash.
+  `scribe lock <dir>` (the studio's `POST /api/lock`) accepts the change and lists it.
+
 The design rules this studio follows are in [AUTHORING_GUIDANCE.md](AUTHORING_GUIDANCE.md). How the packages divide the work: [BlackAxiom architecture](https://github.com/barnstorm/blackaxiom-nexus/blob/main/ARCHITECTURE.md).
 
 ## Run
@@ -55,7 +91,8 @@ cargo run --bin scribe -- studio my-project --template blank
 cargo run --bin scribe -- new my-project --template stock
 cargo run --bin scribe -- validate my-project
 cargo run --bin scribe -- run my-project                   # world scenarios, living runs, calibrations, narrative trials, actors runs
-cargo run --bin scribe -- export my-project                # dist\<name>.edictpack.json, .symbols.json, .cngb, .animuspack.json
+cargo run --bin scribe -- export my-project                # dist\<name>.edictpack.json, .symbols.json, .cngpack.json, .cngb, .animuspack.json, blackaxiom.manifest.json, blackaxiom.lock.json
+cargo run --bin scribe -- lock my-project                  # pin the project to its imports as they resolve now
 cargo run --bin scribe -- bundle my-project out.json      # one runnable bundle of data (world, actors, narrative, promotions) for a host: NEXUS's format and hash
 ```
 
@@ -120,6 +157,7 @@ Tests: `tests/alife_runs.rs`.
 These are gaps in authoring, not in the engines. Something with no form here may still be specified and run by its engine; check the engine before concluding it is missing.
 
 - Actors: inference rules are the actors view's `inference_rules` section (ANIMUS spec 8: premises, output, confidence factor), persistent activities its `activities` section and recurring routines its `routines` section (addendum A4.1, A4.4: a routine names an archetype or an actor and the activity it repeats; the kernel registers one routine per actor named), each entry that does not load reported at its place; an actor's groups and sensor rules are edited as JSON; world events do not yet reach actors as observations (a run tells them facts, and confirms an action's expected result when it succeeds); actor actions do not yet feed narrative trials.
-- World: forms for society commands (places, individuals and institutions are editable as JSON), declarative actions, importing symbols from another project.
+- World: forms for society commands (places, individuals and institutions are editable as JSON), declarative actions.
+- Imports: the `imports` list is edited in `project.json` (the studio's state lists what resolved and every finding, and an imported definition is marked in the Shared symbols index, but the page has no form for the list); a version requirement is one exact version; an imported action is a signature only.
 - Living runs: steps, the stand-in host's policy and expectations are JSON fields inside the run's form.
 - Narrative: constraints and outcome groups are kept and compiled but have no form; trials have no pass/fail expectations.
