@@ -28,10 +28,36 @@
 //! tick from 'from' (a tick; by default the first stepped tick) has one of 'event_types', unless it has one of
 //! 'unless'. Its report names the ticks it read ('ticks') and those without ('ticks_without').
 //!
-//! A failed expectation names its evidence: a failed 'intent_count' or 'outcome_count' result carries 'evidence'
-//! beside 'observed', the ticks it counted at, and each intent it counted with its actor, the tick it is reported
-//! at and the world events that carry it: those whose correlation is the intent, or a command the stand-in host
-//! submitted for it. A passing expectation's result is as it was.
+//! What the world holds at the end of the run, read through the contract ('Session::query'): 'attribute' ('entity',
+//! 'key'), 'fact' ('subject', 'predicate') and 'balance' ('entity' or 'account', 'resource'); each 'equals' a value
+//! or is 'absent', and a balance may state 'min' and 'max' instead.
+//! What the actors decided: 'goal' (the goal 'actor' pursues 'equals' a goal, or is 'absent'), 'plan' (the plan
+//! 'actor' holds is for 'goal' and has 'steps', or is 'absent'), 'decision_count' (entries of the agency's own
+//! journal of type 'decision', such as goal.selected or plan.rejected, for 'actor', 'about' a goal or an action,
+//! with 'reason'), and 'intent_count' with 'goal' (the goal the intent's basis names).
+//! What was confirmed: 'outcome_count' with 'ok' true for a success and 'ok' false (and the world's 'code') for a
+//! rejection.
+//! The state of the conditional developments, read from the narrative through the contract: 'development'
+//! (instances of 'graph' with 'status' and terminal 'outcome'), 'occurrence_count' ('graph', 'node', 'status' such
+//! as active or resolved, 'outcome'), 'obligation_count' ('graph', 'obligation', 'status', 'disposition') and
+//! 'disclosure_count' ('graph', 'audience', 'content', 'acknowledged').
+//!
+//! A failed expectation says why, under 'failure': the 'component' whose state it reads (world, agency, narrative,
+//! host), the 'condition' in words, what was 'expected' and what was 'observed', the 'frontier' it was read at, and
+//! a 'trace' of causal references, each naming a 'tick', the actor's 'intent', the 'world_event' and the narrative's
+//! 'occurrence' (null where the reference has none). A world event names the intent whose correlation it carries
+//! (or a command the stand-in host submitted for it) and the occurrence whose request the world answered with it. A
+//! reference to an entry of the agency's or the narrative's own journal names it under 'journal'. A failed
+//! 'intent_count' or 'outcome_count' result also carries 'evidence' beside 'observed': the ticks it counted at, and
+//! each intent it counted with its actor, the tick it is reported at and the world events that carry it. A passing
+//! expectation's result is as it was.
+//!
+//! Every report carries a 'manifest' of what ran: the project, its version and the run, the 'seed', the
+//! 'package_hashes' (each exported file's hash, as the export's manifest lists them), the 'content_hash', the
+//! 'lock_hash' of the imports, the 'export_hash' the session opened, and the 'runtime_versions' of the engines in
+//! the session, of NEXUS and of SCRIBE. It also carries the 'decisions' (the agency's journal) and the 'narrative'
+//! (each instance with its occurrences, obligations and disclosures), so every reference a failure makes resolves
+//! in the report.
 //!
 //! Each tick:
 //! 1. The run's steps for that tick are submitted to the world.
@@ -39,8 +65,8 @@
 //!    and ticks, and the actors are shown what happened.
 //! 3. The host's intents and requests are answered by policy.
 //!
-//! The report lists each tick's events, intents (with their basis), outcomes and narrative requests, then each
-//! expectation with pass or fail.
+//! The report lists each tick's events (with the world's id of each), intents (with their basis), outcomes and
+//! narrative requests, then each expectation with pass or fail.
 
 use crate::workspace::{list, text, uses};
 use crate::Build;
@@ -48,7 +74,7 @@ use blackaxiom_host::{Session, DEFAULT_BUDGET, HOST_ISSUER};
 use edict::rules::Expr;
 use nexus::json;
 use nexus::{ErrorCode, NexusError, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn count_ok(e: &Value, n: i64) -> bool {
@@ -179,7 +205,242 @@ pub fn run_seeded(build: &Build, doc: &Value, spec: &Value, seed: Option<u64>) -
     crate::write_export(build, doc, &dir)?;
     let export = Export(dir);
     let folder = export.0.to_str().ok_or("the temporary export folder is not a valid path")?;
-    run_session(doc, spec, folder, &world_id, graphs, seed, until)
+    // What ran, for the report: the hashes the export's own manifest and lock carry (SCRIBE 20, 25).
+    let content = crate::imports::manifest(build, doc)?;
+    let lock = build.imports.lock(&content.pack_id);
+    let project = doc.get("project").cloned().unwrap_or(Value::Null);
+    let packages = Value::map([
+        ("project", text(&project, "id").into()),
+        ("version", text(&project, "version").into()),
+        ("run", text(spec, "id").into()),
+        ("seed", (seed as i64).into()),
+        ("package_hashes", Value::Map(content.definitions.iter().map(|(file, hash)| (file.clone(), hash.as_str().into())).collect())),
+        ("content_hash", content.content_hash.as_str().into()),
+        ("lock_hash", lock.get("lockfile_hash").cloned().unwrap_or(Value::Null)),
+    ]);
+    run_session(doc, spec, folder, &world_id, graphs, seed, until, packages)
+}
+
+/// The bounds a counting expectation states, as data and in words.
+fn bounds(e: &Value) -> (Value, String) {
+    let (min, max) = (e.get("min").and_then(Value::as_int), e.get("max").and_then(Value::as_int));
+    let words = match (min, max) {
+        (Some(a), Some(b)) if a == b => format!("exactly {a}"),
+        (Some(a), Some(b)) => format!("between {a} and {b}"),
+        (Some(a), None) => format!("at least {a}"),
+        (None, Some(b)) => format!("at most {b}"),
+        (None, None) => "any number".to_string(),
+    };
+    let mut m = BTreeMap::new();
+    if let Some(a) = min {
+        m.insert("min".to_string(), a.into());
+    }
+    if let Some(b) = max {
+        m.insert("max".to_string(), b.into());
+    }
+    (Value::Map(m), words)
+}
+
+/// The filters an expectation states among `keys`, in words: " with action action:seize, ok true".
+fn with(e: &Value, keys: &[&str]) -> String {
+    let said: Vec<String> = keys.iter().filter_map(|k| e.get(k).map(|v| format!("{k} {}", v.as_str().map_or_else(|| json::encode(v), str::to_string)))).collect();
+    if said.is_empty() {
+        String::new()
+    } else {
+        format!(" with {}", said.join(", "))
+    }
+}
+
+/// What an expectation about one value wants of it, as data and in words: that it equals a value, is absent, or is
+/// there at all.
+fn wanted(e: &Value) -> (Value, String) {
+    if e.get("absent") == Some(&Value::Bool(true)) {
+        return (Value::map([("absent", true.into())]), "is absent".into());
+    }
+    match e.get("equals") {
+        Some(v) => (v.clone(), format!("equals {}", json::encode(v))),
+        None => (Value::map([("present", true.into())]), "is present".into()),
+    }
+}
+
+/// Whether the value an expectation reads is as it wants: absent, equal to `equals`, or there at all.
+fn holds(e: &Value, held: Option<&Value>) -> bool {
+    match (e.get("absent") == Some(&Value::Bool(true)), held) {
+        (true, h) => h.is_none(),
+        (false, Some(v)) => e.get("equals").map_or(true, |w| w == v),
+        (false, None) => false,
+    }
+}
+
+/// A slot's whole journal, read through the contract as a host reads it; empty when the session has no such slot.
+fn journal(s: &Session, slot: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut after = 0;
+    while let Ok(page) = s.provider_events(slot, after, 4096) {
+        let events = list(&page, "events");
+        let next = page.get("next_cursor").and_then(Value::as_int).unwrap_or(0).max(0) as u64;
+        out.extend(events.iter().cloned());
+        if events.is_empty() || next <= after {
+            break;
+        }
+        after = next;
+    }
+    out
+}
+
+/// The state of the conditional developments as the narrative holds it, read through the contract: each instance
+/// with its occurrences, obligations and disclosures, in the report's terms; and which occurrence made each request.
+fn developments(s: &Session) -> (Vec<Value>, BTreeMap<String, String>) {
+    let state = s.query("narrative", &Value::map([])).ok().and_then(|p| list(&p, "items").first().cloned()).unwrap_or(Value::Null);
+    let made_by: BTreeMap<String, String> = state.get("outbox").and_then(Value::as_map).into_iter().flatten().map(|(id, r)| (id.clone(), text(r, "occurrence_id").to_string())).collect();
+    let field = |v: &Value, k: &str| v.get(k).cloned().unwrap_or(Value::Null);
+    let instances = state
+        .get("instances")
+        .and_then(Value::as_map)
+        .into_iter()
+        .flatten()
+        .map(|(id, i)| {
+            let occurrences = list(i, "occurrences")
+                .iter()
+                .map(|o| Value::map([("id", field(o, "id")), ("node", field(o, "node_id")), ("status", field(o, "status")), ("outcome", field(o, "outcome")), ("tick", field(o, "selected_tick")), ("requests", field(o, "request_ids"))]))
+                .collect();
+            let obligations = list(i, "obligations")
+                .iter()
+                .map(|o| {
+                    Value::map([
+                        ("id", field(o, "id")),
+                        ("obligation", field(o, "definition_id")),
+                        ("status", field(o, "status")),
+                        ("disposition", field(o, "disposition")),
+                        ("opened_by", field(o, "opening_occurrence_id")),
+                        ("tick", field(o, "created_tick")),
+                        ("deadline_tick", field(o, "deadline_tick")),
+                    ])
+                })
+                .collect();
+            let disclosures = list(i, "disclosures")
+                .iter()
+                .map(|x| {
+                    Value::map([
+                        ("id", field(x, "id")),
+                        ("audience", field(x, "audience_id")),
+                        ("content", field(x, "content_ref")),
+                        ("request", field(x, "request_id")),
+                        ("occurrence", made_by.get(text(x, "request_id")).map_or(Value::Null, |o| o.as_str().into())),
+                        ("acknowledged", field(x, "acknowledged")),
+                        ("tick", field(x, "ack_tick")),
+                    ])
+                })
+                .collect();
+            Value::map([
+                ("instance", id.as_str().into()),
+                ("graph", field(i, "graph_id")),
+                ("status", field(i, "status")),
+                ("outcome", field(i, "terminal_outcome")),
+                ("occurrences", Value::List(occurrences)),
+                ("obligations", Value::List(obligations)),
+                ("disclosures", Value::List(disclosures)),
+            ])
+        })
+        .collect();
+    (instances, made_by)
+}
+
+/// One causal reference of a failed expectation: the tick, the actor's intent, the world's event and the
+/// narrative's occurrence, null where the reference has none.
+fn reference(tick: i64, intent: Option<&str>, world_event: Option<&str>, occurrence: Option<&str>) -> Value {
+    let s = |x: Option<&str>| x.map_or(Value::Null, Value::from);
+    Value::map([("tick", tick.into()), ("intent", s(intent)), ("world_event", s(world_event)), ("occurrence", s(occurrence))])
+}
+
+/// A reference to an entry of the agency's or the narrative's own journal (`{tick, event, type}`).
+fn journal_reference(component: &str, entry: &Value, occurrence: Option<&str>) -> Value {
+    let mut row = reference(entry.get("tick").and_then(Value::as_int).unwrap_or(0), None, None, occurrence);
+    if let Value::Map(m) = &mut row {
+        m.insert("journal".into(), Value::map([("component", component.into()), ("event", entry.get("event").cloned().unwrap_or(Value::Null)), ("type", entry.get("type").cloned().unwrap_or(Value::Null))]));
+    }
+    row
+}
+
+/// What ties the three journals together, for the causal references of a failed expectation: a world event names
+/// the actor's intent whose correlation it carries (or a command the stand-in host submitted for that intent), and
+/// the narrative occurrence whose request the world answered with it.
+struct Causes<'a> {
+    events: &'a [nexus::Event],
+    /// The intents the agency knows.
+    intents: BTreeSet<String>,
+    /// The commands the stand-in host submitted for an intent.
+    host_commands: &'a BTreeMap<String, Vec<String>>,
+    /// The tick each intent is reported at.
+    intent_tick: BTreeMap<String, i64>,
+    /// The world operation each narrative request was routed as.
+    routed: &'a BTreeMap<String, String>,
+    /// The occurrence that made each narrative request.
+    made_by: &'a BTreeMap<String, String>,
+    last_tick: i64,
+}
+
+impl Causes<'_> {
+    fn intent_of(&self, x: &nexus::Event) -> Option<&str> {
+        let c = x.correlation_id.as_deref()?;
+        self.intents.get(c).map(String::as_str).or_else(|| self.host_commands.iter().find(|(_, cs)| cs.iter().any(|k| k == c)).map(|(i, _)| i.as_str()))
+    }
+
+    fn occurrence_of(&self, x: &nexus::Event) -> Option<&str> {
+        self.routed.get(x.correlation_id.as_deref()?).and_then(|request| self.made_by.get(request)).map(String::as_str)
+    }
+
+    fn event(&self, x: &nexus::Event) -> Value {
+        reference(x.tick, self.intent_of(x), Some(&x.event_id), self.occurrence_of(x))
+    }
+
+    fn events_where(&self, keep: impl Fn(&nexus::Event) -> bool) -> Vec<Value> {
+        self.events.iter().filter(|x| keep(x)).map(|x| self.event(x)).collect()
+    }
+
+    /// The world events that carry an intent; an intent no event carries (the world refused it) is named alone.
+    fn intent(&self, id: &str) -> Vec<Value> {
+        let rows = self.events_where(|x| self.intent_of(x) == Some(id));
+        if rows.is_empty() {
+            vec![reference(self.intent_tick.get(id).copied().unwrap_or(self.last_tick), Some(id), None, None)]
+        } else {
+            rows
+        }
+    }
+
+    /// The world events an occurrence's requests caused; an occurrence that caused none is named alone, at the
+    /// tick it was selected.
+    fn occurrence(&self, id: &str, tick: i64) -> Vec<Value> {
+        let rows = self.events_where(|x| self.occurrence_of(x) == Some(id));
+        if rows.is_empty() {
+            vec![reference(tick, None, None, Some(id))]
+        } else {
+            rows
+        }
+    }
+
+    /// Whether a world event is about an entity or a record: it is among its subjects, or its payload names it.
+    fn about(x: &nexus::Event, id: &str) -> bool {
+        x.subject_ids.iter().any(|s| s == id) || ["entity", "id", "individual"].iter().any(|k| x.payload.get(k).and_then(Value::as_str) == Some(id))
+    }
+}
+
+/// The entities an expression names outright (`{"entity": "store:1"}`), for the references of a failed check.
+fn named_entities(expr: &Value, out: &mut BTreeSet<String>) {
+    match expr {
+        Value::Map(m) => {
+            for (k, v) in m {
+                match v {
+                    Value::Str(s) if k == "entity" => {
+                        out.insert(s.clone());
+                    }
+                    other => named_entities(other, out),
+                }
+            }
+        }
+        Value::List(l) => l.iter().for_each(|x| named_entities(x, out)),
+        _ => {}
+    }
 }
 
 /// One intent of the agency as the studio reports it: the actor's own action and parameters, with its basis.
@@ -196,7 +457,8 @@ fn intent_row(s: &Session, id: &str, route: &str, status: &str) -> Value {
     ])
 }
 
-fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: Vec<String>, seed: u64, until: i64) -> Result<Value, String> {
+#[allow(clippy::too_many_arguments)]
+fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: Vec<String>, seed: u64, until: i64, packages: Value) -> Result<Value, String> {
     let rules: Vec<Value> = list(doc, "promotions").to_vec();
     // What the stand-in host does as the game's host does: an actor's action reaches the world as its definition
     // says (performs), and who becomes an actor is answered from the project's declarations (the session's
@@ -221,6 +483,8 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
     let mut settled: BTreeMap<String, bool> = BTreeMap::new();
     // The commands the stand-in host submitted for an intent: the world's events for them carry the intent.
     let mut host_commands: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // The world operation each narrative request was routed as: the world's events for it carry that operation.
+    let mut routed: BTreeMap<String, String> = BTreeMap::new();
     let mut reloaded_at = Value::Null;
 
     let host = spec.get("host").cloned().unwrap_or(Value::Null);
@@ -272,6 +536,9 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
         }
         let first_event = s.edict_world().map_or(0, |w| w.events().len());
         let report = s.step_tick(tick, DEFAULT_BUDGET as usize).map_err(|e| e.message)?;
+        for r in list(&report, "routed_requests") {
+            routed.insert(text(r, "operation_id").to_string(), text(r, "request_id").to_string());
+        }
         // The studio is the host: it answers the actors' and the narrative's requests by the run's policy.
         let mut host_done = Vec::new();
         let identity: BTreeMap<String, String> = s.actors().as_list().unwrap_or(&[]).iter().map(|a| (text(a, "actor").to_string(), text(a, "entity").to_string())).collect();
@@ -361,6 +628,7 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
                 // The actor's intent that caused it, for explain().
                 let intent = e.get("correlation_id").filter(|c| c.as_str().map_or(false, |c| kernel.map_or(false, |k| k.intents.contains_key(c)))).cloned().unwrap_or(Value::Null);
                 Value::map([
+                    ("id", e.get("event_id").cloned().unwrap_or(Value::Null)),
                     ("type", e.get("type").cloned().unwrap_or(Value::Null)),
                     ("subject", e.get("subject_ids").and_then(Value::as_list).and_then(|l| l.first()).cloned().unwrap_or(Value::Null)),
                     ("payload", e.get("payload").cloned().unwrap_or(Value::Null)),
@@ -479,12 +747,85 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
     let kernel = s.animus_kernel();
     let (identity, assignments) = (s.actors(), kernel.map(animus::AnimusKernel::assignments_value).unwrap_or(Value::Null));
     let world = s.edict_world().ok_or("the session has no EDICT world: a living run reads the world's events, records and reports directly")?;
+    let field = |v: &Value, k: &str| v.get(k).cloned().unwrap_or(Value::Null);
+    // The agency's own record of what its actors chose and the narrative's own journal, read through the contract.
+    let decisions: Vec<Value> = journal(&s, "agency")
+        .iter()
+        .map(|e| {
+            Value::map([
+                ("tick", field(e, "tick")),
+                ("event", field(e, "event_id")),
+                ("type", field(e, "type")),
+                ("actor", field(e, "actor_id")),
+                ("about", field(e, "correlation_id")),
+                ("reason", e.get("payload").and_then(|p| p.get("reason")).cloned().unwrap_or(Value::Null)),
+            ])
+        })
+        .collect();
+    let narrative_journal: Vec<Value> = journal(&s, "narrative")
+        .iter()
+        .map(|e| {
+            Value::map([
+                ("tick", field(e, "tick")),
+                ("event", field(e, "event_id")),
+                ("type", field(e, "type")),
+                ("instance", e.get("subject_ids").and_then(Value::as_list).and_then(|l| l.first()).cloned().unwrap_or(Value::Null)),
+                ("occurrence", field(e, "correlation_id")),
+            ])
+        })
+        .collect();
+    // The developments as the narrative holds them, and the goal each actor pursues as the agency says.
+    let (instances, made_by) = developments(&s);
+    let goals: BTreeMap<String, Value> = s.query("agency", &Value::map([])).ok().map(|p| list(&p, "items").iter().map(|a| (text(a, "agent_id").to_string(), field(a, "current_goal"))).collect()).unwrap_or_default();
+    // One value of the world's authoritative state, asked through the contract as a host asks.
+    let ask = |q: nexus::SharedQuery| -> Option<Value> { s.query("world", &q.to_value()).ok().and_then(|p| list(&p, "items").first().and_then(|i| i.get("value")).cloned()) };
 
     // Expectations.
+    struct Verdict {
+        passed: bool,
+        observed: Value,
+        /// The component whose state the expectation reads.
+        component: &'static str,
+        condition: String,
+        expected: Value,
+        /// The causal references, used only if the expectation failed.
+        trace: Vec<Value>,
+    }
+    fn strings(v: &Value, out: &mut BTreeSet<String>) {
+        match v {
+            Value::Str(s) => {
+                out.insert(s.clone());
+            }
+            Value::List(l) => l.iter().for_each(|x| strings(x, out)),
+            Value::Map(m) => m.values().for_each(|x| strings(x, out)),
+            _ => {}
+        }
+    }
     let mut state = world.state().clone();
     let all_events = world.events();
-    // The tick each intent is reported at, for the evidence of a failed expectation.
-    let intent_tick: BTreeMap<&str, i64> = ticks.iter().flat_map(|t| list(t, "intents").iter().filter_map(|i| Some((text(i, "intent"), t.get("tick").and_then(Value::as_int)?)))).collect();
+    let causes = Causes {
+        events: all_events,
+        intents: kernel.map(|k| k.intents.keys().cloned().collect()).unwrap_or_default(),
+        host_commands: &host_commands,
+        // The tick each intent is reported at.
+        intent_tick: ticks.iter().flat_map(|t| list(t, "intents").iter().filter_map(|i| Some((text(i, "intent").to_string(), t.get("tick").and_then(Value::as_int)?)))).collect(),
+        routed: &routed,
+        made_by: &made_by,
+        last_tick: s.tick(),
+    };
+    let frontier = Value::map([("tick", s.tick().into()), ("world_events", (all_events.len() as i64).into())]);
+    let pay = |x: &nexus::Event, k: &str| -> Option<String> { x.payload.get(k).and_then(Value::as_str).map(str::to_string) };
+    // The references to whatever names one of these ids: a world event whose id it is.
+    let named_events = |values: &[&Value]| -> Vec<Value> {
+        let mut ids = BTreeSet::new();
+        values.iter().for_each(|v| strings(v, &mut ids));
+        causes.events_where(|x| ids.contains(&x.event_id))
+    };
+    let of_graph = |e: &Value| -> Vec<&Value> { instances.iter().filter(|i| text(e, "graph").is_empty() || text(i, "graph") == text(e, "graph")).collect() };
+    let occurrence_rows = |o: &Value| causes.occurrence(text(o, "id"), o.get("tick").and_then(Value::as_int).unwrap_or(causes.last_tick));
+    let occurrence_by_id = |id: &str| instances.iter().flat_map(|i| list(i, "occurrences").iter()).find(|o| text(o, "id") == id);
+    // The agency's journal entries for an actor of one family (goal. or plan.), as references.
+    let decision_rows = |actor: &str, family: &str| -> Vec<Value> { decisions.iter().filter(|d| text(d, "actor") == actor && text(d, "type").starts_with(family)).map(|d| journal_reference("agency", d, None)).collect() };
     // The evidence of a failed expectation about intents or outcomes: the ticks, each intent counted with its actor and
     // the tick it is reported at, and the world events that carry it: those whose correlation is the intent, or a
     // command the stand-in host submitted for it.
@@ -493,9 +834,8 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
             .iter()
             .map(|i| {
                 let id = text(i, "intent");
-                let carries = |x: &nexus::Event| x.correlation_id.as_deref() == Some(id) || host_commands.get(id).is_some_and(|cs| cs.iter().any(|c| x.correlation_id.as_deref() == Some(c.as_str())));
-                let events: Vec<Value> = all_events.iter().filter(|x| carries(x)).map(|x| x.event_id.as_str().into()).collect();
-                Value::map([("intent", id.into()), ("actor", i.get("actor").cloned().unwrap_or(Value::Null)), ("tick", intent_tick.get(id).map_or(Value::Null, |t| (*t).into())), ("events", Value::List(events))])
+                let events: Vec<Value> = all_events.iter().filter(|x| causes.intent_of(x) == Some(id)).map(|x| x.event_id.as_str().into()).collect();
+                Value::map([("intent", id.into()), ("actor", i.get("actor").cloned().unwrap_or(Value::Null)), ("tick", causes.intent_tick.get(id).map_or(Value::Null, |t| (*t).into())), ("events", Value::List(events))])
             })
             .collect();
         let mut at: Vec<i64> = intents.iter().filter_map(|i| i.get("tick").and_then(Value::as_int)).collect();
@@ -507,25 +847,32 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
     for e in list(spec, "expect") {
         // What the expectation counted, when it counts intents or outcomes: the evidence if it fails.
         let mut counted: Option<Vec<&Value>> = None;
-        let (passed, observed) = match text(e, "kind") {
+        let (count, count_words) = bounds(e);
+        let verdict = match text(e, "kind") {
             "event_count" => {
                 // One event type, or several in event_types counted together.
                 let types: Vec<&str> = match e.get("event_types").and_then(Value::as_list) {
                     Some(l) => l.iter().filter_map(Value::as_str).collect(),
                     None => vec![text(e, "event_type")],
                 };
-                let n = all_events.iter().filter(|x| types.contains(&x.event_type.as_str())).count() as i64;
-                (count_ok(e, n), Value::from(n))
+                let hits: Vec<&nexus::Event> = all_events.iter().filter(|x| types.contains(&x.event_type.as_str())).collect();
+                let n = hits.len() as i64;
+                Verdict { passed: count_ok(e, n), observed: n.into(), component: "world", condition: format!("count of events of type {} is {count_words}", types.join(" or ")), expected: count, trace: hits.iter().map(|x| causes.event(x)).collect() }
             }
             "intent_count" => {
-                let hits: Vec<&Value> = intent_log
+                // The intents for the action, the actor and the goal named; among them, those with the status and
+                // the route.
+                let named: Vec<&Value> = intent_log
                     .iter()
-                    .filter(|i| (text(e, "action").is_empty() || text(i, "action") == text(e, "action")) && (text(e, "status").is_empty() || text(i, "status") == text(e, "status")))
-                    .filter(|i| (text(e, "actor").is_empty() || text(i, "actor") == text(e, "actor")) && (text(e, "route").is_empty() || text(i, "route") == text(e, "route")))
+                    .filter(|i| (text(e, "action").is_empty() || text(i, "action") == text(e, "action")) && (text(e, "actor").is_empty() || text(i, "actor") == text(e, "actor")))
+                    .filter(|i| text(e, "goal").is_empty() || i.get("basis").map(|b| text(b, "goal")) == Some(text(e, "goal")))
                     .collect();
+                let hits: Vec<&Value> = named.iter().copied().filter(|i| (text(e, "status").is_empty() || text(i, "status") == text(e, "status")) && (text(e, "route").is_empty() || text(i, "route") == text(e, "route"))).collect();
                 let n = hits.len() as i64;
+                // What it counted; when it counted nothing, the intents there were for that action, actor and goal.
+                let trace = (if hits.is_empty() { &named } else { &hits }).iter().flat_map(|i| causes.intent(text(i, "intent"))).collect();
                 counted = Some(hits);
-                (count_ok(e, n), Value::from(n))
+                Verdict { passed: count_ok(e, n), observed: n.into(), component: "agency", condition: format!("count of intents{} is {count_words}", with(e, &["action", "actor", "goal", "status", "route"])), expected: count, trace }
             }
             "each_tick" => {
                 // Every stepped tick from 'from' (by default the first stepped tick) has one of event_types, unless
@@ -544,7 +891,15 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
                     .map(|t| t.get("tick").cloned().unwrap_or(Value::Null))
                     .collect();
                 let read: Vec<Value> = read.iter().map(|t| t.get("tick").cloned().unwrap_or(Value::Null)).collect();
-                (missing.is_empty(), Value::map([("ticks", Value::List(read)), ("ticks_without", Value::List(missing))]))
+                let condition = format!(
+                    "every tick{} has an event of type {}{}",
+                    from.map_or(String::new(), |f| format!(" from {f}")),
+                    types.join(" or "),
+                    if unless.is_empty() { String::new() } else { format!(", unless it has {}", unless.join(" or ")) }
+                );
+                // The ticks without one.
+                let trace = missing.iter().filter_map(Value::as_int).map(|t| reference(t, None, None, None)).collect();
+                Verdict { passed: missing.is_empty(), observed: Value::map([("ticks", Value::List(read)), ("ticks_without", Value::List(missing))]), component: "world", condition, expected: Value::map([("ticks_without", Value::List(vec![]))]), trace }
             }
             "basis_cites" => {
                 // Every intent for action (with status, if given) cites a belief with this predicate in its basis.
@@ -557,24 +912,39 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
                     list(&b, "action_beliefs").iter().any(|c| text(c, "belief").ends_with(&format!(".{}", text(e, "predicate"))))
                 };
                 let ok = !wanted.is_empty() && wanted.iter().all(|i| cites(i));
-                (ok, Value::map([("intents", Value::from(wanted.len() as i64)), ("citing", Value::from(wanted.iter().filter(|i| cites(i)).count() as i64))]))
+                let citing = wanted.iter().filter(|i| cites(i)).count() as i64;
+                Verdict {
+                    passed: ok,
+                    observed: Value::map([("intents", Value::from(wanted.len() as i64)), ("citing", Value::from(citing))]),
+                    component: "agency",
+                    condition: format!("every intent{} cites a belief about {}", with(e, &["action", "status"]), text(e, "predicate")),
+                    expected: Value::map([("intents", Value::map([("min", 1.into())])), ("citing", "every intent".into())]),
+                    // The intents that do not cite it.
+                    trace: wanted.iter().filter(|i| !cites(i)).flat_map(|i| causes.intent(text(i, "intent"))).collect(),
+                }
             }
             "condition_met" => {
                 // How many times the condition started holding during the run.
-                let n = all_events.iter().filter(|x| x.event_type == "world.condition_met" && x.payload.get("condition") == Some(&Value::from(text(e, "condition")))).count() as i64;
-                (count_ok(e, n), Value::from(n))
+                let hits: Vec<&nexus::Event> = all_events.iter().filter(|x| x.event_type == "world.condition_met" && x.payload.get("condition") == Some(&Value::from(text(e, "condition")))).collect();
+                let n = hits.len() as i64;
+                Verdict { passed: count_ok(e, n), observed: n.into(), component: "world", condition: format!("count of times condition {} started holding is {count_words}", text(e, "condition")), expected: count, trace: hits.iter().map(|x| causes.event(x)).collect() }
             }
             "belief" => {
                 // What an actor believes about fact (subject.predicate) at the end of the run.
-                let held = animus::content::split_fact(text(e, "fact"))
-                    .and_then(|(s, p)| kernel.and_then(|k| k.beliefs.get(text(e, "actor"))).and_then(|b| b.beliefs.get(&(s.to_string(), p.to_string()))))
-                    .map(|b| b.value.clone());
-                let ok = match (e.get("absent") == Some(&Value::Bool(true)), &held) {
-                    (true, h) => h.is_none(),
-                    (false, Some(v)) => e.get("equals").map_or(true, |w| w == v),
-                    (false, None) => false,
-                };
-                (ok, held.unwrap_or(Value::Null))
+                let split = animus::content::split_fact(text(e, "fact"));
+                let belief = split.and_then(|(s, p)| kernel.and_then(|k| k.beliefs.get(text(e, "actor"))).and_then(|b| b.beliefs.get(&(s.to_string(), p.to_string()))));
+                let held = belief.map(|b| b.value.clone());
+                let (expected, words) = wanted(e);
+                // What the belief was learned from: the world events its evidence names, else the world's changes of
+                // that attribute, else the tick the belief was last set.
+                let mut trace = belief.map(|b| named_events(&[&b.evidence])).unwrap_or_default();
+                if let (true, Some((subject, predicate))) = (trace.is_empty(), split) {
+                    trace = causes.events_where(|x| x.event_type == "entity.attribute_set" && pay(x, "entity").as_deref() == Some(subject) && pay(x, "key").as_deref() == Some(predicate));
+                }
+                if let (true, Some(b)) = (trace.is_empty(), belief) {
+                    trace.push(reference(b.updated_tick, None, None, None));
+                }
+                Verdict { passed: holds(e, held.as_ref()), observed: held.unwrap_or(Value::Null), component: "agency", condition: format!("belief of {} about {} {words}", text(e, "actor"), text(e, "fact")), expected, trace }
             }
             "actor_count" => {
                 // Actors bound to a world individual at the end of the run, optionally of one archetype.
@@ -583,11 +953,23 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
                     .filter(|a| text(e, "archetype").is_empty() || kernel.and_then(|k| k.agents.get(text(a, "actor"))).map_or(false, |r| r.archetype == text(e, "archetype")))
                     .filter(|a| text(e, "entity").is_empty() || text(a, "entity") == text(e, "entity"))
                     .count() as i64;
-                (count_ok(e, n), Value::from(n))
+                // The world events that made someone an actor during the run.
+                let made: Vec<String> = ticks.iter().flat_map(|t| list(t, "promoted").iter().map(|p| text(p, "event_id").to_string())).collect();
+                Verdict { passed: count_ok(e, n), observed: n.into(), component: "agency", condition: format!("count of actors{} is {count_words}", with(e, &["archetype", "entity"])), expected: count, trace: causes.events_where(|x| made.contains(&x.event_id)) }
             }
             "fidelity" => {
                 let f = fidelity(kernel, text(e, "actor"));
-                (f != Value::Null && matches(&f, e, &["profile", "executor", "claimed"]), f)
+                let keys = ["profile", "executor", "claimed"];
+                // The times the actor changed hands or profile, as the actor engine recorded them.
+                let trace = kernel.map(|k| k.event_log.iter().filter(|x| x.entity == text(e, "actor") && x.event_type == "fidelity.changed").map(|x| reference(x.tick, None, None, None)).collect()).unwrap_or_default();
+                Verdict {
+                    passed: f != Value::Null && matches(&f, e, &keys),
+                    observed: f,
+                    component: "agency",
+                    condition: format!("level of detail of {}{}", text(e, "actor"), with(e, &keys)),
+                    expected: Value::Map(keys.iter().filter_map(|k| e.get(k).map(|v| (k.to_string(), v.clone()))).collect()),
+                    trace,
+                }
             }
             "report_count" => {
                 // News worded by the world's report templates; with individual, only what that individual could tell.
@@ -596,44 +978,225 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
                     Some(i) => nexus::Observer::scoped(i, &[]),
                     None => nexus::Observer::unrestricted(HOST_ISSUER),
                 };
-                let n = edict::diagnostics::content_reports(world, 0, &observer).iter().map(edict::Report::to_value).filter(|r| text(e, "report").is_empty() || text(r, "template_id") == text(e, "report")).count() as i64;
-                (count_ok(e, n), Value::from(n))
+                let hits: Vec<Value> = edict::diagnostics::content_reports(world, 0, &observer).iter().map(edict::Report::to_value).filter(|r| text(e, "report").is_empty() || text(r, "template_id") == text(e, "report")).collect();
+                let n = hits.len() as i64;
+                Verdict { passed: count_ok(e, n), observed: n.into(), component: "world", condition: format!("count of reports{} is {count_words}", with(e, &["report", "individual"])), expected: count, trace: named_events(&hits.iter().collect::<Vec<_>>()) }
             }
             "assignment_count" => {
-                let n = assignments.as_list().unwrap_or(&[]).iter().filter(|a| matches(a, e, &["status", "recipient", "target", "issuer"])).count() as i64;
-                (count_ok(e, n), Value::from(n))
+                let keys = ["status", "recipient", "target", "issuer"];
+                let hits: Vec<&Value> = assignments.as_list().unwrap_or(&[]).iter().filter(|a| matches(a, e, &keys)).collect();
+                let n = hits.len() as i64;
+                Verdict { passed: count_ok(e, n), observed: n.into(), component: "agency", condition: format!("count of assignments{} is {count_words}", with(e, &keys)), expected: count, trace: named_events(&hits) }
             }
             "outcome_count" => {
-                let hits: Vec<&Value> = list(&telemetry, "records").iter().filter(|r| matches(r, e, &["action", "actor", "executor", "ok", "code"])).collect();
+                // The confirmed outcomes of the action, the actor and the executor named; among them, those that ended
+                // as stated (ok true: a success; ok false with the code: a rejection).
+                let records = list(&telemetry, "records");
+                let named: Vec<&Value> = records.iter().filter(|r| matches(r, e, &["action", "actor", "executor"])).collect();
+                let hits: Vec<&Value> = named.iter().copied().filter(|r| matches(r, e, &["ok", "code"])).collect();
                 let n = hits.len() as i64;
+                let trace = (if hits.is_empty() { &named } else { &hits }).iter().flat_map(|r| causes.intent(text(r, "intent"))).collect();
                 counted = Some(hits);
-                (count_ok(e, n), Value::from(n))
+                Verdict { passed: count_ok(e, n), observed: n.into(), component: "host", condition: format!("count of outcomes{} is {count_words}", with(e, &["action", "actor", "executor", "ok", "code"])), expected: count, trace }
             }
             "record_count" => {
                 // Records in one of the world's tables whose fields equal those in where.
                 let wanted = e.get("where").and_then(Value::as_map).cloned().unwrap_or_default();
-                let n = world.state().recs(text(e, "table")).filter(|(_, r)| wanted.iter().all(|(k, v)| r.get(k) == Some(v))).count() as i64;
-                (count_ok(e, n), Value::from(n))
+                let hits: Vec<&String> = world.state().recs(text(e, "table")).filter(|(_, r)| wanted.iter().all(|(k, v)| r.get(k) == Some(v))).map(|(id, _)| id).collect();
+                let n = hits.len() as i64;
+                let said: Vec<String> = wanted.iter().map(|(k, v)| format!("{k} {}", v.as_str().map_or_else(|| json::encode(v), str::to_string))).collect();
+                let condition = format!("count of records in {}{} is {count_words}", text(e, "table"), if said.is_empty() { String::new() } else { format!(" where {}", said.join(", ")) });
+                Verdict { passed: count_ok(e, n), observed: n.into(), component: "world", condition, expected: count, trace: causes.events_where(|x| hits.iter().any(|id| Causes::about(x, id))) }
             }
-            "check" => match Expr::parse(e.get("expr").unwrap_or(&Value::Null)) {
-                Err(err) => (false, Value::from(err.message.as_str())),
-                Ok(x) => match x.eval(&mut state, None) {
-                    Ok(v) => (v == Value::Bool(true), v),
+            "check" => {
+                let expr = e.get("expr").cloned().unwrap_or(Value::Null);
+                let (passed, observed) = match Expr::parse(&expr) {
                     Err(err) => (false, Value::from(err.message.as_str())),
-                },
-            },
-            other => (false, Value::from(format!("unknown expectation kind {other:?}").as_str())),
+                    Ok(x) => match x.eval(&mut state, None) {
+                        Ok(v) => (v == Value::Bool(true), v),
+                        Err(err) => (false, Value::from(err.message.as_str())),
+                    },
+                };
+                // The world's events about the entities the expression names.
+                let mut names = BTreeSet::new();
+                named_entities(&expr, &mut names);
+                Verdict { passed, observed, component: "world", condition: format!("check {} holds", json::encode(&expr)), expected: true.into(), trace: causes.events_where(|x| names.iter().any(|n| Causes::about(x, n))) }
+            }
+            "attribute" => {
+                // One attribute of an entity, as the world answers the shared query.
+                let (entity, key) = (text(e, "entity"), text(e, "key"));
+                let held = ask(nexus::SharedQuery::EntityAttr { entity_id: entity.into(), key: key.into() });
+                let (expected, words) = wanted(e);
+                // The world's events that made the entity and set that attribute.
+                let trace = causes.events_where(|x| {
+                    (x.event_type == "entity.attribute_set" && pay(x, "entity").as_deref() == Some(entity) && pay(x, "key").as_deref() == Some(key)) || (x.event_type == "entity.created" && pay(x, "id").as_deref() == Some(entity))
+                });
+                Verdict { passed: holds(e, held.as_ref()), observed: held.unwrap_or(Value::Null), component: "world", condition: format!("attribute {entity}.{key} {words}"), expected, trace }
+            }
+            "fact" => {
+                // The live value of a fact about a subject, as the world answers the shared query.
+                let (subject, predicate) = (text(e, "subject"), text(e, "predicate"));
+                let held = ask(nexus::SharedQuery::WorldFact { predicate: predicate.into(), subject: Some(subject.into()) });
+                let (expected, words) = wanted(e);
+                // The world's events about the fact records of that subject and predicate (corrections included).
+                let records: Vec<&String> = world.state().recs("facts").filter(|(_, f)| text(f, "subject") == subject && text(f, "predicate") == predicate).map(|(id, _)| id).collect();
+                Verdict { passed: holds(e, held.as_ref()), observed: held.unwrap_or(Value::Null), component: "world", condition: format!("fact {subject} {predicate} {words}"), expected, trace: causes.events_where(|x| records.iter().any(|id| Causes::about(x, id))) }
+            }
+            "balance" => {
+                // What an entity holds of a resource over its accounts (or one account holds), as the world keeps it.
+                let (who, resource) = (if text(e, "account").is_empty() { text(e, "entity") } else { text(e, "account") }, text(e, "resource"));
+                let accounts: Vec<&edict::state::Account> = world.state().accounts.values().filter(|a| a.id == who || a.owner == who).collect();
+                let n: i64 = accounts.iter().map(|a| a.balance(resource)).sum();
+                let (expected, words) = match e.get("equals") {
+                    Some(v) => (v.clone(), format!("equals {}", json::encode(v))),
+                    None => (count, format!("is {count_words}")),
+                };
+                // The world's movements of that resource into and out of those accounts.
+                let trace = causes.events_where(|x| x.event_type.starts_with("resource.") && pay(x, "resource").as_deref() == Some(resource) && ["from", "to", "account"].iter().any(|k| pay(x, k).map_or(false, |a| accounts.iter().any(|acc| acc.id == a))));
+                Verdict { passed: e.get("equals").map_or(true, |w| *w == Value::Int(n)) && count_ok(e, n), observed: n.into(), component: "world", condition: format!("balance of {resource} held by {who} {words}"), expected, trace }
+            }
+            "goal" => {
+                // The goal an actor pursues at the end of the run, as the agency answers its state query.
+                let actor = text(e, "actor");
+                let held = goals.get(actor).filter(|g| **g != Value::Null).cloned();
+                let (expected, words) = wanted(e);
+                Verdict { passed: holds(e, held.as_ref()), observed: held.unwrap_or(Value::Null), component: "agency", condition: format!("goal of {actor} {words}"), expected, trace: decision_rows(actor, "goal.") }
+            }
+            "plan" => {
+                // The plan an actor holds at the end of the run: the goal it is for and its steps.
+                let actor = text(e, "actor");
+                let plan = kernel.and_then(|k| k.plans.get(actor));
+                let absent = e.get("absent") == Some(&Value::Bool(true));
+                let steps_ok = |p: &animus::motivation::ActivePlan| e.get("steps").and_then(Value::as_list).map_or(true, |w| w.len() == p.steps.len() && w.iter().zip(&p.steps).all(|(a, b)| a.as_str() == Some(b.as_str())));
+                let passed = match plan {
+                    None => absent,
+                    Some(p) => !absent && (text(e, "goal").is_empty() || p.goal_id == text(e, "goal")) && steps_ok(p),
+                };
+                let observed = plan.map_or(Value::Null, |p| {
+                    Value::map([("goal", p.goal_id.as_str().into()), ("steps", Value::List(p.steps.iter().map(|x| x.as_str().into()).collect())), ("next_step", (p.next_step as i64).into()), ("valid", p.valid.into())])
+                });
+                let (expected, condition) = if absent {
+                    (Value::map([("absent", true.into())]), format!("plan of {actor} is absent"))
+                } else {
+                    (Value::Map(["goal", "steps"].iter().filter_map(|k| e.get(k).map(|v| (k.to_string(), v.clone()))).collect()), format!("plan of {actor}{}", with(e, &["goal", "steps"])))
+                };
+                Verdict { passed, observed, component: "agency", condition, expected, trace: decision_rows(actor, "plan.") }
+            }
+            "decision_count" => {
+                // Entries of the agency's own journal of what its actors chose: of one type (goal.selected,
+                // plan.generated, plan.rejected, ...), for an actor, about a goal or an action, with a reason.
+                let kind = text(e, "decision");
+                let of_actor: Vec<&Value> = decisions.iter().filter(|d| text(e, "actor").is_empty() || text(d, "actor") == text(e, "actor")).collect();
+                let hits: Vec<&Value> = of_actor.iter().copied().filter(|d| (kind.is_empty() || text(d, "type") == kind) && matches(d, e, &["about", "reason"])).collect();
+                let n = hits.len() as i64;
+                // What it counted; when it counted nothing, what the agency did record of that family for the actor.
+                let family = format!("{}.", kind.split('.').next().unwrap_or(""));
+                let shown: Vec<&Value> = if hits.is_empty() { of_actor.iter().copied().filter(|d| text(d, "type").starts_with(&family)).collect() } else { hits };
+                Verdict { passed: count_ok(e, n), observed: n.into(), component: "agency", condition: format!("count of decisions{} is {count_words}", with(e, &["decision", "actor", "about", "reason"])), expected: count, trace: shown.iter().map(|d| journal_reference("agency", d, None)).collect() }
+            }
+            "development" => {
+                // Instances of a graph, by status and terminal outcome, as the narrative holds them.
+                let mine = of_graph(e);
+                let n = mine.iter().filter(|i| matches(i, e, &["status", "outcome"])).count() as i64;
+                // What the graph's instances did: each occurrence with the world events its requests caused; for an
+                // instance without occurrences, the narrative's own journal entries about it.
+                let trace = mine
+                    .iter()
+                    .flat_map(|i| {
+                        let occurrences = list(i, "occurrences");
+                        if occurrences.is_empty() {
+                            narrative_journal.iter().filter(|j| text(j, "instance") == text(i, "instance")).map(|j| journal_reference("narrative", j, None)).collect::<Vec<_>>()
+                        } else {
+                            occurrences.iter().flat_map(|o| occurrence_rows(o)).collect()
+                        }
+                    })
+                    .collect();
+                let graph = if text(e, "graph").is_empty() { String::new() } else { format!(" of {}", text(e, "graph")) };
+                Verdict { passed: count_ok(e, n), observed: n.into(), component: "narrative", condition: format!("count of instances{graph}{} is {count_words}", with(e, &["status", "outcome"])), expected: count, trace }
+            }
+            "occurrence_count" => {
+                // Occurrences of a node, by status (selected, active, suspended, resolved, ...) and outcome.
+                let named: Vec<&Value> = of_graph(e).iter().flat_map(|i| list(i, "occurrences").iter()).filter(|o| matches(o, e, &["node"])).collect();
+                let hits: Vec<&Value> = named.iter().copied().filter(|o| matches(o, e, &["status", "outcome"])).collect();
+                let n = hits.len() as i64;
+                let trace = (if hits.is_empty() { &named } else { &hits }).iter().flat_map(|o| occurrence_rows(o)).collect();
+                Verdict { passed: count_ok(e, n), observed: n.into(), component: "narrative", condition: format!("count of occurrences{} is {count_words}", with(e, &["graph", "node", "status", "outcome"])), expected: count, trace }
+            }
+            "obligation_count" => {
+                // Obligations, by status (open, suspended, fulfilled, broken, waived, invalidated) and disposition.
+                let named: Vec<&Value> = of_graph(e).iter().flat_map(|i| list(i, "obligations").iter()).filter(|o| matches(o, e, &["obligation"])).collect();
+                let hits: Vec<&Value> = named.iter().copied().filter(|o| matches(o, e, &["status", "disposition"])).collect();
+                let n = hits.len() as i64;
+                // The occurrence that opened each, with the world events it caused.
+                let trace = (if hits.is_empty() { &named } else { &hits })
+                    .iter()
+                    .flat_map(|o| match occurrence_by_id(text(o, "opened_by")) {
+                        Some(opened) => occurrence_rows(opened),
+                        None => vec![reference(o.get("tick").and_then(Value::as_int).unwrap_or(causes.last_tick), None, None, None)],
+                    })
+                    .collect();
+                Verdict { passed: count_ok(e, n), observed: n.into(), component: "narrative", condition: format!("count of obligations{} is {count_words}", with(e, &["graph", "obligation", "status", "disposition"])), expected: count, trace }
+            }
+            "disclosure_count" => {
+                // Disclosures to an audience, acknowledged or not.
+                let named: Vec<&Value> = of_graph(e).iter().flat_map(|i| list(i, "disclosures").iter()).filter(|x| matches(x, e, &["audience", "content"])).collect();
+                let hits: Vec<&Value> = named.iter().copied().filter(|x| matches(x, e, &["acknowledged"])).collect();
+                let n = hits.len() as i64;
+                // The occurrence whose request disclosed each.
+                let trace = (if hits.is_empty() { &named } else { &hits })
+                    .iter()
+                    .flat_map(|x| match occurrence_by_id(text(x, "occurrence")) {
+                        Some(by) => occurrence_rows(by),
+                        None => vec![reference(x.get("tick").and_then(Value::as_int).unwrap_or(causes.last_tick), None, None, None)],
+                    })
+                    .collect();
+                Verdict { passed: count_ok(e, n), observed: n.into(), component: "narrative", condition: format!("count of disclosures{} is {count_words}", with(e, &["graph", "audience", "content", "acknowledged"])), expected: count, trace }
+            }
+            other => Verdict { passed: false, observed: Value::from(format!("unknown expectation kind {other:?}").as_str()), component: "scribe", condition: format!("an expectation of kind {other:?}"), expected: Value::Null, trace: Vec::new() },
         };
-        let mut row = Value::map([("id", text(e, "id").into()), ("label", e.get("label").cloned().unwrap_or(Value::Null)), ("passed", passed.into()), ("observed", observed)]);
-        // A failed expectation about intents or outcomes names its evidence; a passing one's result is as it was.
-        if let (false, Some(counted), Value::Map(m)) = (passed, counted, &mut row) {
-            m.insert("evidence".into(), evidence_of(&counted));
+        let mut row = Value::map([("id", text(e, "id").into()), ("label", e.get("label").cloned().unwrap_or(Value::Null)), ("passed", verdict.passed.into()), ("observed", verdict.observed.clone())]);
+        // A failed expectation says why: the component, the condition, expected against observed, where it was read
+        // and the causal references; one about intents or outcomes names its evidence too. A passing one's result is
+        // as it was.
+        if let (false, Value::Map(m)) = (verdict.passed, &mut row) {
+            if let Some(counted) = counted {
+                m.insert("evidence".into(), evidence_of(&counted));
+            }
+            let mut seen = BTreeSet::new();
+            let trace: Vec<Value> = verdict.trace.into_iter().filter(|r| seen.insert(json::encode(r))).collect();
+            m.insert(
+                "failure".into(),
+                Value::map([
+                    ("component", verdict.component.into()),
+                    ("condition", verdict.condition.as_str().into()),
+                    ("expected", verdict.expected),
+                    ("observed", verdict.observed),
+                    ("frontier", frontier.clone()),
+                    ("trace", Value::List(trace)),
+                ]),
+            );
         }
         results.push(row);
     }
     let failed = results.iter().filter(|r| r.get("passed") != Some(&Value::Bool(true))).count() as i64;
+    // What ran: the export's hashes, the export the session opened, and the versions of the engines in it.
+    let described = s.describe();
+    let mut versions: BTreeMap<String, Value> = ["world", "agency", "narrative"]
+        .iter()
+        .filter_map(|slot| described.get(slot))
+        .filter(|part| !text(part, "engine_type").is_empty())
+        .map(|part| (text(part, "engine_type").to_string(), field(part, "engine_version")))
+        .collect();
+    versions.insert("nexus".into(), nexus::vocabulary::VERSION.into());
+    versions.insert("scribe".into(), env!("CARGO_PKG_VERSION").into());
+    let mut manifest = packages;
+    if let Value::Map(m) = &mut manifest {
+        m.insert("export_hash".into(), s.export_hash().into());
+        m.insert("runtime_versions".into(), Value::Map(versions));
+    }
     Ok(Value::map([
         ("run", text(spec, "id").into()),
+        ("manifest", manifest),
         ("ticks", Value::List(ticks)),
         ("expectations", Value::List(results)),
         ("failed", failed.into()),
@@ -643,6 +1206,8 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
         ("seed", (seed as i64).into()),
         ("actors", identity),
         ("assignments", assignments),
+        ("decisions", Value::List(decisions)),
+        ("narrative", Value::List(instances)),
         ("telemetry", telemetry),
         ("reloaded_at", reloaded_at),
     ]))

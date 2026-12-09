@@ -133,9 +133,38 @@ living runs and its calibration. Each section has a form in the studio. What eac
   `commands` it submits). With commands, it reports the outcome once the world has answered them;
 - `save_load_at`: the run saves after that tick, loads the save, and carries on from the loaded copy;
 - expectations `belief`, `actor_count`, `fidelity`, `report_count`, `assignment_count`, `outcome_count` and
-  `record_count`, and an `actor` filter on `intent_count`.
+  `record_count`, and an `actor` filter on `intent_count`;
+- expectations about the world's authoritative state, asked through the contract: `attribute` (`entity`, `key`),
+  `fact` (`subject`, `predicate`) and `balance` (`entity` or `account`, `resource`); each `equals` a value or is
+  `absent`, and a balance may state `min` and `max`;
+- expectations about what the actors decided: `goal` (the goal `actor` pursues), `plan` (the plan `actor` holds:
+  its `goal` and `steps`), `decision_count` (entries of the agency's own journal: `decision` such as
+  `goal.selected` or `plan.rejected`, `actor`, `about`, `reason`), and a `goal` filter on `intent_count`;
+- confirmed outcomes: `outcome_count` with `ok: true` asserts a success, with `ok: false` and the world's `code`
+  a rejection;
+- expectations about the conditional developments, read from the narrative through the contract: `development`
+  (instances of `graph` by `status` and terminal `outcome`), `occurrence_count` (`node`, `status` such as
+  `active` or `resolved`, `outcome`), `obligation_count` (`obligation`, `status`, `disposition`) and
+  `disclosure_count` (`audience`, `content`, `acknowledged`).
 
-A living run's form has a Run button; the result lists each expectation and what happened each tick.
+A failed expectation says why, under `failure`: the `component` whose state it reads (`world`, `agency`,
+`narrative`, `host`), the `condition` in words, `expected` and `observed`, the `frontier` it was read at, and a
+`trace` of causal references. Each reference names a `tick`, the actor's `intent`, the `world_event` and the
+narrative's `occurrence` (null where it has none): a world event names the intent whose correlation it carries
+and the occurrence whose request the world answered with it; an entry of the agency's or the narrative's own
+journal is named under `journal`. The report lists the world's id of every event, the agency's `decisions` and the
+`narrative` (each instance with its occurrences, obligations and disclosures), so every reference resolves in the
+report itself.
+
+Every report carries a `manifest` of what ran: the project, its version, the run and the `seed`; the
+`package_hashes` (each exported file, as the export's own manifest lists them), the `content_hash`, the
+`lock_hash` and the `export_hash` the host session opened; and the `runtime_versions` of the engines in the
+session, of NEXUS and of SCRIBE. `scribe run <dir> <run> --json`, `scribe::living::run` and the page's
+`POST /api/living_run` return the same report; `scribe run` without `--json` prints each failure's component,
+condition and references, and exits 1 when an expectation fails.
+
+A living run's form has a Run button; the result lists each expectation (a failed one with its component,
+condition and causal references), the manifest, and what happened each tick.
 
 **Calibrations** (`src/calibration.rs`) repeat a living run over seeds and compare the simulated outcomes of an
 action with outcomes recorded in play:

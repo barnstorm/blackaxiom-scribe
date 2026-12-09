@@ -132,6 +132,14 @@ fn run() -> Result<bool, String> {
                 for e in list(&report, "expectations") {
                     let passed = e.get("passed").and_then(Value::as_bool).unwrap_or(false);
                     println!("  {} {} {}: observed {}", if passed { "ok  " } else { "FAIL" }, text(e, "id"), text(e, "label"), nexus::json::encode(e.get("observed").unwrap_or(&Value::Null)));
+                    // Why it failed: the component and the condition, what was expected, and the causal references.
+                    let Some(f) = e.get("failure") else { continue };
+                    println!("       {}: {} (expected {})", text(f, "component"), text(f, "condition"), nexus::json::encode(f.get("expected").unwrap_or(&Value::Null)));
+                    for r in list(f, "trace") {
+                        let part = |k: &str, words: &str| r.get(k).and_then(Value::as_str).map_or(String::new(), |v| format!(" {words} {v}"));
+                        let journal = r.get("journal").map_or(String::new(), |j| format!(" {} journal {} {}", text(j, "component"), text(j, "event"), text(j, "type")));
+                        println!("       tick {}{}{}{}{journal}", r.get("tick").and_then(Value::as_int).unwrap_or(0), part("intent", "intent"), part("world_event", "world event"), part("occurrence", "occurrence"));
+                    }
                 }
             }
             for c in list(&p.doc, "calibrations").iter().filter(|c| wanted.map_or(true, |w| text(c, "id") == w)) {

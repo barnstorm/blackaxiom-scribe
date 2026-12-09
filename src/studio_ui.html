@@ -2674,7 +2674,7 @@ const LIFE = {
       { key: "save_load_at", label: "Save and reload after tick", type: "int", blank: true, help: "The run then carries on from its own save, so it also proves the save holds everything." },
       { key: "steps", label: "Steps", type: "json", def: [], help: "A command: {tick, command, params}. A host taking an actor: {tick, kind: \"claim\", actor, executor}; giving it back: {tick, kind: \"release\", actor, report}; watching it: {tick, kind: \"demand\", actor, demand}." },
       { key: "host", label: "How the stand-in host answers", type: "json", def: {}, help: "{intents: complete or fail, requests: complete or fail, actions: {action: {ok, code, measures, commands}}}." },
-      { key: "expect", label: "Expectations", type: "json", def: [], help: "Kinds: event_count, intent_count, each_tick, basis_cites, condition_met, check, belief, actor_count, fidelity, report_count, assignment_count, outcome_count, record_count." }] },
+      { key: "expect", label: "Expectations", type: "json", def: [], help: "Kinds: event_count, intent_count, each_tick, basis_cites, condition_met, check, belief, actor_count, fidelity, report_count, assignment_count, outcome_count, record_count; the world's state: attribute, balance, fact; the actors' decisions: goal, plan, decision_count; the developments: development, occurrence_count, obligation_count, disclosure_count." }] },
   calibration: { section: "calibrations", color: "rule", title: "Calibration", base: "calibration:outcomes",
     sub: "Does an action end the same way simulated as it does in play? A living run is repeated over the seeds for the simulated outcomes, and compared with outcome telemetry a game saved.",
     make: () => ({ label: "New calibration", run: (D("living_runs")[0] || {}).id || "", seeds: [1, 2, 3], recorded: [], checks: [] }),
@@ -2730,7 +2730,19 @@ function livingRunPanel(def) {
   const rep = r.report, labels = Object.fromEntries((def.expect || []).map((e) => [e.id, e.label || e.id]));
   out.push(h("p", { class: "muted" }, rep.failed ? rep.failed + " of " + rep.expectations.length + " expectations failed." : "All " + rep.expectations.length + " expectations hold.",
     rep.reloaded_at ? " Carried on from its own save after tick " + rep.reloaded_at + "." : ""));
-  out.push(rep.expectations.map((e) => h("div", { title: e.id }, lifeMark(e.passed), " " + (labels[e.id] || e.id), h("span", { class: "muted" }, "  · observed " + (e.observed === null ? "nothing" : brief(e.observed))))));
+  // A failed expectation says why: the component, the condition, what was expected, and the causal references
+  // (tick, the actor's intent, the world's event, the narrative's occurrence).
+  const why = (f) => !f ? null : h("div", { style: "font-size:12px;margin:2px 0 6px 20px;color:var(--err)" },
+    h("div", {}, h("span", { class: "mono" }, f.component), " " + f.condition + "  · expected " + brief(f.expected)),
+    f.trace.map((t) => h("div", { class: "mono", title: "A causal reference: what the failure is traced to." }, "tick " + t.tick + (t.intent ? " · intent " + t.intent : "") + (t.world_event ? " · world event " + t.world_event : "") +
+      (t.occurrence ? " · occurrence " + t.occurrence : "") + (t.journal ? " · " + t.journal.component + " " + t.journal.type + " " + t.journal.event : ""))),
+    f.trace.length ? null : h("div", { class: "muted" }, "Nothing caused it by tick " + f.frontier.tick + "."));
+  out.push(rep.expectations.map((e) => [h("div", { title: e.id }, lifeMark(e.passed), " " + (labels[e.id] || e.id), h("span", { class: "muted" }, "  · observed " + (e.observed === null ? "nothing" : brief(e.observed)))), why(e.failure)]));
+  // What ran: the same manifest `scribe run --json` prints.
+  const man = rep.manifest;
+  if (man) out.push(h("p", { class: "muted", style: "font-size:12px", title: Object.entries(man.package_hashes).map(([f, x]) => f + " " + x).join("\n") },
+    "Ran " + man.project + " " + man.version + " with seed " + man.seed + "  · content " + man.content_hash.slice(0, 12) + "  · export " + man.export_hash.slice(0, 12) + "  · " +
+    Object.entries(man.runtime_versions).map(([k, v]) => k + " " + v).join(", ")));
   out.push(h("h4", {}, "What happened"));
   for (const t of rep.ticks) {
     const lines = [];
