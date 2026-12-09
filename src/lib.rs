@@ -15,6 +15,7 @@ pub mod analysis;
 pub mod compiler;
 pub mod bundle;
 pub mod calibration;
+pub mod generate;
 pub mod imports;
 pub mod living;
 pub mod narrative;

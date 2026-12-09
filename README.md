@@ -166,6 +166,33 @@ condition and references, and exits 1 when an expectation fails.
 A living run's form has a Run button; the result lists each expectation (a failed one with its component,
 condition and causal references), the manifest, and what happened each tick.
 
+**Generation from a design** (`src/generate.rs`). A design in neutral terms (`scribe.design`: `nouns`, `facts`,
+`units`, `resources`, `places`, `events`, `actions`, `actors`, `goals`, and `developments` with `roles`,
+`obligations` and `steps`; the module's header gives every field) becomes a proposal of additions to the project
+document, never a change to what is there:
+
+- one design entry becomes linked definitions under one shared name: an action is the world's action
+  (`world_actions`) and the actors' action that performs it (`actions`), both naming one event; a development is a
+  graph whose steps wait for the same events and whose roles are of the world's types;
+- a definition the project (or an import) already has exactly is linked and not proposed again; one it has
+  differently is an `INCOMPATIBLE_ASSUMPTION` and the project's stays; a name nothing defines is an
+  `UNRESOLVED_REFERENCE`; a section, key or form the generator does not read is an `UNSUPPORTED_CONSTRUCT`. The
+  entry a finding is in is not proposed in any form, and what the generator decided that the design did not say
+  is listed under `assumptions`;
+- the proposal (`scribe.generation_proposal`) carries its `provenance` (generator and version, the input's hash
+  and source, the document it was made against), `changes` (each with its package, the place in the design it
+  comes from and the changes it needs), `links`, `assumptions` and `diagnostics`;
+- the author decides: `scribe generate <dir> <design.json> [--out proposal.json] [--json]` proposes and lists the
+  review (exit 1 with findings); `scribe generate <dir> --accept proposal.json [--only id,id]` accepts all of it or
+  the changes named; `scribe generate <dir> --reject proposal.json` leaves the project unchanged. The page has the
+  same under Project: paste a design, Propose, tick changes, Accept or Reject (`POST /api/generate/propose` with
+  `{design}`, `POST /api/generate/apply` with `{proposal, accept: "all" | [ids]}` or `{proposal, reject: true}`);
+- an acceptance is refused, and the document left as it was, when the proposal was made against another state of
+  the document (`STALE_PROPOSAL`), is not the proposal that was reviewed (`PROPOSAL_CHANGED`), leaves out a change
+  an accepted one needs (`MISSING_REQUIREMENT`), or gives content the engines' validation refuses
+  (`VALIDATION_FAILED`). What was accepted is recorded in the document's `generated` section;
+- accepted content is ordinary project content: it exports and runs with the engines alone.
+
 **Calibrations** (`src/calibration.rs`) repeat a living run over seeds and compare the simulated outcomes of an
 action with outcomes recorded in play:
 

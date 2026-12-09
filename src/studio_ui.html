@@ -960,7 +960,60 @@ function inspPackage() {
     [["world", "World (EDICT): types, resources, rules, initial state"], ["narrative", "Narrative (OMEN): progressions of beats and obligations"], ["actors", "Actors (ANIMUS): needs, goals, actions and the actors that use them"]].map(([m, text]) =>
       h("label", { style: "display:block;margin-bottom:4px" }, h("input", { type: "checkbox", checked: uses(m), onchange: (e) => mutate((doc) => { doc.modules = Object.assign({ world: true, narrative: true, actors: uses("actors") }, doc.modules); doc.modules[m] = e.target.checked; }) }), " " + text)),
     h("h4", {}, "Shared symbols"),
-    h("p", { class: "muted" }, S.symbols.defined.length + " definitions are shared by every view. ", h("span", { class: "lnk", onclick: () => openDrawer("symbols") }, "See where each is used"), ".")];
+    h("p", { class: "muted" }, S.symbols.defined.length + " definitions are shared by every view. ", h("span", { class: "lnk", onclick: () => openDrawer("symbols") }, "See where each is used"), "."),
+    generatePanel()];
+}
+// Content from a design (scribe.design): the studio proposes additions, the author reviews them and accepts all, some
+// or none. Nothing changes until an acceptance, which is one edit (Undo takes it back).
+const GEN = { text: "", proposal: null, chosen: {}, error: null };
+function generatePanel() {
+  const p = GEN.proposal;
+  const out = [h("h4", {}, "Generate from a design"),
+    h("p", { class: "muted" }, "Paste a design in neutral terms (nouns, facts, resources, places, events, actions, actors, goals, developments). The studio proposes additions to this project for you to review; nothing changes until you accept."),
+    h("textarea", { class: "mono", rows: 6, style: "width:100%", placeholder: "{\"format\": \"scribe.design\", \"format_version\": 1, \"namespace\": \"...\", \"nouns\": [...]}", oninput: (e) => { GEN.text = e.target.value; } }, GEN.text),
+    h("button", { onclick: proposeGeneration }, "Propose")];
+  if (GEN.error) out.push(h("div", { class: "diag error" }, GEN.error));
+  if (!p) return out;
+  const changeOf = Object.fromEntries(p.changes.map((c) => [c.id, c]));
+  // Ticking a change ticks what it needs; unticking one unticks what needs it.
+  const choose = (id, on) => {
+    GEN.chosen[id] = on;
+    if (on) for (const r of changeOf[id].requires) choose(r, true);
+    else for (const c of p.changes) if (c.requires.includes(id) && GEN.chosen[c.id]) choose(c.id, false);
+  };
+  const src = p.provenance.source || {};
+  out.push(h("p", { class: "muted", title: "Proposal " + p.id + ", from input " + p.provenance.input_hash },
+    "Proposal " + p.id.slice(0, 12) + (src.title ? " from “" + src.title + "”" : "") + ": " + p.changes.length + " change(s) in " + (p.summary.packages.join(", ") || "no package") + ", " + p.summary.errors + " finding(s)."));
+  out.push(p.diagnostics.map((d) => h("div", { class: "diag error" }, h("span", { class: "mono" }, d.code + " " + d.path), " " + d.message)));
+  out.push(p.changes.map((c) => h("label", { style: "display:block;font-size:12px", title: c.op === "add" ? JSON.stringify(c.entry, null, 1) : "turns the module on" },
+    h("input", { type: "checkbox", checked: !!GEN.chosen[c.id], onchange: (e) => { choose(c.id, e.target.checked); render(); } }),
+    " ", h("span", { class: "mono" }, c.package + " " + c.id), h("span", { class: "muted" }, "  · from " + c.from + (c.requires.length ? "  · needs " + c.requires.join(", ") : "")))));
+  out.push(p.links.filter((l) => !l.defined_by.includes("/")).map((l) => h("div", { class: "muted", style: "font-size:12px" }, "= " + l.kind + " " + l.symbol + " is the " + l.defined_by + "'s: linked, not defined again")));
+  out.push(p.assumptions.map((a) => h("div", { class: "muted", style: "font-size:12px", title: a.about.join("\n") }, "Assumed: " + a.text)));
+  const chosen = p.changes.filter((c) => GEN.chosen[c.id]).map((c) => c.id);
+  out.push(h("div", { style: "margin-top:6px" },
+    h("button", { class: "primary", disabled: !chosen.length, onclick: () => decideGeneration({ accept: chosen.length === p.changes.length ? "all" : chosen }) }, chosen.length === p.changes.length ? "Accept all" : "Accept " + chosen.length + " of " + p.changes.length),
+    " ", h("button", { onclick: () => decideGeneration({ reject: true }) }, "Reject")));
+  return out;
+}
+async function proposeGeneration() {
+  GEN.error = null; GEN.proposal = null;
+  try {
+    GEN.proposal = await api("/api/generate/propose", { design: JSON.parse(GEN.text) });
+    GEN.chosen = Object.fromEntries(GEN.proposal.changes.map((c) => [c.id, true]));
+  } catch (e) { GEN.error = e.message; }
+  render();
+}
+async function decideGeneration(decision) {
+  const p = GEN.proposal; if (!p) return;
+  try {
+    const state = await api("/api/generate/apply", Object.assign({ proposal: p }, decision));
+    GEN.proposal = null; GEN.error = null;
+    toast(state.generation.applied.length ? "Accepted " + state.generation.applied.length + " change(s); Undo takes them back." : "Rejected: the project is unchanged.");
+    setState(state);
+    await rerun();
+  } catch (e) { GEN.error = e.message; }
+  render();
 }
 function inspType(s) {
   const t = byId("entity_types", s.id); if (!t) return null;

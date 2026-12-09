@@ -5,6 +5,9 @@
 //!                                               the symbol file, the manifest and the lock of the imports
 //! scribe bundle <dir> <file>                    write the project as one bundle of data for a host
 //! scribe lock <dir>                             pin the project to its imports as they resolve now
+//! scribe generate <dir> <design.json> [--out F] [--json]   propose content from a design, for review (nothing changes)
+//! scribe generate <dir> --accept <proposal.json> [--only id,id]   accept a reviewed proposal, all of it or the changes named
+//! scribe generate <dir> --reject <proposal.json>            reject it: the project is unchanged
 //! scribe studio <dir> [--port N] [--template T] open the local web studio (creates the project if absent)
 //! scribe catalog                                print the EDICT command and event catalog
 
@@ -79,6 +82,51 @@ fn run() -> Result<bool, String> {
             let lock = result.get("lock").cloned().unwrap_or(Value::Null);
             println!("locked {} package(s), lock {}", list(&lock, "packages").len(), text(&lock, "lockfile_hash"));
             Ok(true)
+        }
+        "generate" => {
+            // Content from a design, in three acts the author takes separately: propose (review), accept, reject.
+            use scribe::generate::{self, Decision, GenerationProposal};
+            let mut p = Project::load(&dir()?)?;
+            let read = |file: &str| -> Result<Value, String> {
+                let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+                nexus::json::parse(&text).map_err(|e| format!("{file}: {}", e.message))
+            };
+            let (accept, reject) = (arg(&args, "--accept"), arg(&args, "--reject"));
+            if let Some(file) = accept.as_ref().or(reject.as_ref()) {
+                let proposal = GenerationProposal::from_value(&read(file)?).map_err(|e| format!("{file}: {e}"))?;
+                let decision = match (&reject, arg(&args, "--only")) {
+                    (Some(_), _) => Decision::Reject,
+                    (None, Some(ids)) => Decision::Accept(ids.split(',').map(|i| i.trim().to_string()).filter(|i| !i.is_empty()).collect()),
+                    (None, None) => Decision::AcceptAll,
+                };
+                let out = generate::apply_in(Some(&p.dir), &p.doc, &proposal, &decision).map_err(|r| generate::refusal_text(&r))?;
+                if out.applied.is_empty() {
+                    println!("rejected proposal {}: the project is unchanged", &proposal.id[..proposal.id.len().min(12)]);
+                    return Ok(true);
+                }
+                p.doc = out.doc;
+                p.save_doc()?;
+                for id in &out.applied {
+                    println!("accepted {id}");
+                }
+                for id in &out.left {
+                    println!("left {id}");
+                }
+                print_diagnostics(&out.diagnostics);
+                println!("accepted {} change(s) of proposal {}, left {}; saved {}", out.applied.len(), &proposal.id[..proposal.id.len().min(12)], out.left.len(), p.dir.join(PROJECT_FILE).display());
+                return Ok(true);
+            }
+            let design = args.get(2).filter(|a| !a.starts_with("--")).ok_or("missing design file (scribe generate <project> <design.json>)")?;
+            let proposal = generate::propose_in(Some(&p.dir), &p.doc, &read(design)?);
+            if let Some(out) = arg(&args, "--out") {
+                std::fs::write(&out, pretty(&proposal.to_value())).map_err(|e| format!("{out}: {e}"))?;
+            }
+            if args.iter().any(|a| a == "--json") {
+                print!("{}", pretty(&proposal.to_value()));
+            } else {
+                println!("{}", proposal.review());
+            }
+            Ok(proposal.errors() == 0)
         }
         "run" => {
             let p = Project::load(&dir()?)?;
@@ -238,7 +286,7 @@ fn run() -> Result<bool, String> {
             Ok(true)
         }
         _ => {
-            println!("usage: scribe new|validate|run|export|bundle|lock|studio <dir> ...  |  scribe catalog");
+            println!("usage: scribe new|validate|run|export|bundle|lock|generate|studio <dir> ...  |  scribe catalog");
             Ok(false)
         }
     }

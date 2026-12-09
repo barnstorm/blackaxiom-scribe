@@ -1,0 +1,482 @@
+//! Structured content generation (BA-CAR-001 SC-03): a neutral design document becomes a reviewed proposal of
+//! additions to the project document, linked across the world's, the actors' and the narrative's packages through
+//! the one shared vocabulary; nothing is substituted in silence; the author accepts all of it, part of it or none;
+//! and what was accepted exports and runs with the engines alone.
+
+use nexus::{json, SymbolKind, Value};
+use scribe::generate::{self, Decision};
+use scribe::workspace::{list, text};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+fn parse(s: &str) -> Value {
+    json::parse(s).unwrap()
+}
+
+/// The project the design is generated into: it already has a person type, a person, a unit and a resource.
+fn base() -> Value {
+    parse(
+        r#"{
+  "format": "scribe.project", "format_version": 1,
+  "project": {"id": "local:harbour", "version": "0.1.0", "label": "Harbour", "world_id": "harbour", "seed": 5, "profile": "minimal"},
+  "modules": {"world": true, "narrative": false, "actors": false},
+  "entity_types": [{"id": "example:person", "label": "Person", "holds_resources": true, "attributes": []}],
+  "relationship_kinds": [],
+  "units": [{"id": "sack", "label": "Sack"}],
+  "resources": [{"id": "example:grain", "label": "Grain", "unit": "sack"}],
+  "predicates": [], "event_types": [],
+  "entities": [{"id": "person:mara", "type": "example:person", "attrs": {}, "balances": {}}],
+  "relationships": [], "rules": [], "checks": [], "scenarios": [], "world_actions": [],
+  "graphs": [], "trials": [], "needs": [], "goals": [], "actions": [], "archetypes": [], "actors": [], "actor_runs": [],
+  "perception": [], "living_runs": []
+}"#,
+    )
+}
+
+/// A design in neutral terms: nouns, facts, resources, places, events, actions, actors, goals and one conditional
+/// development with a role and an obligation. It restates the project's person type exactly and names the
+/// project's unit, resource and person.
+fn design() -> Value {
+    parse(
+        r#"{
+  "format": "scribe.design", "format_version": 1,
+  "source": {"title": "Harbour design notes", "ref": "docs/harbour.md", "revision": "3"},
+  "namespace": "example",
+  "nouns": [{"name": "person", "label": "Person", "holds_resources": true},
+            {"name": "warehouse", "label": "Warehouse", "holds_resources": true}],
+  "facts": [{"name": "occupied", "of": "warehouse", "type": "bool"}],
+  "resources": [{"name": "tools", "label": "Tools", "unit": "sack"}],
+  "places": [{"name": "north", "noun": "warehouse", "facts": {"occupied": false}, "holds": {"example:grain": 5, "tools": 1}}],
+  "events": [{"name": "break_in", "label": "Break-in", "fields": ["target"]},
+             {"name": "alarm", "label": "Alarm"}],
+  "actions": [{"name": "break_in", "label": "Break in", "event": "break_in", "target": "warehouse",
+               "requires": {"occupied": false}, "sets": {"occupied": true}}],
+  "actors": [{"name": "mara", "is": "person:mara", "archetype": "thief", "believes": {"north.occupied": false}}],
+  "goals": [{"name": "take_store", "label": "Take the north store", "for": "thief", "wants": {"north.occupied": true}, "urgency": 100}],
+  "developments": [
+    {"name": "response", "label": "Response",
+     "roles": [{"name": "scene", "noun": "warehouse", "is": "north"}],
+     "obligations": [{"name": "answer_break_in", "opened_by": "raise_alarm", "dispositions": ["answered"], "deadline_ticks": 20}],
+     "steps": [{"name": "raise_alarm", "label": "Raise the alarm", "when": {"event": "break_in"}, "with": ["scene"], "request": {"event": "alarm"}, "outcome": "raised"},
+               {"name": "stand_down", "label": "Stand down", "when": {"event": "alarm"}, "outcome": "answered",
+                "disposes": {"obligation": "answer_break_in", "as": "answered"}}]}
+  ]
+}"#,
+    )
+}
+
+fn set(v: &mut Value, path: &[&str], to: Value) {
+    let mut at = v;
+    for (n, key) in path.iter().enumerate() {
+        let last = n + 1 == path.len();
+        at = match at {
+            Value::Map(m) => {
+                if last {
+                    m.insert(key.to_string(), to);
+                    return;
+                }
+                m.get_mut(*key).unwrap_or_else(|| panic!("no {key}"))
+            }
+            Value::List(l) => {
+                let i: usize = key.parse().unwrap();
+                if last {
+                    l[i] = to;
+                    return;
+                }
+                &mut l[i]
+            }
+            other => panic!("cannot go into {other:?} at {key}"),
+        };
+    }
+}
+
+fn push(v: &mut Value, section: &str, entry: &str) {
+    match v {
+        Value::Map(m) => match m.entry(section.to_string()).or_insert_with(|| Value::List(vec![])) {
+            Value::List(l) => l.push(parse(entry)),
+            other => panic!("{section} is {other:?}"),
+        },
+        other => panic!("not a document: {other:?}"),
+    }
+}
+
+fn change_ids(p: &generate::GenerationProposal) -> Vec<String> {
+    p.changes.iter().map(|c| text(c, "id").to_string()).collect()
+}
+
+fn temp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("scribe-generation-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Every id of every list section of a project document, with its section: a second entry with one id is a
+/// duplicate identity.
+fn duplicate_ids(doc: &Value) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut twice = Vec::new();
+    for (section, v) in doc.as_map().unwrap() {
+        for e in v.as_list().unwrap_or(&[]) {
+            let id = text(e, "id");
+            if !id.is_empty() && !seen.insert((section.clone(), id.to_string())) {
+                twice.push(format!("{section}/{id}"));
+            }
+        }
+    }
+    twice
+}
+
+/// SC-03.T1: "A structured input produces linked definitions in at least two engine packages without duplicate
+/// symbol identities."
+#[test]
+fn structured_input_produces_linked_definitions_in_two_packages_without_duplicates() {
+    let (base, design) = (base(), design());
+    let p = generate::propose(&base, &design);
+    assert_eq!(p.errors(), 0, "{:?}", p.diagnostics);
+    assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics);
+
+    // Where the proposal comes from: the tool, the input and the document it was made against.
+    let prov = &p.provenance;
+    assert_eq!((text(prov, "generator"), text(prov, "generator_version")), ("scribe.generate", env!("CARGO_PKG_VERSION")));
+    assert_eq!(text(prov, "input_hash"), json::hash(&design));
+    assert_eq!(prov.get("source"), design.get("source"));
+    let against = prov.get("base").unwrap();
+    assert_eq!((text(against, "project"), text(against, "version"), text(against, "doc_hash")), ("local:harbour", "0.1.0", json::hash(&base).as_str()));
+    assert_eq!(text(&p.to_value(), "format"), "scribe.generation_proposal");
+    assert_eq!(generate::GenerationProposal::from_value(&p.to_value()).unwrap().to_value(), p.to_value(), "a proposal is data: it reads back as it was written");
+
+    // Additions in the world's, the actors' and the narrative's packages, each from a stated place in the input.
+    let ids = change_ids(&p);
+    assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), ids.len(), "one change for one definition: {ids:?}");
+    for wanted in [
+        "entity_types/example:warehouse", "predicates/occupied", "resources/example:tools", "entities/warehouse:north", "event_types/example:break_in", "event_types/example:alarm",
+        "world_actions/example:break_in", "modules/actors", "actions/action:break_in", "goals/goal:take_store", "archetypes/archetype:thief", "actors/agent:mara", "perception/perception:attribute",
+        "modules/narrative", "graphs/example:response",
+    ] {
+        assert!(ids.iter().any(|i| i == wanted), "{wanted} is proposed: {ids:?}");
+    }
+    let package_of = |id: &str| p.changes.iter().find(|c| text(c, "id") == id).map(|c| (text(c, "package").to_string(), text(c, "engine").to_string())).unwrap();
+    assert_eq!(package_of("world_actions/example:break_in"), ("world".into(), "edict".into()));
+    assert_eq!(package_of("actions/action:break_in"), ("actors".into(), "animus".into()));
+    assert_eq!(package_of("graphs/example:response"), ("narrative".into(), "omen".into()));
+    for c in &p.changes {
+        assert_eq!(text(c, "id"), format!("{}/{}", text(c, "section"), text(c, "entry_id")), "{c:?}");
+        assert!(!text(c, "from").is_empty(), "each change names the part of the input it comes from: {c:?}");
+        assert!(matches!(text(c, "op"), "add" | "set"), "{c:?}");
+    }
+    assert_eq!(text(p.changes.iter().find(|c| text(c, "id") == "world_actions/example:break_in").unwrap(), "from"), "actions/0");
+
+    // No duplicate identity: what the project already defines exactly is linked, not defined again.
+    for existing in ["entity_types/example:person", "units/sack", "resources/example:grain", "entities/person:mara"] {
+        assert!(!ids.iter().any(|i| i == existing), "{existing} is the project's and is not proposed again: {ids:?}");
+    }
+    let link = |kind: &str, id: &str| p.links.iter().find(|l| text(l, "kind") == kind && text(l, "symbol") == id).cloned().unwrap_or_else(|| panic!("no link for {kind} {id}: {:?}", p.links));
+    let strings = |v: &Value, k: &str| -> Vec<String> { list(v, k).iter().filter_map(Value::as_str).map(str::to_string).collect() };
+    // One event symbol, defined once, used by the world's action, the actors' action and the narrative's graph.
+    let l = link("event", "example:break_in");
+    assert_eq!(text(&l, "defined_by"), "event_types/example:break_in");
+    assert_eq!(strings(&l, "used_by"), ["actions/action:break_in", "graphs/example:response", "world_actions/example:break_in"]);
+    assert_eq!(strings(&l, "packages"), ["actors", "narrative", "world"]);
+    // The project's own symbols the design names are linked to the project.
+    assert_eq!(text(&link("entity_type", "example:person"), "defined_by"), "project");
+    assert_eq!((text(&link("unit", "sack"), "defined_by"), strings(&link("unit", "sack"), "used_by")), ("project", vec!["resources/example:tools".to_string()]));
+    assert_eq!((text(&link("resource", "example:grain"), "defined_by"), strings(&link("resource", "example:grain"), "used_by")), ("project", vec!["entities/warehouse:north".to_string()]));
+    assert_eq!(strings(&link("entity_type", "example:warehouse"), "packages"), ["narrative", "world"], "the role of the graph is of the world's type");
+
+    // What the generator assumed is said, each assumption about changes of the proposal.
+    assert!(!p.assumptions.is_empty());
+    for a in &p.assumptions {
+        assert!(!text(a, "id").is_empty() && text(a, "text").len() > 10, "{a:?}");
+        let about = strings(a, "about");
+        assert!(!about.is_empty() && about.iter().all(|c| ids.contains(c)), "an assumption is about changes of the proposal: {a:?}");
+    }
+    let assumed = |change: &str| p.assumptions.iter().filter(|a| strings(a, "about").iter().any(|c| c == change)).map(|a| text(a, "text").to_string()).collect::<Vec<_>>();
+    assert!(!assumed("perception/perception:attribute").is_empty(), "that actors see attribute changes is an assumption, said");
+    assert!(!assumed("modules/actors").is_empty() && !assumed("modules/narrative").is_empty(), "turning a module on is said");
+    assert!(!assumed("world_actions/example:break_in").is_empty(), "how the action reaches the world is said");
+
+    // Accepted, the document builds with the engines' own validation and has one identity for each symbol.
+    let out = generate::apply(&base, &p, &Decision::AcceptAll).unwrap();
+    assert_eq!(out.applied, ids);
+    assert!(out.left.is_empty());
+    let b = scribe::build(&out.doc);
+    assert_eq!(b.errors(), 0, "{:?}", b.diagnostics());
+    assert_eq!(duplicate_ids(&out.doc), Vec::<String>::new());
+    let file = scribe::symbols::symbol_file(&out.doc);
+    let symbols: Vec<(String, String)> = list(&file, "symbols").iter().map(|s| (text(s, "kind").to_string(), text(s, "id").to_string())).collect();
+    assert_eq!(symbols.iter().collect::<BTreeSet<_>>().len(), symbols.len(), "no symbol identity twice: {symbols:?}");
+    let count = |kind: SymbolKind, id: &str| symbols.iter().filter(|(k, i)| k == kind.as_str() && i == id).count();
+    assert_eq!((count(SymbolKind::Event, "example:break_in"), count(SymbolKind::EntityType, "example:person"), count(SymbolKind::EntityType, "example:warehouse")), (1, 1, 1));
+    assert_eq!((count(SymbolKind::Action, "example:break_in"), count(SymbolKind::Action, "action:break_in"), count(SymbolKind::Resource, "example:tools"), count(SymbolKind::Unit, "sack")), (1, 1, 1, 1));
+
+    // Linked in the packages the engines load: the world's action, the actors' action that performs it and the
+    // narrative's node that waits for its event all carry the one name.
+    let dir = temp("linked");
+    scribe::write_export(&b, &b.composed, &dir).unwrap();
+    let read = |name: &str| parse(&std::fs::read_to_string(dir.join(name)).unwrap());
+    let world = edict::WorldPackage::from_value(&read("harbour.edictpack.json")).unwrap();
+    assert!(world.content.actions.iter().any(|a| a.id == "example:break_in"), "the world's package has the action");
+    let agents = read("harbour.animuspack.json");
+    animus::content::AgentPackage::from_value(&agents).unwrap();
+    assert!(list(&agents, "actions").iter().any(|a| text(a, "id") == "action:break_in"), "the actors' package has the action");
+    // What the actors' action performs is in the bindings exported beside the package: the world's action, by name.
+    let bindings = read("harbour.actorbindings.json");
+    let performs = bindings.get("actions").and_then(|a| a.get("action:break_in")).and_then(|a| a.get("performs")).cloned().unwrap_or_else(|| panic!("the action is bound: {}", json::encode(&bindings)));
+    assert_eq!(text(&performs, "command"), "example:break_in", "the actors' action performs the world's: {performs:?}");
+    let narrative = read("harbour.cngpack.json");
+    omen::load::content_pack(&narrative).unwrap();
+    assert!(json::encode(&narrative).contains("\"example:break_in\""), "the narrative's package waits for the same event");
+    assert!(json::encode(&narrative).contains("\"example:warehouse\""), "and its role is of the world's type");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SC-03.T2: "Incompatible assumptions, unresolved references and unsupported constructs produce diagnostics rather
+/// than silent substitutions."
+#[test]
+fn incompatible_assumptions_and_unsupported_constructs_produce_diagnostics() {
+    let base = base();
+    let mut d = design();
+    // Unresolved references.
+    push(&mut d, "places", r#"{"name": "south", "noun": "barn", "facts": {}}"#);
+    push(&mut d, "goals", r#"{"name": "take_west", "for": "thief", "wants": {"west.occupied": true}}"#);
+    push(&mut d, "actions", r#"{"name": "riot", "event": "riot", "target": "warehouse", "requires": {"occupied": false}, "sets": {"occupied": true}}"#);
+    push(&mut d, "actors", r#"{"name": "ghost", "is": "person:nobody", "archetype": "thief"}"#);
+    push(&mut d, "events", r#"{"name": "storm", "label": "Storm", "fields": ["target"]}"#);
+    push(&mut d, "actions", r#"{"name": "storm", "event": "storm", "target": "warehouse", "requires": {"missing_fact": true}, "sets": {"occupied": true}}"#);
+    // Incompatible assumptions.
+    set(&mut d, &["assumes"], parse(r#"{"profile": "persistent_society"}"#));
+    push(&mut d, "resources", r#"{"name": "grain", "label": "Grain", "unit": "crate"}"#);
+    push(&mut d, "nouns", r#"{"name": "crate_stack", "label": "Stack", "holds_resources": false}"#);
+    push(&mut d, "places", r#"{"name": "stack", "noun": "crate_stack", "holds": {"tools": 2}}"#);
+    push(&mut d, "places", r#"{"name": "east", "noun": "warehouse", "facts": {"occupied": 3}}"#);
+    // Unsupported constructs.
+    set(&mut d, &["dialogue"], parse(r#"[{"speaker": "mara", "line": "Open up."}]"#));
+    push(&mut d, "facts", r#"{"name": "paint", "of": "warehouse", "type": "colour"}"#);
+    set(&mut d, &["developments", "0", "steps", "1", "script"], "if alarm then close()".into());
+    push(&mut d, "developments", r#"{"name": "luck", "steps": [{"name": "windfall", "when": {"chance": 30}, "outcome": "lucky"}]}"#);
+    // A key the generator does not read in an entry, and an entry that is not an object.
+    let (tower_at, quake_at) = (format!("nouns/{}/physics", list(&d, "nouns").len()), format!("events/{}", list(&d, "events").len()));
+    push(&mut d, "nouns", r#"{"name": "tower", "label": "Tower", "physics": {"mass": 4}}"#);
+    push(&mut d, "events", r#""earthquake""#);
+    push(&mut d, "developments", r#"{"name": "late", "steps": [{"name": "arrive", "when": {"event": "curfew"}, "outcome": "arrived"}],
+                                    "obligations": [{"name": "report", "opened_by": "depart", "dispositions": ["made"]}]}"#);
+
+    let p = generate::propose(&base, &d);
+    let found: Vec<(String, String, String)> = p.diagnostics.iter().map(|x| (text(x, "code").to_string(), text(x, "path").to_string(), text(x, "message").to_string())).collect();
+    let has = |code: &str, path: &str| found.iter().any(|(c, at, _)| c == code && at == path);
+    for (code, path) in [
+        ("UNRESOLVED_REFERENCE", "places/1/noun"),
+        ("UNRESOLVED_REFERENCE", "goals/1/wants/west.occupied"),
+        ("UNRESOLVED_REFERENCE", "actions/1/event"),
+        ("UNRESOLVED_REFERENCE", "actors/1/is"),
+        ("UNRESOLVED_REFERENCE", "actions/2/requires/missing_fact"),
+        ("UNRESOLVED_REFERENCE", "developments/2/steps/0/when/event"),
+        ("UNRESOLVED_REFERENCE", "developments/2/obligations/0/opened_by"),
+        ("INCOMPATIBLE_ASSUMPTION", "assumes/profile"),
+        ("INCOMPATIBLE_ASSUMPTION", "resources/1"),
+        ("INCOMPATIBLE_ASSUMPTION", "places/2/holds"),
+        ("INCOMPATIBLE_ASSUMPTION", "places/3/facts/occupied"),
+        ("UNSUPPORTED_CONSTRUCT", "dialogue"),
+        ("UNSUPPORTED_CONSTRUCT", "facts/1/type"),
+        ("UNSUPPORTED_CONSTRUCT", "developments/0/steps/1/script"),
+        ("UNSUPPORTED_CONSTRUCT", "developments/1/steps/0/when"),
+    ] {
+        assert!(has(code, path), "{code} at {path}: {found:#?}");
+    }
+    assert!(has("UNSUPPORTED_CONSTRUCT", &tower_at), "UNSUPPORTED_CONSTRUCT at {tower_at}: {found:#?}");
+    assert!(has("UNSUPPORTED_CONSTRUCT", &quake_at), "UNSUPPORTED_CONSTRUCT at {quake_at}: {found:#?}");
+    assert_eq!(p.errors(), p.diagnostics.len(), "each is an error: {found:#?}");
+    assert!(p.diagnostics.iter().all(|x| text(x, "severity") == "error" && text(x, "message").len() > 10));
+    // The messages name what was assumed against what is there.
+    let message = |path: &str| found.iter().find(|(_, at, _)| at == path).map(|(_, _, m)| m.clone()).unwrap();
+    assert!(message("resources/1").contains("crate") && message("resources/1").contains("sack"), "{}", message("resources/1"));
+    assert!(message("assumes/profile").contains("persistent_society") && message("assumes/profile").contains("minimal"), "{}", message("assumes/profile"));
+    assert!(message("places/1/noun").contains("barn"), "{}", message("places/1/noun"));
+
+    // Nothing stands in for what could not be generated: the entries with a finding are not proposed in any form.
+    let ids = change_ids(&p);
+    for absent in [
+        "entities/barn:south", "entities/warehouse:south", "goals/goal:take_west", "world_actions/example:riot", "actions/action:riot", "event_types/example:riot", "actors/agent:ghost", "world_actions/example:storm", "actions/action:storm",
+        "resources/example:grain", "entities/crate_stack:stack", "entities/warehouse:east", "graphs/example:response", "graphs/example:luck", "graphs/example:late",
+        "entity_types/example:tower", "event_types/example:earthquake",
+    ] {
+        assert!(!ids.iter().any(|i| i == absent), "{absent} is not proposed: {ids:?}");
+    }
+    let entry = |id: &str| p.changes.iter().find(|c| text(c, "id") == id).and_then(|c| c.get("entry")).cloned().unwrap_or_else(|| panic!("{id} is proposed: {ids:?}"));
+    assert_eq!(entry("entity_types/example:warehouse").get("attributes"), Some(&parse(r#"[{"key": "occupied", "type": "bool"}]"#)), "a fact of an unknown type is left out, not given another type");
+    assert!(!ids.iter().any(|i| i == "predicates/paint"));
+    assert_eq!(entry("archetypes/archetype:thief").get("goals"), Some(&parse(r#"["goal:take_store"]"#)), "the goal that could not be made is not listed");
+    assert_eq!(entry("archetypes/archetype:thief").get("actions"), Some(&parse(r#"["action:break_in"]"#)));
+    // What remains can be accepted, and what the project had is as it was: its grain is still counted in sacks.
+    let out = generate::apply(&base, &p, &Decision::AcceptAll).unwrap();
+    assert_eq!(scribe::build(&out.doc).errors(), 0);
+    for section in ["entity_types", "units", "resources", "entities"] {
+        let (was, now) = (list(&base, section), list(&out.doc, section));
+        assert_eq!(&now[..was.len()], was, "{section}: what the project had is unchanged");
+    }
+    assert_eq!(list(&out.doc, "resources").iter().filter(|r| text(r, "id") == "example:grain").map(|r| text(r, "unit")).collect::<Vec<_>>(), ["sack"]);
+    assert!(list(&out.doc, "graphs").is_empty(), "no part of a development with a finding is in the document");
+
+    // A step the generator cannot express takes its development out whole: half a development would be another one.
+    assert!(found.iter().any(|(c, at, m)| c == "UNSUPPORTED_CONSTRUCT" && at == "developments/0/steps/1/script" && m.contains("script")), "{found:#?}");
+    // A document that is not a design, or of another version, is not read as one.
+    let not = generate::propose(&base, &parse(r#"{"format": "scribe.design", "format_version": 2, "nouns": [{"name": "x"}]}"#));
+    assert!(not.changes.is_empty());
+    assert_eq!(not.diagnostics.iter().map(|x| (text(x, "code"), text(x, "path"))).collect::<Vec<_>>(), [("UNSUPPORTED_CONSTRUCT", "format_version")]);
+    // A name defined twice in the design is not resolved to either.
+    let mut twice = design();
+    push(&mut twice, "nouns", r#"{"name": "warehouse", "label": "Depot", "holds_resources": false}"#);
+    let p2 = generate::propose(&base, &twice);
+    assert!(p2.diagnostics.iter().any(|x| text(x, "code") == "INCOMPATIBLE_ASSUMPTION" && text(x, "path") == "nouns/2"), "{:?}", p2.diagnostics);
+    assert!(!change_ids(&p2).iter().any(|i| i == "entity_types/example:warehouse"), "neither definition is taken");
+}
+
+/// SC-03.T3: "A user can review, accept or reject the proposed changes. Accepted content exports and runs without
+/// the generation tool."
+#[test]
+fn proposal_can_be_reviewed_rejected_or_accepted_and_runs_without_generator() {
+    use scribe::studio::StudioState;
+    use scribe::workspace::Project;
+    let (base, design) = (base(), design());
+    let dir = temp("review");
+    std::fs::write(dir.join("project.json"), scribe::workspace::pretty(&base)).unwrap();
+    let design_file = dir.join("design.json");
+    std::fs::write(&design_file, json::encode(&design)).unwrap();
+    let proposal_file = dir.join("proposal.json");
+    let on_disk = || std::fs::read(dir.join("project.json")).unwrap();
+    let before = on_disk();
+    let scribe_cli = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_scribe")).args(args).output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
+    };
+    let (d, df, pf) = (dir.to_str().unwrap(), design_file.to_str().unwrap(), proposal_file.to_str().unwrap());
+
+    // ---- review: the CLI writes the proposal and lists it; the page's endpoint gives the same proposal.
+    let p = generate::propose(&base, &design);
+    let (code, listed, err) = scribe_cli(&["generate", d, df, "--out", pf]);
+    assert_eq!(code, Some(0), "{listed}{err}");
+    for line in ["+ world world_actions/example:break_in", "+ actors actions/action:break_in", "+ narrative graphs/example:response", "= entity_type example:person is the project's", "assumption ", "0 error(s)"] {
+        assert!(listed.contains(line), "the review lists {line:?}:\n{listed}");
+    }
+    assert_eq!(parse(&std::fs::read_to_string(&proposal_file).unwrap()), p.to_value(), "the proposal the CLI wrote is the library's");
+    assert_eq!(on_disk(), before, "proposing changes nothing");
+    let mut studio = StudioState::new(Project::load(&dir).unwrap());
+    let (status, from_page) = studio.handle("POST", "/api/generate/propose", &json::encode(&Value::map([("design", design.clone())])));
+    assert_eq!(status, 200, "{from_page:?}");
+    assert_eq!(from_page, p.to_value(), "the page's proposal is the library's");
+    assert_eq!(studio.project.doc, base);
+
+    // ---- reject: the document is unchanged, in the library, from the CLI and from the page.
+    let rejected = generate::apply(&base, &p, &Decision::Reject).unwrap();
+    assert_eq!(rejected.doc, base);
+    assert!(rejected.applied.is_empty());
+    assert_eq!(rejected.left, change_ids(&p));
+    let (code, said, err) = scribe_cli(&["generate", d, "--reject", pf]);
+    assert_eq!(code, Some(0), "{said}{err}");
+    assert!(said.contains("rejected") && said.contains("unchanged"), "{said}");
+    assert_eq!(on_disk(), before, "a rejected proposal leaves the project file as it was");
+    let (status, state) = studio.handle("POST", "/api/generate/apply", &json::encode(&Value::map([("proposal", p.to_value()), ("reject", true.into())])));
+    assert_eq!(status, 200, "{state:?}");
+    assert_eq!((studio.project.doc.clone(), on_disk()), (base.clone(), before.clone()));
+    assert_eq!(state.get("generation").and_then(|g| g.get("applied")), Some(&Value::List(vec![])), "{:?}", state.get("generation"));
+
+    // ---- partial acceptance: the chosen changes only, with what they need; engine validation runs on the result.
+    let some = Decision::Accept(vec!["entity_types/example:warehouse".into(), "predicates/occupied".into(), "resources/example:tools".into(), "entities/warehouse:north".into()]);
+    let part = generate::apply(&base, &p, &some).unwrap();
+    assert_eq!(part.applied, ["entity_types/example:warehouse", "predicates/occupied", "resources/example:tools", "entities/warehouse:north"]);
+    assert_eq!(part.left.len(), p.changes.len() - 4);
+    assert_eq!(list(&part.doc, "entities").iter().map(|e| text(e, "id")).collect::<Vec<_>>(), ["person:mara", "warehouse:north"]);
+    assert!(list(&part.doc, "actors").is_empty() && list(&part.doc, "graphs").is_empty() && part.doc.get("modules") == base.get("modules"), "nothing that was not accepted");
+    assert_eq!(scribe::build(&part.doc).errors(), 0);
+    // The record of where the content came from stays with the document.
+    let record = &list(&part.doc, "generated")[0];
+    assert_eq!((text(record, "proposal"), text(record, "input_hash")), (p.id.as_str(), json::hash(&design).as_str()));
+    assert_eq!(record.get("source"), design.get("source"));
+    assert_eq!(list(record, "accepted").len(), 4);
+    assert_eq!(list(record, "left").len(), p.changes.len() - 4);
+    assert!(list(record, "assumptions").iter().all(|a| list(a, "about").iter().any(|c| part.applied.iter().any(|x| Some(x.as_str()) == c.as_str()))), "the assumptions kept are those about what was accepted");
+    // A change is not accepted without what it needs, and nothing is accepted that was not proposed.
+    let refused = generate::apply(&base, &p, &Decision::Accept(vec!["entities/warehouse:north".into()])).unwrap_err();
+    assert_eq!(text(&refused, "code"), "MISSING_REQUIREMENT", "{refused:?}");
+    assert!(list(&refused, "needs").iter().any(|n| n.as_str() == Some("entity_types/example:warehouse")), "{refused:?}");
+    assert_eq!(text(&generate::apply(&base, &p, &Decision::Accept(vec!["entities/warehouse:nowhere".into()])).unwrap_err(), "code"), "UNKNOWN_CHANGE");
+    // A proposal is for the document it was made against, and is the proposal that was reviewed.
+    assert_eq!(text(&generate::apply(&part.doc, &p, &Decision::AcceptAll).unwrap_err(), "code"), "STALE_PROPOSAL");
+    let mut tampered = p.clone();
+    set(&mut tampered.changes[0], &["entry", "label"], "Something else".into());
+    assert_eq!(text(&generate::apply(&base, &tampered, &Decision::AcceptAll).unwrap_err(), "code"), "PROPOSAL_CHANGED");
+    // Engine validation decides: a sealed proposal whose content the engines refuse leaves the document as it was.
+    let mut wrong = p.clone();
+    let k = wrong.changes.iter().position(|c| text(c, "id") == "entities/warehouse:north").unwrap();
+    set(&mut wrong.changes[k], &["entry", "type"], "example:nothing".into());
+    wrong.seal();
+    let refused = generate::apply(&base, &wrong, &Decision::AcceptAll).unwrap_err();
+    assert_eq!(text(&refused, "code"), "VALIDATION_FAILED", "{refused:?}");
+    assert!(list(&refused, "diagnostics").iter().any(|x| text(x, "severity") == "error" && text(x, "path").contains("warehouse:north")), "{refused:?}");
+    // The CLI accepts part of a proposal by id.
+    let (code, said, err) = scribe_cli(&["generate", d, "--accept", pf, "--only", "entity_types/example:warehouse,predicates/occupied"]);
+    assert_eq!(code, Some(0), "{said}{err}");
+    let partly = Project::load(&dir).unwrap().doc;
+    assert_eq!(list(&partly, "entity_types").len(), 2);
+    assert!(list(&partly, "entities").len() == 1 && list(&partly, "generated").len() == 1);
+    let (code, _, err) = scribe_cli(&["generate", d, "--accept", pf]);
+    assert_eq!(code, Some(2), "the proposal was made against the document before that acceptance: {err}");
+    assert!(err.contains("STALE_PROPOSAL"), "{err}");
+    std::fs::write(dir.join("project.json"), &before).unwrap();
+
+    // ---- full acceptance through the page: the document changes, is saved, and can be undone.
+    let mut studio = StudioState::new(Project::load(&dir).unwrap());
+    let (status, state) = studio.handle("POST", "/api/generate/apply", &json::encode(&Value::map([("proposal", p.to_value()), ("accept", "all".into())])));
+    assert_eq!(status, 200, "{state:?}");
+    let full = generate::apply(&base, &p, &Decision::AcceptAll).unwrap();
+    assert_eq!(studio.project.doc, full.doc);
+    assert_eq!(Project::load(&dir).unwrap().doc, full.doc, "the accepted document is saved");
+    assert_eq!(state.get("generation").and_then(|g| g.get("applied")).map(|a| a.as_list().unwrap().len()), Some(p.changes.len()));
+    assert!(list(&state, "diagnostics").iter().all(|x| text(x, "severity") != "error"), "{:?}", state.get("diagnostics"));
+    let (status, _) = studio.handle("POST", "/api/undo", "");
+    assert_eq!((status, &studio.project.doc), (200, &base), "an acceptance is one edit, undone as one");
+    let (status, refused) = studio.handle("POST", "/api/generate/apply", &json::encode(&Value::map([("proposal", tampered.to_value()), ("accept", "all".into())])));
+    assert_eq!(status, 400, "{refused:?}");
+    assert!(text(&refused, "error").contains("PROPOSAL_CHANGED"), "{refused:?}");
+    assert_eq!(studio.project.doc, base);
+    let _ = studio.handle("POST", "/api/redo", "");
+    assert_eq!(studio.project.doc, full.doc);
+
+    // ---- the accepted content exports and runs with the engines alone: nothing below calls the generator.
+    let files = scribe::export(&dir, &full.doc).unwrap();
+    assert!(files.len() >= 6, "{files:?}");
+    let dist = dir.join("dist");
+    let read = |name: &str| parse(&std::fs::read_to_string(dist.join(name)).unwrap());
+    edict::WorldPackage::from_value(&read("harbour.edictpack.json")).unwrap();
+    animus::content::AgentPackage::from_value(&read("harbour.animuspack.json")).unwrap();
+    omen::load::content_pack(&read("harbour.cngpack.json")).unwrap();
+    let mut s = blackaxiom_host::Session::open(dist.to_str().unwrap(), "harbour", 5, None, &["example:response".to_string()]).unwrap();
+    s.set_action_route("performs").unwrap();
+    let mut seen: Vec<String> = Vec::new();
+    for tick in 2..=5 {
+        let report = s.step_tick(tick, 1000).unwrap();
+        seen.extend(list(&report, "world_events").iter().map(|e| text(e, "type").to_string()));
+        for r in s.host_requests().as_list().unwrap().to_vec() {
+            s.report_outcome(text(&r, "request_id"), true, "OK").unwrap();
+        }
+    }
+    // The actor broke in (its goal, its belief, its action: the actors' package), the world changed (the world's
+    // package), and the development answered (the narrative's package): the alarm, and the obligation disposed.
+    assert_eq!(seen.iter().filter(|t| *t == "example:break_in").count(), 1, "{seen:?}");
+    assert!(seen.iter().any(|t| t == "example:alarm"), "{seen:?}");
+    let occupied = s.query("world", &nexus::SharedQuery::EntityAttr { entity_id: "warehouse:north".into(), key: "occupied".into() }.to_value()).unwrap();
+    assert_eq!(list(&occupied, "items")[0].get("value"), Some(&Value::Bool(true)));
+    let outcomes = s.telemetry();
+    let records = list(&outcomes, "records");
+    assert!(records.iter().any(|r| text(r, "actor") == "agent:mara" && text(r, "action") == "action:break_in" && r.get("ok") == Some(&Value::Bool(true))), "{records:?}");
+    let narrative = s.query("narrative", &Value::map([])).unwrap();
+    let instance = list(&narrative, "items")[0].get("instances").and_then(Value::as_map).unwrap().values().next().cloned().unwrap();
+    assert_eq!(text(&instance, "graph_id"), "example:response");
+    let obligations = list(&instance, "obligations");
+    assert_eq!(obligations.len(), 1, "{instance:?}");
+    assert_eq!((text(&obligations[0], "definition_id"), text(&obligations[0], "status"), text(&obligations[0], "disposition")), ("example:answer_break_in", "fulfilled", "answered"));
+    let outcomes: Vec<(&str, &str)> = list(&instance, "occurrences").iter().map(|o| (text(o, "node_id"), text(o, "outcome"))).collect();
+    assert_eq!(outcomes, [("example:raise_alarm", "raised"), ("example:stand_down", "answered")]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

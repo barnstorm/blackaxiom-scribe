@@ -6,6 +6,8 @@
 //!
 //! - shared symbols: `entity_types`, `resources`, `event_types`, `relationship_kinds`
 //! - `imports`: the packages whose shared definitions the project uses without owning them (`crate::imports`)
+//! - `generated`: the record of what was accepted from which generation proposal (`crate::generate`); no engine
+//!   reads it
 //! - world (EDICT): `entities`, `relationships`, `rules`, `checks`, `scenarios`
 //! - narrative (OMEN): `graphs`, `trials`
 //! - actors (ANIMUS): `needs`, `goals`, `actions`, `archetypes`, `actors`, `actor_runs`

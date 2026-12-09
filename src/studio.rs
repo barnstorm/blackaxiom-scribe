@@ -176,6 +176,49 @@ impl StudioState {
                     Err(e) => err(e),
                 }
             }
+            ("POST", "/api/generate/propose") => {
+                // Content from a design, for review: the proposal is data and nothing changes (SC-03).
+                let Some(design) = req.get("design") else { return err("the request has no design") };
+                (200, crate::generate::propose_in(Some(&self.project.dir), &self.project.doc, design).to_value())
+            }
+            ("POST", "/api/generate/apply") => {
+                // The author's decision about a reviewed proposal: all of it, the changes named, or none. An
+                // acceptance is one edit of the document (saved, and undone as one); a refusal changes nothing.
+                let proposal = match req.get("proposal").ok_or_else(|| "the request has no proposal".to_string()).and_then(crate::generate::GenerationProposal::from_value) {
+                    Ok(p) => p,
+                    Err(e) => return err(e),
+                };
+                let decision = match crate::generate::Decision::from_value(&req) {
+                    Ok(d) => d,
+                    Err(e) => return err(e),
+                };
+                let out = match crate::generate::apply_in(Some(&self.project.dir), &self.project.doc, &proposal, &decision) {
+                    Ok(out) => out,
+                    Err(refusal) => {
+                        let (code, mut body) = err(crate::generate::refusal_text(&refusal));
+                        if let Value::Map(m) = &mut body {
+                            m.insert("refusal".into(), refusal);
+                        }
+                        return (code, body);
+                    }
+                };
+                if out.doc != self.project.doc {
+                    self.undo.push(self.project.doc.clone());
+                    if self.undo.len() > UNDO_LIMIT {
+                        self.undo.remove(0);
+                    }
+                    self.redo.clear();
+                    if let Err(e) = self.set_doc(out.doc) {
+                        return err(e);
+                    }
+                }
+                let mut state = self.state_json();
+                if let Value::Map(m) = &mut state {
+                    let ids = |l: &[String]| Value::List(l.iter().map(|i| i.as_str().into()).collect());
+                    m.insert("generation".into(), Value::map([("proposal", proposal.id.as_str().into()), ("applied", ids(&out.applied)), ("left", ids(&out.left))]));
+                }
+                (200, state)
+            }
             ("POST", "/api/living_run") => {
                 if self.built.errors() > 0 {
                     return err(format!("Fix {} error(s) before running.", self.built.errors()));
