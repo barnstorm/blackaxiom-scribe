@@ -109,11 +109,11 @@ them (`src/imports.rs`; NEXUS 15; guidance AA-011, AA-022, AA-027). It names the
   what carries it out stays in its owner's packages. Rules, graphs and actors are not imported.
 - `scribe export` writes a locked package set: the packages, one symbol file (what the project owns and, pinned,
   what it imports), `blackaxiom.manifest.json` (a `nexus::ContentManifest`: id, version, the imports as pinned
-  dependencies, the hash of every definition file, a section per engine) and `blackaxiom.lock.json` (the manifests
+  dependencies, the hash of every definition file, a section per engine) and `cng.lock` (JSON: the manifests
   of its dependencies in resolved order, under NEXUS's lock hash). `scribe bundle` carries the same manifest and
   lock. Another project imports the folder as it stands; NEXUS alone validates it; each engine loads its package
   without SCRIBE (`tests/imports.rs`).
-- The first export of a project that imports writes `blackaxiom.lock.json` beside `project.json`, and every later
+- The first export of a project that imports writes `cng.lock` beside `project.json`, and every later
   build is held to it: a dependency that changed is reported with the locked and the found version and hash.
   `scribe lock <dir>` (the studio's `POST /api/lock`) accepts the change and lists it.
 
@@ -132,7 +132,7 @@ cargo run --bin scribe -- studio my-project --template blank
 cargo run --bin scribe -- new my-project --template stock
 cargo run --bin scribe -- validate my-project
 cargo run --bin scribe -- run my-project                   # world scenarios, living runs, calibrations, narrative trials, actors runs
-cargo run --bin scribe -- export my-project                # dist\<name>.edictpack.json, .symbols.json, .cngpack.json, .cngb, .animuspack.json, blackaxiom.manifest.json, blackaxiom.lock.json
+cargo run --bin scribe -- export my-project                # dist\<name>.edictpack.json, .symbols.json, .cngpack.json, .cngb, .animuspack.json, blackaxiom.manifest.json, cng.lock
 cargo run --bin scribe -- lock my-project                  # pin the project to its imports as they resolve now
 cargo run --bin scribe -- bundle my-project out.json      # one runnable bundle of data (world, actors, narrative, promotions) for a host: NEXUS's format and hash
 

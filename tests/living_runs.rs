@@ -608,7 +608,7 @@ fn integrated_test_asserts_world_actor_outcome_and_development_state_with_causal
         assert_eq!(json::hash(&read(file)), *hash, "{file} on disk");
     }
     assert_eq!(text(m, "content_hash"), exported.content_hash);
-    assert_eq!(m.get("lock_hash"), read("blackaxiom.lock.json").get("lockfile_hash"));
+    assert_eq!(m.get("lock_hash"), read("cng.lock").get("lockfile_hash"));
     let session = blackaxiom_host::Session::open(out.to_str().unwrap(), "integrated", 3, None, &["example:response".to_string()]).unwrap();
     assert_eq!(text(m, "export_hash"), session.export_hash(), "the export the host session opened");
     let described = session.describe();

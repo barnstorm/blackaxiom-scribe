@@ -40,8 +40,9 @@ use std::path::{Path, PathBuf};
 /// The manifest of an exported package: a `nexus::ContentManifest` as JSON (NEXUS 15).
 pub const MANIFEST_FILE: &str = "blackaxiom.manifest.json";
 /// The lock of a package's dependencies: beside `project.json` it pins what the project builds against, and in an
-/// export it travels with the package (SCRIBE 4: "Pin dependency versions and hashes").
-pub const LOCK_FILE: &str = "blackaxiom.lock.json";
+/// export it travels with the package (SCRIBE 4: "Pin dependency versions and hashes in `cng.lock`"). The file holds
+/// JSON under [`LOCK_FORMAT`].
+pub const LOCK_FILE: &str = "cng.lock";
 pub const LOCK_FORMAT: &str = "blackaxiom.lock";
 pub const LOCK_FORMAT_VERSION: i64 = 1;
 /// The key under which a composed document carries what its imports resolved to (see [`Resolution::compose`]).

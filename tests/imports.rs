@@ -247,6 +247,12 @@ fn a_project_imports_two_packages_with_shared_dependencies_and_exports_a_locked_
         assert!(files.iter().any(|p| p.ends_with(f)) && dist.join(f).exists(), "{f} is written: {files:?}");
     }
 
+    // The lock has the one name SCRIBE 4 gives it ("Pin dependency versions and hashes in `cng.lock`"; the project
+    // tree lists `cng.lock` beside the project's document), in the export and beside the project.
+    assert_eq!(LOCK_FILE, "cng.lock");
+    assert!(dist.join("cng.lock").exists() && dir.join("cng.lock").exists(), "the lock is cng.lock");
+    assert!(!dist.join("blackaxiom.lock.json").exists() && !dir.join("blackaxiom.lock.json").exists(), "no lock under a second name");
+
     // The lock: each dependency pinned by version and content hash, as its own manifest states them.
     let lock = read(&dist.join(LOCK_FILE));
     assert_eq!(text(&lock, "format"), "blackaxiom.lock");
