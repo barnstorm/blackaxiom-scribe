@@ -284,6 +284,8 @@ fn world_actions_are_made_and_edited_in_the_page_and_run_on_edict_alone() {
     steps.extend([set("fm.goal_contribution", "5"), set("fm.preference", "1")]);
     steps.extend([add("World actions"), set("id", "local:haggle"), set("fm.label", "Haggle"), set("fm.expected_benefit", "3"), set("fm.time_cost", "1")]);
     steps.extend([click("fm.parameters.event_type.add"), set("fm.parameters.event_type.v", "local:haggle")]);
+    // A projection of what an individual the society section makes has done: Ada's sold attribute.
+    steps.extend([add("Projections"), set("id", "local:ada_sold"), set("fm.expr.k", "attr"), set("fm.expr.key", "sold"), set("fm.expr.e.v", "individual:1")]);
     drive(&mut studio, steps);
 
     // What the page wrote is what EDICT reads.
@@ -314,6 +316,7 @@ fn world_actions_are_made_and_edited_in_the_page_and_run_on_edict_alone() {
     assert_eq!(w.command_status("host:sell:1").unwrap().status, nexus::Status::Completed);
     assert_eq!(w.state().entities["individual:1"].attrs.get("sold"), Some(&Value::Bool(true)), "the action's effect committed with its command");
     assert_eq!(w.state().entities["individual:2"].attrs.get("sold"), Some(&Value::Bool(false)));
+    assert_eq!(w.projection("local:ada_sold"), Value::Bool(true), "the projection reads the individual's attribute");
     assert_eq!(at(&w, 2), [pair("local:sell", "individual:1"), pair("local:sell", "individual:2"), pair("local:haggle", "individual:1")], "the host's intent, then the decisions by score");
     // The same intent again is refused by the precondition, and nothing is committed for it.
     let events = w.events().len();

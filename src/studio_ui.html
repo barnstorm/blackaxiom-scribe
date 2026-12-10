@@ -1143,7 +1143,9 @@ function exprEditor(fk, e, onChange, cx) {
 }
 // A literal, with a picker when the position expects a known kind of identifier.
 function literalIn(fk, v, onChange, hint) {
-  const picks = { account: () => holders().map((e) => [accountOf(e.id), e.id]), entity: () => D("entities").map((e) => [e.id, e.id]),
+  // An entity or an account the society section makes (an individual, an account it opens) is one too.
+  const picks = { account: () => holders().map((e) => [accountOf(e.id), e.id]).concat((S.doc.society || []).filter((e) => e.command === "core:create_account" && e.params && e.params.id).map((e) => [e.params.id, e.params.id])),
+    entity: () => D("entities").map((e) => [e.id, e.id]).concat((S.doc.society || []).filter((e) => ["core:create_individual", "core:create_entity"].includes(e.command) && e.params && e.params.id).map((e) => [e.params.id, e.params.id + "  ·  " + e.command.replace("core:create_", "")])),
     resource: () => D("resources").map((r) => [r.id, label(r)]), entity_type: () => D("entity_types").map((t) => [t.id, label(t)]),
     relationship_kind: () => D("relationship_kinds").map((k) => [k.id, label(k)]),
     event_type: () => D("event_types").map((e) => [e.id, label(e)]).concat(S.catalog.events.map((e) => [e.type, e.type])) }[hint];

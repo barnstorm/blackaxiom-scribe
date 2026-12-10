@@ -96,6 +96,9 @@ struct Index<'a> {
     rel_kinds: BTreeMap<&'a str, &'a Value>,
     events: BTreeMap<&'a str, &'a Value>,
     entities: BTreeMap<&'a str, &'a Value>,
+    /// Entities the society section makes (an individual, a `core:create_entity` entry): they exist from tick 1, and
+    /// their attributes are not declared on a project type.
+    society_entities: BTreeSet<&'a str>,
     accounts: BTreeSet<String>,
     relationships: BTreeSet<&'a str>,
 }
@@ -216,13 +219,19 @@ pub fn compile(doc: &Value) -> Compiled {
     let holding: BTreeSet<&str> =
         types.iter().filter(|(_, t)| t.get("holds_resources").and_then(Value::as_bool).unwrap_or(false)).map(|(k, _)| *k).collect();
     let holds = |ty: &str| holding.contains(ty);
-    let accounts: BTreeSet<String> = entities.iter().filter(|(_, e)| holds(text(e, "type"))).map(|(id, _)| account_id(id)).collect();
+    let made_by = |commands: &[&str]| -> Vec<&Value> {
+        list(doc, "society").iter().filter(|e| commands.contains(&text(e, "command"))).filter_map(|e| e.get("params")).collect()
+    };
+    let society_entities: BTreeSet<&str> = made_by(&["core:create_individual", "core:create_entity"]).into_iter().map(|p| text(p, "id")).filter(|id| !id.is_empty()).collect();
+    let mut accounts: BTreeSet<String> = entities.iter().filter(|(_, e)| holds(text(e, "type"))).map(|(id, _)| account_id(id)).collect();
+    accounts.extend(made_by(&["core:create_account"]).into_iter().map(|p| text(p, "id").to_string()).filter(|id| !id.is_empty()));
     let ix = Index {
         types,
         resources: resources.keys().copied().collect(),
         rel_kinds,
         events,
         entities,
+        society_entities,
         accounts,
         relationships: relationships.keys().copied().collect(),
     };
@@ -629,6 +638,7 @@ fn check_expr(e: &Expr, cx: &ExprCtx, ix: &Index, path: &str, d: &mut Diags) {
             check_expr(ent, cx, ix, path, d);
             if let Some(id) = literal(ent) {
                 match ix.entities.get(id) {
+                    None if ix.society_entities.contains(id) => {}
                     None => unresolved(d, "entity", id),
                     Some(en) => {
                         let declared = ix.types.get(text(en, "type")).map_or(false, |t| list(t, "attributes").iter().any(|a| text(a, "key") == key));
