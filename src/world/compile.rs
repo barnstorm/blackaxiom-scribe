@@ -495,6 +495,9 @@ pub fn compile(doc: &Value) -> Compiled {
             }
         }
     }
+    if let Some(p) = &mut package {
+        general_state(doc, p, &ix, &mut d);
+    }
     for c in list(doc, "checks") {
         let path = format!("checks/{}", text(c, "id"));
         match Expr::parse(c.get("expr").unwrap_or(&Value::Null)) {
@@ -526,6 +529,90 @@ pub fn compile(doc: &Value) -> Compiled {
         }
     }
     Compiled { diagnostics: d.0, package: out_package, rule_order }
+}
+
+/// EDICT Addendum 01's declarative sections, each under the project section of its own name: collection
+/// definitions (`collections`, E3.2), procedures (`procedures`, E7.1, E7.2), stabilization rules (`stabilization`,
+/// ED-A015) and content invariants (`invariants`, E6). EDICT's own parser of each section judges a definition and
+/// its refusal is reported on it; what EDICT accepts and would read as nothing (a member type, a rule's entity type,
+/// an observer policy nobody declared; a field the bound entity never has) is reported by the editor at the field.
+/// The instances of these definitions are initial records written from `society` entries (`core:create_collection`,
+/// `core:activate_rule`, `core:open_window`), like every other record.
+fn general_state(doc: &Value, p: &mut WorldPackage, ix: &Index, d: &mut Diags) {
+    for section in ["collections", "procedures", "stabilization", "invariants"] {
+        ids(doc, section, d);
+    }
+    let is_type = |t: &str| ix.types.contains_key(t) || edict::builtin_vocabulary().symbols().any(|s| s.kind == nexus::SymbolKind::EntityType && s.id == t);
+    let policies: BTreeSet<&str> = list(doc, "observer_policies").iter().map(|x| if let Some(s) = x.as_str() { s } else { text(x, "id") }).chain([nexus::provider::PUBLIC_POLICY]).collect();
+    // What a stabilization rule's or an invariant's condition reads: the entity it is evaluated for.
+    let for_entity = ExprCtx { fields: Some(BTreeSet::from(["entity".to_string()])), in_event: true, strict: true };
+    let state_only = ExprCtx { fields: None, in_event: false, strict: true };
+    for x in list(doc, "collections") {
+        let path = format!("collections/{}", text(x, "id"));
+        if let Err(e) = p.content.add_collection_def(&without(x, &["label", "note"])) {
+            d.runtime(&path, e.message);
+            continue;
+        }
+        for m in list(x, "members").iter().filter_map(Value::as_str).filter(|m| !is_type(m)) {
+            d.error(&format!("{path}/members"), format!("{m:?} is no entity type, so nothing could ever be a member"));
+        }
+        let vis = text(x, "visibility");
+        if !vis.is_empty() && !policies.contains(vis) {
+            d.warn(&format!("{path}/visibility"), format!("observer policy {vis:?} is not declared, so nobody holds it and nobody but the world reads the collection in full"));
+        }
+    }
+    for x in list(doc, "procedures") {
+        let path = format!("procedures/{}", text(x, "id"));
+        if let Err(e) = p.content.add_procedure(&without(x, &["label", "note"])) {
+            d.runtime(&path, e.message);
+            continue;
+        }
+        // A resume condition is evaluated against the pending operation: its parameters, its id and its actor.
+        let resume = ExprCtx { fields: None, in_event: true, strict: false };
+        for (si, st) in list(x, "steps").iter().enumerate() {
+            for (oi, op) in list(st, "operations").iter().enumerate() {
+                if let Some(c) = op.get("resume_condition") {
+                    if let Ok(e) = Expr::parse(c) {
+                        check_expr(&e, &resume, ix, &format!("{path}/steps/{si}/operations/{oi}/resume_condition"), d);
+                    }
+                }
+            }
+        }
+    }
+    for x in list(doc, "stabilization") {
+        let path = format!("stabilization/{}", text(x, "id"));
+        if let Err(e) = p.content.add_stabilization(&without(x, &["label", "note"])) {
+            d.runtime(&path, e.message);
+            continue;
+        }
+        let ty = text(x, "entity_type");
+        if !is_type(ty) {
+            d.error(&format!("{path}/entity_type"), format!("{ty:?} is no entity type, so the rule is evaluated for nothing"));
+        }
+        let rule = p.content.stabilization.iter().find(|r| r.id == text(x, "id")).expect("rule just added").clone();
+        check_expr(&rule.condition, &for_entity, ix, &format!("{path}/condition"), d);
+        check_effects(&rule.effects, &for_entity, ix, &path, d);
+    }
+    for x in list(doc, "invariants") {
+        let path = format!("invariants/{}", text(x, "id"));
+        if let Err(e) = p.content.add_invariant(&without(x, &["label", "note"])) {
+            d.runtime(&path, e.message);
+            continue;
+        }
+        let ty = text(x, "entity_type");
+        if !ty.is_empty() && !is_type(ty) {
+            d.error(&format!("{path}/entity_type"), format!("{ty:?} is no entity type, so the invariant is checked for nothing"));
+        }
+        let inv = p.content.invariants.iter().find(|i| i.id == text(x, "id")).expect("invariant just added").clone();
+        check_expr(&inv.condition, if ty.is_empty() { &state_only } else { &for_entity }, ix, &format!("{path}/condition"), d);
+    }
+    // What a procedure permits must be something the world can do, at a cost in something it counts (E12.2).
+    if let Err(e) = edict::general::validate(&p.content) {
+        // EDICT names the procedure first: "procedure <namespace>:<name>: ...".
+        let id = e.message.strip_prefix("procedure ").map(|m| m.splitn(3, ':').take(2).collect::<Vec<_>>().join(":")).unwrap_or_default();
+        let path = if list(doc, "procedures").iter().any(|x| text(x, "id") == id) { format!("procedures/{id}") } else { "procedures".to_string() };
+        d.runtime(&path, e.message);
+    }
 }
 
 /// Where an invariant the initial state breaks was declared: a resource's conservation (EDICT 12.2: "conservation
@@ -626,7 +713,14 @@ fn check_expr(e: &Expr, cx: &ExprCtx, ix: &Index, path: &str, d: &mut Diags) {
             } else if let Some(fields) = &cx.fields {
                 let head = p[0].as_str();
                 if !head.starts_with('$') && !fields.contains(head) {
-                    d.warn(path, format!("the triggering event has no field {head:?}; this reads as unknown"));
+                    // Where nothing but the named fields is ever bound (a stabilization rule's or an invariant's
+                    // entity), a field outside them is a mistake, not an event of another shape.
+                    let msg = format!("the triggering event has no field {head:?}; this reads as unknown");
+                    if cx.strict {
+                        d.error(path, msg)
+                    } else {
+                        d.warn(path, msg)
+                    }
                 } else if head.starts_with('$') && !schema::EVENT_METADATA.iter().any(|(n, _)| *n == head) {
                     d.warn(path, format!("{head} is not event metadata; this reads as unknown"));
                 }

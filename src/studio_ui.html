@@ -375,6 +375,8 @@ function exprText(e) {
   if ("lit" in e) return JSON.stringify(e.lit);
   if ("event_field" in e) return "event." + e.event_field;
   if (e.attr) return exprText(e.attr.entity) + "." + e.attr.key;
+  if (e.record) return e.record.collection + "[" + exprText(e.record.id) + "]." + e.record.field;
+  if (e.derived) return exprText(e.derived.entity) + "." + e.derived.field + " (derived)";
   if (e.balance) return "balance(" + exprText(e.balance.account) + ", " + e.balance.resource + ")";
   if (e.rand) return "random(" + e.rand.bound + ")";
   if (e.map) return "{" + Object.entries(e.map).map(([k, v]) => k + ": " + exprText(v)).join(", ") + "}";
@@ -1106,17 +1108,19 @@ function exprKind(e) {
   if (e === null || typeof e !== "object" || Array.isArray(e) || "lit" in e) return "value";
   if ("event_field" in e) return "event_field";
   if (e.balance) return "balance"; if (e.attr) return "attr"; if (e.rand) return "rand"; if (e.map) return "map"; if (e.op) return "op";
+  if (e.record) return "record"; if (e.derived) return "derived";
   return "value";
 }
 function exprDefault(kind, cx) {
   const acct = holders()[0] ? accountOf(holders()[0].id) : "";
   return { value: 0, event_field: { event_field: (cx.fields && cx.fields[0]) || "" }, balance: { balance: { account: acct, resource: (D("resources")[0] || {}).id || "" } },
-    attr: { attr: { entity: (D("entities")[0] || {}).id || "", key: "" } }, op: { op: "lt", args: [0, 0] }, rand: { rand: { stream: "default", bound: 10 } }, map: { map: {} } }[kind];
+    attr: { attr: { entity: (D("entities")[0] || {}).id || "", key: "" } }, op: { op: "lt", args: [0, 0] }, rand: { rand: { stream: "default", bound: 10 } }, map: { map: {} },
+    record: { record: { collection: (S.forms.record_collections || [])[0] || "", id: "", field: "" } }, derived: { derived: { entity: (D("entities")[0] || {}).id || "", field: "" } } }[kind];
 }
 // cx: { fields: payload fields of the triggering event or null, event: whether an event is available, hint: kind of literal expected }
 function exprEditor(fk, e, onChange, cx) {
   const kind = exprKind(e);
-  const kinds = [["value", "value"], cx.event ? ["event_field", "event field"] : null, ["balance", "balance of"], ["attr", "attribute of"], ["op", "compare / combine"], ["map", "record"], ["rand", "random"]].filter(Boolean);
+  const kinds = [["value", "value"], cx.event ? ["event_field", "event field"] : null, ["balance", "balance of"], ["attr", "attribute of"], ["derived", "derived value of"], ["record", "field of a record"], ["op", "compare / combine"], ["map", "record"], ["rand", "random"]].filter(Boolean);
   const top = [selectIn(fk + ".k", kind, kinds, (k) => onChange(exprDefault(k, cx)))];
   let args = null;
   const sub = (key, child, set, hint) => exprEditor(fk + "." + key, child, set, Object.assign({}, cx, { hint }));
@@ -1131,6 +1135,16 @@ function exprEditor(fk, e, onChange, cx) {
   } else if (kind === "attr") {
     top.push(textIn(fk + ".key", e.attr.key, (v) => onChange({ attr: { entity: e.attr.entity, key: v } }), { placeholder: "attribute name" }));
     args = [h("div", { class: "lbl" }, "of entity"), sub("e", e.attr.entity, (v) => onChange({ attr: { entity: v, key: e.attr.key } }), "entity")];
+  } else if (kind === "derived") {
+    top.push(textIn(fk + ".fld", e.derived.field, (v) => onChange({ derived: { entity: e.derived.entity, field: v } }), { placeholder: "derived field" }));
+    args = [h("div", { class: "lbl" }, "of entity"), sub("e", e.derived.entity, (v) => onChange({ derived: { entity: v, field: e.derived.field } }), "entity")];
+  } else if (kind === "record") {
+    // A record of the world's state (a collection instance, an active rule, a window...): its collection, its id and
+    // the field read (a dotted path), as EDICT reads it (Addendum 01 E3.2: "membership ... visible to rules").
+    const at = (k, v) => onChange({ record: Object.assign({}, e.record, { [k]: v }) });
+    top.push(selectIn(fk + ".c", e.record.collection, (S.forms.record_collections || []).map((c) => [c, c]), (v) => at("collection", v)),
+      textIn(fk + ".fld", e.record.field, (v) => at("field", v), { placeholder: "field", class: "mono" }));
+    args = [h("div", { class: "lbl" }, "the record"), sub("i", e.record.id, (v) => at("id", v))];
   } else if (kind === "rand") {
     top.push("below", intIn(fk + ".b", e.rand.bound, (v) => onChange({ rand: { stream: e.rand.stream, bound: v || 1 } }), { min: 1 }),
       textIn(fk + ".s", e.rand.stream, (v) => onChange({ rand: { stream: v || "default", bound: e.rand.bound } }), { title: "Named random stream; each stream is reproducible from the seed" }));
@@ -3148,6 +3162,10 @@ Object.assign(LIFE_OPTS, {
   dimensions: () => (S.doc.society || []).filter((e) => e.command === "core:define_dimension" && e.params).map((e) => [e.params.name, e.params.name]).concat(D("relationship_kinds").map((k) => [k.id, label(k)])),
   operations: () => [["*", "every operation"]].concat(D("world_actions").map((a) => [a.id, label(a) + "  ·  world action"]), allCommands().map((c) => [c.command, c.command])),
   authorityScopes: () => formIds("authority_scopes"),
+  memberTypes: () => D("entity_types").map((t) => [t.id, label(t)]).concat(uses("world") ? S.forms.engine_entity_types : []),
+  observerPolicies: () => formIds("observer_policies"),
+  collectionDefs: () => formIds("collections"),
+  procedureDefs: () => formIds("procedures"),
   units: () => formIds("units"),
   resultTypes: () => formIds("result_types"),
   actionCommands: () => allCommands().map((c) => [c.command, c.command.replace("core:", "") + " — " + c.summary]),
@@ -3187,7 +3205,10 @@ function allCommands() {
 }
 const commandOf = (c) => allCommands().find((x) => x.command === c);
 // What an expression may read: an intent's parameters and actor_id, or the state only.
-const formCx = (f, def) => (f.cx === "intent" ? { fields: ((def && def.inputs) || []).concat(["actor_id"]), event: true } : { fields: null, event: false });
+// A stabilization rule's or an invariant's expressions read the entity they are evaluated for, as the event field
+// `entity`; a procedure's resume condition reads the pending operation.
+const formCx = (f, def) => (f.cx === "intent" ? { fields: ((def && def.inputs) || []).concat(["actor_id"]), event: true } : f.cx === "entity" ? { fields: ["entity"], event: true }
+  : f.cx === "operation" ? { fields: null, event: true } : { fields: null, event: false });
 function exprControl(fk, f, v, set, def) {
   if (v === undefined && f.optional) return h("button", { "data-fk": fk + ".add", onclick: () => set(clone(f.def)) }, "+ " + f.label);
   return [exprEditor(fk, v === undefined ? clone(f.def === undefined ? 0 : f.def) : v, set, formCx(f, def)),

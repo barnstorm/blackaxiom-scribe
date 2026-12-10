@@ -671,6 +671,22 @@ pub fn world_uses(doc: &Value) -> Vec<Use> {
             walk(step, &format!("scenarios/{}/steps/{}", text(s, "id"), text(step, "id")), "world", &mut out);
         }
     }
+    // Addendum 01's general-purpose state: the types a collection holds, the type a stabilization rule or an
+    // invariant is evaluated for, and what their expressions and a procedure's costs name.
+    for c in list(doc, "collections") {
+        for m in list(c, "members").iter().filter_map(Value::as_str) {
+            push(&mut out, "entity_type", m, &format!("collections/{}", text(c, "id")), "world");
+        }
+    }
+    for section in ["stabilization", "invariants", "procedures"] {
+        for x in list(doc, section) {
+            let path = format!("{section}/{}", text(x, "id"));
+            if let Some(t) = x.get("entity_type").and_then(Value::as_str) {
+                push(&mut out, "entity_type", t, &path, "world");
+            }
+            walk(x, &path, "world", &mut out);
+        }
+    }
     out
 }
 

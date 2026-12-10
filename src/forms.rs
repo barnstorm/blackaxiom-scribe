@@ -26,19 +26,26 @@
 //!   archetype's goals, actions and preferences, which make it a profile); and `actor_settings`, the kernel settings
 //!   the actor package carries. ANIMUS's own loader and `AgentPackage::validate` judge what they write.
 //!
+//! - Addendum 01 (BA-CAR-001 SC-01 batch 3): `kinds` for collection definitions, procedures, stabilization rules and
+//!   content invariants (EDICT Addendum 01 E3.2, E7.2, ED-A015, E6), and the `society` forms of the general commands,
+//!   whose record collections (collection instances, active rule instances, procedure windows) are groups of their
+//!   own; `record_collections`, what a `record` expression may read.
 //! - The narrative view's own inspectors (OMEN) take `narrative_capabilities` (what a pack may require of its world)
 //!   and `trial_expectations` (what a trial can be held to) from here.
 //!
 //! Every form edits a copy of the definition and writes back only the field it changed, so a field the form does
 //! not show is kept as it was (SC-01.T3).
 
-use edict::schema::{CommandSpec, ParamSpec, CORE_COMMANDS, SOCIETY_COMMANDS};
+use edict::schema::{CommandSpec, ParamSpec, CORE_COMMANDS, GENERAL_COMMANDS, SOCIETY_COMMANDS};
 use edict::INITIAL_COLLECTIONS;
 use nexus::{FieldType, Value};
 
-/// The commands whose collections are Addendum 01's general-purpose state (collections, active rules, windows).
-/// Their authoring is a later batch; their entries are kept as written.
-const GENERAL_COLLECTIONS: [&str; 3] = ["collections", "active_rules", "windows"];
+/// The record collections of Addendum 01's general-purpose state that the `society` section writes (EDICT
+/// `initial`: collection instances, active rule instances and procedure windows), with their titles.
+pub const GENERAL_GROUPS: [(&str, &str); 3] = [("collections", "Collection instances"), ("active_rules", "Active rule instances"), ("windows", "Procedure windows")];
+
+/// The kinds of an active rule instance (EDICT Addendum 01 E4.2; `edict::ActiveRuleKind`).
+const ACTIVE_RULE_KINDS: [&str; 6] = ["derived_modifier", "cost_modifier", "restriction", "replacement", "prevention", "stabilization"];
 
 /// The record collections of the `society` section, in the order the page lists them, with their titles.
 pub const SOCIETY_GROUPS: [(&str, &str); 17] = [
@@ -166,26 +173,49 @@ fn param_field(p: &ParamSpec) -> Value {
 
 fn command_form(c: &CommandSpec) -> Value {
     let collection = INITIAL_COLLECTIONS.iter().find(|x| x.command == c.command);
+    let fields = c
+        .params
+        .iter()
+        .map(|p| {
+            let f = param_field(p);
+            // A parameter EDICT types as a string that names a definition of the content: what to pick it from.
+            let named = match (c.command, p.name) {
+                ("core:create_collection", "definition") => Some(with(field("params.definition", "definition", "pick", "A collection definition of the content."), vec![("opts", s("collectionDefs"))])),
+                ("core:open_window", "procedure") => Some(with(field("params.procedure", "procedure", "pick", "A procedure of the content."), vec![("opts", s("procedureDefs"))])),
+                ("core:activate_rule", "kind") => Some(with(
+                    field("params.kind", "kind", "select", "What the rule instance does to its target (Addendum 01 E4.2)."),
+                    vec![("options", Value::List(ACTIVE_RULE_KINDS.iter().map(|k| Value::List(vec![s(k), s(&k.replace('_', " "))])).collect()))],
+                )),
+                _ => None,
+            };
+            match (named, f) {
+                (Some(mut n), Value::Map(old)) => {
+                    for k in ["required", "param_kind"] {
+                        n.push((k, old[k].clone()));
+                    }
+                    done(n)
+                }
+                (_, f) => f,
+            }
+        })
+        .collect();
     Value::map([
         ("command", s(c.command)),
         ("summary", s(c.summary)),
         ("society", edict::domain::is_command(c.command).into()),
         ("collection", collection.map_or(Value::Null, |x| s(x.collection))),
         ("key", Value::List(collection.map_or(&[][..], |x| x.key).iter().map(|k| s(k)).collect())),
-        ("fields", Value::List(c.params.iter().map(param_field).collect())),
+        ("fields", Value::List(fields)),
     ])
 }
 
-/// The forms of the `society` section: every society command and every core command, by EDICT's signatures.
+/// The forms of the `society` section: every society command, every core command and every command of Addendum 01's
+/// general-purpose state, by EDICT's signatures.
 fn society() -> Value {
-    let commands: Vec<Value> = SOCIETY_COMMANDS
-        .iter()
-        .chain(CORE_COMMANDS.iter())
-        .filter(|c| !INITIAL_COLLECTIONS.iter().any(|x| x.command == c.command && GENERAL_COLLECTIONS.contains(&x.collection)))
-        .map(command_form)
-        .collect();
+    let commands: Vec<Value> = SOCIETY_COMMANDS.iter().chain(CORE_COMMANDS.iter()).chain(GENERAL_COMMANDS.iter()).map(command_form).collect();
     let groups: Vec<Value> = SOCIETY_GROUPS
         .iter()
+        .chain(GENERAL_GROUPS.iter())
         .map(|(collection, title)| {
             let command = INITIAL_COLLECTIONS.iter().find(|x| x.collection == *collection).map_or("", |x| x.command);
             Value::map([("collection", s(collection)), ("command", s(command)), ("title", s(title))])
@@ -467,6 +497,141 @@ fn engine_entity_types() -> Value {
     )
 }
 
+// ------------------------------------------------------------------------------------------------ Addendum 01 (EDICT)
+
+/// A collection definition (EDICT Addendum 01 E3.2: "membership types, capacity, uniqueness, order semantics,
+/// visibility, and permitted mutations"; `edict::CollectionDefinition::parse` reads these keys).
+fn collection() -> Value {
+    kind(
+        "collection",
+        "collections",
+        "structure",
+        "Collection",
+        "Collections",
+        "What a collection may hold and how it may change: a deck, a hand, a queue, a roster. Its instances are records the world changes only through its collection commands, in one transaction each; a move between exclusive collections removes and inserts together.",
+        "collection",
+        "type",
+        false,
+        Value::map([("label", s("New collection")), ("kind", s("set"))]),
+        vec![
+            done(with(
+                field("kind", "Kind", "select", "A set and a keyed collection hold each record once, in canonical order; a sequence keeps the order it is given, which is state; a multiset may hold a record more than once, up to its capacity."),
+                vec![("options", options(&[("set", "set: unordered, unique"), ("sequence", "sequence: ordered, unique"), ("multiset", "multiset: repeats, bounded"), ("keyed", "keyed: unique under keys")])), ("def", s("set"))],
+            )),
+            done(with(field("members", "Holds entities of type", "checks", "None ticked: any entity."), vec![("opts", s("memberTypes"))])),
+            done(with(field("capacity", "Capacity", "int", "At most this many. Empty: unbounded (a multiset needs one)."), vec![("min", 1.into()), ("blank", true.into())])),
+            done(with(field("exclusive", "", "bool", "A record in an exclusive collection is in no other exclusive collection; it reaches another by a move."), vec![("text", s("Exclusive"))])),
+            done(with(field("visibility", "Read in full by holders of", "pick", "An observer policy. Empty: everyone reads it."), vec![("opts", s("observerPolicies"))])),
+            done(with(field("others", "Everyone else sees", "select", "Of an instance they may not read in full."), vec![("options", options(&[("none", "nothing, not even that it exists"), ("size", "its size"), ("members", "who is in it, never the order")])), ("def", s("none"))])),
+            done(with(field("mutations", "Permits", "checks", "None ticked: every change its kind can have."), vec![("options", options(&edict::general::MUTATIONS.map(|m| (m, m))))])),
+            done(with(field("renew_incarnation", "", "bool", "A reference to the incarnation a record had before it entered no longer resolves (E3.3)."), vec![("text", s("Entering it renews a record's incarnation"))])),
+            done(field("stream", "A shuffle draws from the random stream", "mono", "Empty: one stream per instance.")),
+        ],
+    )
+}
+
+/// A procedure (Addendum 01 E7.1, E7.2: "procedure ID, instance ID, phase or step, eligible actors, permitted
+/// operation classes, selection policy, deadline or work limit, and transition rules"; `edict::ProcedureDefinition`).
+fn procedure() -> Value {
+    let cost = done(with(
+        field("cost", "Costs", "rows", "Paid from the submitter's account when the operation is accepted."),
+        vec![
+            ("one", s("cost")),
+            ("make", Value::map([("resource", s("")), ("quantity", 1.into())])),
+            ("cols", Value::List(vec![done(with(field("resource", "Resource", "select", ""), vec![("opts", s("resources"))])), done(with(field("quantity", "Quantity", "int", ""), vec![("min", 1.into()), ("def", 1.into())]))])),
+        ],
+    ));
+    let operation = Value::List(vec![
+        done(with(field("action", "Operation", "pick", "A world action or a command the step permits."), vec![("opts", s("operations"))])),
+        cost,
+        done(with(field("on_cancel", "If it is cancelled, its cost is", "select", "Costs paid at acceptance are not refunded unless the class says so (E5.2)."), vec![("options", options(&[("keep", "kept"), ("refund", "refunded")])), ("def", s("keep"))])),
+        done(with(
+            field("resume_condition", "Still permitted only when", "expr", "Evaluated again when the operation resolves, on the pending operation: its parameters, operation and actor."),
+            vec![("cx", s("operation")), ("optional", true.into()), ("def", Value::map([("op", s("eq")), ("args", Value::List(vec![true.into(), true.into()]))]))],
+        )),
+    ]);
+    kind(
+        "procedure",
+        "procedures",
+        "behaviour",
+        "Procedure",
+        "Procedures",
+        "Which operations each step of a turn, a phase or a hearing permits, how the eligible actors' choices are collected and in what order pending operations resolve. A window of it is opened for its actors; a step advances when nothing is pending and every actor has passed, and the window closes after the last.",
+        "procedure",
+        "inject",
+        false,
+        Value::map([("label", s("New procedure")), ("steps", Value::List(vec![]))]),
+        vec![
+            done(with(field("selection", "Choices are collected", "select", ""), vec![("options", options(&[("sequential", "in turn, by priority and passes"), ("simultaneous", "all at once, concealed until all are in")])), ("def", s("sequential"))])),
+            done(with(field("order", "Pending operations resolve", "select", ""), vec![("options", options(&[("lifo", "last in, first out"), ("fifo", "first in, first out"), ("priority", "highest priority first"), ("selected", "as an actor selects")])), ("def", s("lifo"))])),
+            done(with(field("reset_passes_on_submit", "", "bool", "The others must pass again before anything resolves."), vec![("def", true.into()), ("text", s("A submission clears the passes"))])),
+            done(with(field("work_limit", "At most (operations resolved in a window)", "int", "Empty: no limit."), vec![("min", 1.into()), ("blank", true.into())])),
+            done(with(field("deadline_ticks", "A window expires after (ticks)", "int", "Unless its opening names a deadline. Empty: never."), vec![("min", 1.into()), ("blank", true.into())])),
+            done(with(
+                field("steps", "Steps, in order", "rows", "Each step permits its operations; a step with none is a pause every actor passes through."),
+                vec![
+                    ("one", s("step")),
+                    ("make", Value::map([("id", s("main")), ("operations", Value::List(vec![]))])),
+                    (
+                        "cols",
+                        Value::List(vec![
+                            done(field("id", "Step", "mono", "")),
+                            done(with(field("operations", "Permits", "rows", ""), vec![("one", s("operation")), ("make", Value::map([("action", s("")), ("cost", Value::List(vec![])), ("on_cancel", s("keep"))])), ("cols", operation)])),
+                        ]),
+                    ),
+                ],
+            )),
+        ],
+    )
+}
+
+/// A stabilization rule (Addendum 01 ED-A015: "evaluation boundary, condition, effects, priority or simultaneous
+/// group, and termination policy"; `edict::StabilizationRule`). The termination policy is the round limit: a rule
+/// that still applies after it aborts the unit, the only policy EDICT has.
+fn stabilization_rule() -> Value {
+    kind(
+        "stabilization_rule",
+        "stabilization",
+        "behaviour",
+        "Stabilization rule",
+        "Stabilization rules",
+        "What must be settled before a boundary ends: for each entity of the type the condition holds for, the effects are applied, group by group, and every condition is read again until none applies. A rule that still applies after its round limit aborts the tick or the procedure boundary, so no unsettled state is committed.",
+        "stabilize",
+        "rule",
+        false,
+        Value::map([("label", s("New stabilization rule")), ("condition", Value::map([("op", s("eq")), ("args", Value::List(vec![true.into(), true.into()]))])), ("effects", Value::List(vec![]))]),
+        vec![
+            done(with(field("boundary", "Settled at", "select", ""), vec![("options", options(&[("both", "every tick and every procedure boundary"), ("tick", "the end of every tick"), ("procedure", "every procedure boundary")])), ("def", s("both"))])),
+            done(with(field("group", "Group", "int", "Rules of one group read one state and apply together; lower groups first. Empty: 0."), vec![("blank", true.into())])),
+            done(with(field("entity_type", "For each entity of type", "select", "Bound as the event field entity."), vec![("opts", s("entityTypes"))])),
+            done(with(field("condition", "When", "expr", "Read for each entity of the type."), vec![("cx", s("entity"))])),
+            done(with(field("effects", "Then", "effects", "Applied together; if one is refused the unit is aborted."), vec![("cx", s("entity"))])),
+            done(with(field("max_iterations", "Rounds before the unit is aborted", "int", "Empty: 8."), vec![("min", 1.into()), ("blank", true.into())])),
+        ],
+    )
+}
+
+/// A content invariant (Addendum 01 E6: "Storage invariants must hold at every commitment boundary";
+/// `edict::InvariantDef`).
+fn invariant() -> Value {
+    kind(
+        "invariant",
+        "invariants",
+        "behaviour",
+        "Invariant",
+        "Invariants",
+        "A condition that holds at every committed boundary: a transaction that would break it is refused and leaves the state as it was. For each entity of a type, or once.",
+        "invariant",
+        "rule",
+        false,
+        Value::map([("label", s("New invariant")), ("condition", Value::map([("op", s("eq")), ("args", Value::List(vec![true.into(), true.into()]))]))]),
+        vec![
+            done(with(field("entity_type", "For each entity of type", "select", "Bound as the event field entity. Empty: checked once, on the state."), vec![("opts", s("entityTypes"))])),
+            done(with(field("condition", "Holds", "expr", ""), vec![("cx", s("entity"))])),
+        ],
+    )
+}
+
 // ------------------------------------------------------------------------------------------------ narrative (OMEN)
 
 /// The capabilities a content pack may require of its world provider (NEXUS `cap`), for the project's declared
@@ -742,7 +907,7 @@ fn actor_settings() -> Value {
 
 /// The catalogue the studio page renders the world view's and the actors view's forms from (`GET /api/state`: `forms`).
 pub fn catalog() -> Value {
-    let mut kinds = vec![world_action(), projection(), end_condition()];
+    let mut kinds = vec![world_action(), projection(), end_condition(), collection(), procedure(), stabilization_rule(), invariant()];
     kinds.extend(shared_kinds());
     for k in &mut kinds {
         if let Value::Map(m) = k {
@@ -758,6 +923,7 @@ pub fn catalog() -> Value {
         ("settings", settings()),
         ("actor_fields", actor_fields()),
         ("actor_settings", actor_settings()),
+        ("record_collections", Value::List(edict::rules::READABLE_COLLECTIONS.iter().map(|c| s(c)).collect())),
         ("narrative_capabilities", Value::List(CAPABILITIES.iter().map(|c| s(c)).collect())),
         ("trial_expectations", Value::List(crate::narrative::EXPECTATIONS.iter().map(|c| s(c)).collect())),
     ])

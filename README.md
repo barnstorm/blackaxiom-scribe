@@ -5,8 +5,8 @@ onto it, shaped by what that engine is for. Anything defined in one view is avai
 
 | View | Engine | What you author | How you test it |
 |---|---|---|---|
-| World · Structure | EDICT | entity types, resources, event types, relationships, instances, the society (places, individuals, institutions, offices, facts, beliefs, goals, commitments, grants, channels, tasks, setup commands), the shared kinds (attributes, units, predicates, capabilities, result types, time types, authority scopes, observer policies, transitions, host actions) | compiled to a real initial state on every edit |
-| World · Behaviour | EDICT | rules (when / if / then), world actions, projections, end conditions, test steps, checks | scenario run: accepted or refused, what changed, which rule caused it |
+| World · Structure | EDICT | entity types, resources, event types, relationships, instances, the society (places, individuals, institutions, offices, facts, beliefs, goals, commitments, grants, channels, tasks, collection instances, active rule instances, procedure windows, setup commands), collection definitions, the shared kinds (attributes, units, predicates, capabilities, result types, time types, authority scopes, observer policies, transitions, host actions) | compiled to a real initial state on every edit |
+| World · Behaviour | EDICT | rules (when / if / then), world actions, projections, end conditions, procedures, stabilization rules, invariants, test steps, checks | scenario run: accepted or refused, what changed, which rule caused it |
 | Narrative · Progressions | OMEN | progressions (version, arcs, completion condition, activation triggers), beats (selection, repetition, timing, failure, invalidation, visibility), outcomes and their order, connections and their tokens, obligations (escalation, deadline disposition), roles, constraints, outcome groups, the capabilities the pack needs | trial run: which beats happened, which did not and why, and whether each expectation held |
 | Actors · Goals & actions | ANIMUS | needs, goals, actions (what an actor must believe, what it expects), and actors with starting beliefs | actors run: what each actor wanted, planned and did, and why it had no plan |
 
@@ -48,7 +48,12 @@ not; a role's binding; an assertion; an obligation's state; the progression's): 
 in the studio and makes `scribe run` exit non-zero. What OMEN's loader refuses is reported at the part, and at the
 condition or effect, it refuses; what OMEN would read differently without a word (an unknown control policy, a closing
 status that is not terminal, a repeat of 0, an outcome group no count satisfies, a condition, an escalation or a
-constraint naming a beat the progression lacks) is reported by the editor at the field. Tests: `tests/authoring_omen_ext.rs`, through the page and then on OMEN alone.
+constraint naming a beat the progression lacks) is reported by the editor at the field. The world view's forms do the
+same for EDICT Addendum 01: collection definitions, procedures (steps, permitted operations, their costs and what a
+cancellation does to them), stabilization rules and content invariants are made in its forms, checked by EDICT's own
+parser of each section and by `edict::general::validate`, and exported in the world package, which EDICT loads and
+runs alone; the instances of them (collection instances, active rule instances, procedure windows) are society
+entries. Tests: `tests/authoring_omen_ext.rs`, through the page and then on OMEN or EDICT alone.
 
 **Actor forms from the same catalogue.** The actors view's forms for sensor rules, inference rules, activities,
 routines and decision profiles (with their goal and plan stages), the fields the goal, action, actor and archetype
@@ -349,7 +354,7 @@ Tests: `tests/inspector.rs`.
 These are gaps in authoring, not in the engines. Something with no form here may still be specified and run by its engine; check the engine before concluding it is missing.
 
 - Actors: every field of ANIMUS's agent package has a form (see the table above). A goal's execution window and an actor's visibility policies are not in ANIMUS's package, which has no field for them: the kernel takes both from a host (`set_goal_temporal`, `set_agent_observer_policies`), so they are written to the actor bindings, SCRIBE's actors runs apply them, and a host applies them the same way (`blackaxiom-host`'s session does not read the bindings yet, so a living run does not apply them). A goal's or an action's `interruptible` is consulted by ANIMUS: an uninterruptible goal is not replaced before it is met, no longer eligible or failed, and an uninterruptible action under way runs to its outcome when urgent work interrupts its activity (tested in `tests/authoring_animus.rs`). In a project that does not use the world module, the shared names an actor package needs (predicates, capabilities, event types, observer policies) have no form, because their forms are in the world view. World events do not yet reach actors as observations in an actors run (a run tells them facts, and confirms an action's expected result when it succeeds); actor actions do not yet feed narrative trials.
-- World: EDICT Addendum 01's content (collections, procedures, stabilization rules, invariants) and its society entries (collection instances, active rules, windows) have no form; they are kept as written. A world action's form has no fields for what EDICT's action definition does not read (EDICT 14.2's execution mode, reservations, outcome alternatives, cancellation and failure effects).
+- World: a world action's form has no fields for what EDICT's action definition does not read (EDICT 14.2's execution mode, reservations, outcome alternatives, cancellation and failure effects).
 - Imports: the `imports` list is edited in `project.json` (the studio's state lists what resolved and every finding, and an imported definition is marked in the Shared symbols index, but the page has no form for the list); a version requirement is one exact version; an imported action is a signature only.
 - Living runs: steps, the stand-in host's policy and expectations are JSON fields inside the run's form.
 - Inspector: a record is of a living run only (world scenarios, narrative trials and actors runs are not recorded); the studio's Inspector shows the history, a state query, a comparison and a branch as tables and text, with no timeline or side-by-side canvas (specification 21 and 22); the page's history form has no field for intent or correlation (the command line and the endpoint read them); a comparison of a branch with its origin runs the origin on again from the checkpoint, which costs a run.

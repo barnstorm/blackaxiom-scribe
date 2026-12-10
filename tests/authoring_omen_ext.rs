@@ -1,6 +1,8 @@
-//! OMEN authoring in the studio (BA-CAR-001 SC-01, batch 3): every part of an OMEN graph the narrative view had no
-//! control for gets one, and each is taken through create, edit, validate, save and export, then loaded by
-//! `omen::load::content_pack` and run by OMEN alone (SCRIBE AUT-003: "Authors shall be able to edit every
+//! OMEN authoring in the studio and EDICT Addendum 01 authoring (BA-CAR-001 SC-01, batch 3): every part of an OMEN
+//! graph the narrative view had no control for gets one, and each is taken through create, edit, validate, save and
+//! export, then loaded by `omen::load::content_pack` and run by OMEN alone; Addendum 01's declarative sections
+//! (collections, procedures, stabilization, invariants and the general initial records) are authored in the world
+//! view, exported in the world package and run by EDICT alone (SCRIBE AUT-003: "Authors shall be able to edit every
 //! supported declarative definition without writing executable code"; section 8: "Expose all fields defined by the
 //! runtime schema"; guidance 4.1 and 4.3).
 //!
@@ -9,7 +11,8 @@
 //! the controls the page renders (found by their `data-fk`), and gives back the document the page posted. The
 //! document then goes through the studio's real path (`POST /api/doc`, `GET /api/state`, `POST /api/export`), and the
 //! exported content pack is loaded with `omen::load::content_pack` and run with `omen::OmenDomain` against OMEN's
-//! reference narrative world, a stand-in for whatever fills the world slot.
+//! reference narrative world, a stand-in for whatever fills the world slot. The world package is loaded with
+//! `edict::WorldPackage::from_value` and run by `edict::World`.
 
 use nexus::{json, Value};
 use omen::{ContentPack, DomainConfig, OmenDomain, ReferenceNarrativeWorld};
@@ -54,6 +57,8 @@ fn see(text: &str) -> Value {
     step(&[("do", "see"), ("text", text)])
 }
 const NARRATIVE: &str = "Progressions";
+const BEHAVIOUR: &str = "Behaviour";
+const STRUCTURE: &str = "Structure";
 
 /// Runs the studio page's script under Node on the studio's current state, does `steps` on its controls, and posts
 /// the document the page ended with to the studio (`POST /api/doc`, as the page does). Returns the studio's state.
@@ -1205,5 +1210,284 @@ fn save_and_reload_keep_unedited_fields_and_references() {
     assert_eq!(gd.obligations["story:loan"].escalation[0].after_ticks, 4);
     assert_eq!(gd.roles["story:heir"].required_fact.as_deref(), Some("story:secret"));
     assert_eq!(gd.outcome_groups[0].member_outcomes, vec![("story:opening".to_string(), "done".to_string())]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------------------------------------------------------------ EDICT Addendum 01
+
+/// The world the Addendum 01 fixtures author their general-purpose state in: cards, creatures with an endurance,
+/// players who hold sparks, and a world action that strikes a creature.
+const DUEL: &str = r#""project": {"id": "duel:project", "version": "1.0.0", "label": "Duel", "world_id": "duel", "seed": 41, "profile": "abstract_rules"},
+  "modules": {"world": true, "narrative": false, "actors": false},
+  "entity_types": [{"id": "duel:card", "label": "Card", "holds_resources": false, "attributes": []},
+    {"id": "duel:creature", "label": "Creature", "holds_resources": false, "attributes": [{"key": "endurance", "type": "int"}]},
+    {"id": "duel:player", "label": "Player", "holds_resources": true, "attributes": []}],
+  "units": ["spark"],
+  "resources": [{"id": "duel:spark", "label": "Spark", "unit": "spark", "precision": 1, "allow_debt": false, "max_per_account": null}],
+  "observer_policies": [{"id": "duel:seat_a"}],
+  "entities": [{"id": "card:1", "type": "duel:card", "attrs": {}}, {"id": "card:2", "type": "duel:card", "attrs": {}},
+    {"id": "creature:x", "type": "duel:creature", "attrs": {"endurance": 3}}, {"id": "creature:y", "type": "duel:creature", "attrs": {"endurance": 5}},
+    {"id": "player:a", "type": "duel:player", "attrs": {}, "balances": {"duel:spark": 5}}, {"id": "player:b", "type": "duel:player", "attrs": {}, "balances": {"duel:spark": 5}}],
+  "world_actions": [{"id": "duel:strike", "command": "core:set_attr", "inputs": ["target", "amount"],
+    "parameters": {"entity": {"event_field": "target"}, "key": "endurance", "value": {"op": "sub", "args": [{"attr": {"entity": {"event_field": "target"}, "key": "endurance"}}, {"event_field": "amount"}]}}}]"#;
+
+fn intent(id: &str, ty: &str, p: Value) -> nexus::Intent {
+    nexus::Intent { operation_id: id.into(), issuer_id: "host:test".into(), actor_ref: None, action_type: ty.into(), schema_version: 1, effective_tick: None, expected_revisions: Default::default(), execution_epoch: None, parameters: p }
+}
+
+fn items(w: &edict::World, coll: &str) -> Vec<String> {
+    w.state().rec("collections", coll).and_then(|c| c.get("items")).and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+fn exported_world(studio: &mut StudioState) -> (edict::WorldPackage, Value) {
+    let files = validate_and_export(studio);
+    let raw = files.iter().find(|(f, _)| f.ends_with(".edictpack.json")).map(|(_, v)| v.clone()).expect("the world package is exported");
+    // From here on only EDICT reads the package.
+    (edict::WorldPackage::from_value(&raw).expect("EDICT loads the exported world package"), raw)
+}
+
+/// What the duel does on EDICT alone: the shuffle the active restriction refuses, a strike through the priority
+/// window that the stabilization rule settles by moving the fallen creature to the discard, and the write the
+/// content invariant refuses. Returns (shuffle refused, field, discard, sparks left, strike status, cap refused).
+fn duel(wp: &edict::WorldPackage) -> (bool, Vec<String>, Vec<String>, i64, String, bool, Vec<String>) {
+    let mut w = wp.instantiate(false).unwrap();
+    let hand = items(&w, "hand:a");
+    w.submit_command(&intent("sh", "core:collection_shuffle", Value::map([("collection", "hand:a".into())]))).unwrap();
+    w.step().unwrap();
+    let shuffle_refused = w.command_status("sh").unwrap().code == Some(nexus::ErrorCode::PreconditionFailed);
+    let strike = intent(
+        "op:1",
+        "core:submit_operation",
+        Value::map([
+            ("id", "op:1".into()),
+            ("window", "win:1".into()),
+            ("actor", "player:a".into()),
+            ("operation", "duel:strike".into()),
+            ("account", "account:player:a".into()),
+            ("parameters", Value::map([("target", "creature:x".into()), ("amount", 3.into())])),
+        ]),
+    );
+    let pass = |n: &str, actor: &str| intent(n, "core:pass_window", Value::map([("window", "win:1".into()), ("actor", actor.into())]));
+    let r = w.resolve_boundary(&[strike, pass("p1", "player:a"), pass("p2", "player:b")], None).unwrap();
+    for rc in &r.receipts {
+        assert_eq!(rc.status, nexus::Status::Completed, "{} {:?}: {}", rc.operation_id, rc.code, rc.message);
+    }
+    let status = w.state().rec("pending_ops", "op:1").and_then(|o| o.get("status")).and_then(Value::as_str).unwrap_or("").to_string();
+    let sparks = w.state().accounts["account:player:a"].balance("duel:spark");
+    w.submit_command(&intent("cap", "core:set_attr", Value::map([("entity", "creature:y".into()), ("key", "endurance".into()), ("value", 11.into())]))).unwrap();
+    w.step().unwrap();
+    let cap_refused = w.command_status("cap").unwrap().status != nexus::Status::Completed && w.state().entities["creature:y"].attrs["endurance"] == Value::Int(5);
+    (shuffle_refused, items(&w, "field:1"), items(&w, "discard:1"), sparks, status, cap_refused, hand)
+}
+
+/// The page steps that author the duel's general-purpose state: three collection definitions, a procedure with an
+/// operation and its cost, a stabilization rule and an invariant, and the initial records that use them (three
+/// collection instances, an active restriction and an open window).
+fn duel_steps() -> Vec<Value> {
+    let mut s = vec![view(STRUCTURE)];
+    s.extend([add("Collections"), set("id", "duel:hand"), set("fm.kind", "sequence"), set("fm.members.duel:card", "1"), set("fm.capacity", "2"), set("fm.exclusive", "1"), set("fm.visibility", "duel:seat_a"), set("fm.others", "size"), set("fm.stream", "duel:shuffle")]);
+    s.extend([add("Collections"), set("id", "duel:field"), set("fm.kind", "set"), set("fm.members.duel:creature", "1"), set("fm.exclusive", "1")]);
+    s.extend([add("Collections"), set("id", "duel:discard"), set("fm.kind", "set"), set("fm.exclusive", "1"), set("fm.renew_incarnation", "1"), set("fm.mutations.insert", "1"), set("fm.mutations.move", "1")]);
+    s.extend([add("Collection instances"), set("fm.params.id", "field:1"), set("fm.params.definition", "duel:field"), set("fm.params.items", "creature:y, creature:x")]);
+    s.extend([add("Collection instances"), set("fm.params.id", "discard:1"), set("fm.params.definition", "duel:discard")]);
+    s.extend([add("Collection instances"), set("fm.params.id", "hand:a"), set("fm.params.definition", "duel:hand"), set("fm.params.owner", "player:a"), set("fm.params.items", "card:2, card:1")]);
+    s.extend([add("Active rule instances"), set("fm.params.id", "rule:no_shuffle"), set("fm.params.kind", "restriction"), set("fm.params.event_type", "core:collection_shuffle")]);
+    s.extend([add("Procedure windows"), set("fm.params.id", "win:1"), set("fm.params.procedure", "duel:priority"), set("fm.params.actors", "player:a, player:b")]);
+    s.extend([view(BEHAVIOUR), add("Procedures"), set("id", "duel:priority"), set("fm.selection", "sequential"), set("fm.order", "lifo"), click("fm.steps.add"), set("fm.steps.0.id", "main")]);
+    s.extend([click("fm.steps.0.operations.add"), set("fm.steps.0.operations.0.action", "duel:strike"), set("fm.steps.0.operations.0.on_cancel", "refund"), click("fm.steps.0.operations.0.cost.add"), set("fm.steps.0.operations.0.cost.0.resource", "duel:spark"), set("fm.steps.0.operations.0.cost.0.quantity", "2")]);
+    s.extend([add("Stabilization rules"), set("id", "duel:fall"), set("fm.boundary", "both"), set("fm.group", "0"), set("fm.entity_type", "duel:creature"), set("fm.max_iterations", "4")]);
+    let c = "fm.condition";
+    s.extend([set(&format!("{c}.k"), "op"), set(&format!("{c}.op"), "and")]);
+    s.extend([set(&format!("{c}.a0.k"), "op"), set(&format!("{c}.a0.op"), "le"), set(&format!("{c}.a0.a0.k"), "attr"), set(&format!("{c}.a0.a0.key"), "endurance"), set(&format!("{c}.a0.a0.e.k"), "event_field"), set(&format!("{c}.a0.a0.e.f"), "entity"), set(&format!("{c}.a0.a1.v"), "0")]);
+    s.extend([set(&format!("{c}.a1.k"), "op"), set(&format!("{c}.a1.op"), "contains"), set(&format!("{c}.a1.a0.k"), "record"), set(&format!("{c}.a1.a0.c"), "collections"), set(&format!("{c}.a1.a0.i.v"), "field:1"), set(&format!("{c}.a1.a0.fld"), "items"), set(&format!("{c}.a1.a1.k"), "event_field"), set(&format!("{c}.a1.a1.f"), "entity")]);
+    s.extend([click("fm.effects.add"), set("fm.effects.0.type", "core:collection_move"), set("fm.effects.0.from.v", "field:1"), set("fm.effects.0.to.v", "discard:1"), set("fm.effects.0.item.k", "event_field"), set("fm.effects.0.item.f", "entity")]);
+    s.extend([add("Invariants"), set("id", "duel:endurance_cap"), set("fm.entity_type", "duel:creature")]);
+    let c = "fm.condition";
+    s.extend([set(&format!("{c}.k"), "op"), set(&format!("{c}.op"), "le"), set(&format!("{c}.a0.k"), "attr"), set(&format!("{c}.a0.key"), "endurance"), set(&format!("{c}.a0.e.k"), "event_field"), set(&format!("{c}.a0.e.f"), "entity"), set(&format!("{c}.a1.v"), "10")]);
+    s
+}
+
+/// SC-01.T1, T2 for EDICT Addendum 01 (E3.2: "A collection definition shall specify membership types, capacity,
+/// uniqueness, order semantics, visibility, and permitted mutations"; E7.2: "procedure ID ... eligible actors,
+/// permitted operation classes, selection policy, deadline or work limit"; ED-A015: "A stabilization rule shall
+/// specify its evaluation boundary, condition, effects, priority or simultaneous group, and termination policy"; E6
+/// invariants; guidance 4.1: "For rule-composition extensions, distinguish proposed operations, restrictions,
+/// replacements, derived state, stabilization, and committed effects"): the general-purpose state is made and
+/// edited in the world view, saved, exported in the world package and run by EDICT alone: the initial collections
+/// hold what the page put in them, the active restriction refuses a shuffle, a strike submitted to the open window
+/// is paid for, resolves when both players pass and leaves the creature at no endurance, and the stabilization rule
+/// moves it from the field to the discard before the boundary ends; the invariant refuses a write over its cap.
+/// Lowering the cost in the page is what the world then charges.
+#[test]
+fn addendum_01_general_state_is_made_in_the_page_and_run_on_edict_alone() {
+    let (dir, mut studio) = studio_with("duel", &format!("{{{DUEL}}}"));
+    drive(&mut studio, duel_steps());
+
+    let saved = Project::load(&dir).unwrap().doc;
+    let find = |section: &str, id: &str| list(&saved, section).iter().find(|d| text(d, "id") == id).cloned().unwrap_or_else(|| panic!("{section}/{id}"));
+    assert_eq!(
+        without(&find("collections", "duel:hand"), "label"),
+        v(r#"{"id": "duel:hand", "kind": "sequence", "members": ["duel:card"], "capacity": 2, "exclusive": true, "visibility": "duel:seat_a", "others": "size", "stream": "duel:shuffle"}"#)
+    );
+    assert_eq!(without(&find("collections", "duel:discard"), "label"), v(r#"{"id": "duel:discard", "kind": "set", "exclusive": true, "renew_incarnation": true, "mutations": ["insert", "move"]}"#));
+    assert_eq!(
+        without(&find("procedures", "duel:priority"), "label"),
+        v(r#"{"id": "duel:priority", "selection": "sequential", "order": "lifo", "steps": [{"id": "main", "operations": [{"action": "duel:strike", "on_cancel": "refund", "cost": [{"resource": "duel:spark", "quantity": 2}]}]}]}"#)
+    );
+    assert_eq!(
+        without(&find("stabilization", "duel:fall"), "label"),
+        v(r#"{"id": "duel:fall", "boundary": "both", "group": 0, "entity_type": "duel:creature", "max_iterations": 4,
+            "condition": {"op": "and", "args": [{"op": "le", "args": [{"attr": {"entity": {"event_field": "entity"}, "key": "endurance"}}, 0]},
+                                                 {"op": "contains", "args": [{"record": {"collection": "collections", "id": "field:1", "field": "items"}}, {"event_field": "entity"}]}]},
+            "effects": [{"type": "core:collection_move", "args": {"from": "field:1", "to": "discard:1", "item": {"event_field": "entity"}}}]}"#)
+    );
+    assert_eq!(
+        without(&find("invariants", "duel:endurance_cap"), "label"),
+        v(r#"{"id": "duel:endurance_cap", "entity_type": "duel:creature", "condition": {"op": "le", "args": [{"attr": {"entity": {"event_field": "entity"}, "key": "endurance"}}, 10]}}"#)
+    );
+    let society: Vec<(String, Value)> = list(&saved, "society").iter().map(|e| (text(e, "command").to_string(), e.get("params").cloned().unwrap())).collect();
+    assert!(society.contains(&("core:activate_rule".into(), v(r#"{"id": "rule:no_shuffle", "kind": "restriction", "event_type": "core:collection_shuffle"}"#))), "{society:?}");
+    assert!(society.contains(&("core:open_window".into(), v(r#"{"id": "win:1", "procedure": "duel:priority", "actors": ["player:a", "player:b"]}"#))), "{society:?}");
+
+    // Exported in the world package and loaded by EDICT alone, without SCRIBE.
+    let (wp, raw) = exported_world(&mut studio);
+    let content = raw.get("content").unwrap();
+    assert_eq!(list(content, "collections").len(), 3);
+    assert_eq!(list(content, "procedures").len(), 1);
+    assert_eq!(list(content, "stabilization").len(), 1);
+    assert_eq!(list(content, "invariants").len(), 1);
+    let records = raw.get("initial_records").unwrap();
+    assert_eq!((list(records, "collections").len(), list(records, "active_rules").len(), list(records, "windows").len()), (3, 1, 1), "written as initial records");
+    assert_eq!(wp.content.collection_defs.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), vec!["duel:discard", "duel:field", "duel:hand"]);
+    let (shuffle_refused, field, discard, sparks, status, cap_refused, hand) = duel(&wp);
+    assert_eq!(hand, vec!["card:2", "card:1"], "a sequence keeps the order the page gave");
+    assert!(shuffle_refused, "the active restriction refuses the shuffle");
+    assert_eq!(status, "completed");
+    assert_eq!((field, discard), (vec!["creature:y".to_string()], vec!["creature:x".to_string()]), "the stabilization rule moved the fallen creature");
+    assert_eq!(sparks, 3, "the strike's cost of two was paid");
+    assert!(cap_refused, "the invariant refuses an endurance over ten");
+
+    // Edited in the page: the cost of the strike.
+    drive(&mut studio, vec![view(BEHAVIOUR), pick("procedure", "duel:priority"), set("fm.steps.0.operations.0.cost.0.quantity", "1")]);
+    let (wp, _) = exported_world(&mut studio);
+    assert_eq!(duel(&wp).3, 4, "the world charges what the page now says");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SC-01.T3 for Addendum 01: an invalid definition of each kind is reported where the author edits it, saying who
+/// objected (EDICT's own parser of each section, EDICT's check of what a procedure permits, the world refusing an
+/// initial record, or the editor), and export is refused; save and reload keep what the forms do not show and carry
+/// a renamed collection definition and procedure to the records that name them, and the reloaded project exports
+/// the same world package.
+#[test]
+fn addendum_01_invalid_definitions_are_reported_and_save_and_reload_keep_them() {
+    let (dir, mut studio) = studio_with(
+        "duel-invalid",
+        &format!(
+            r#"{{{DUEL},
+          "collections": [{{"id": "duel:bag", "kind": "bag"}}, {{"id": "duel:pile", "kind": "set", "mutations": ["shuffle"]}}, {{"id": "duel:sack", "kind": "multiset"}},
+                          {{"id": "duel:odd", "kind": "set", "members": ["duel:ghost"], "visibility": "duel:nobody"}}],
+          "procedures": [{{"id": "duel:bad", "steps": [{{"id": "main", "operations": [{{"action": "duel:fly", "cost": [{{"resource": "duel:gold", "quantity": 1}}]}}]}}]}}],
+          "stabilization": [{{"id": "duel:idle", "entity_type": "duel:creature", "condition": {{"op": "eq", "args": [1, 1]}}, "effects": []}},
+                            {{"id": "duel:retry", "entity_type": "duel:creature", "on_limit": "retry", "condition": {{"op": "eq", "args": [1, 1]}}, "effects": [{{"type": "core:emit", "args": {{"event_type": "duel:x"}}}}]}},
+                            {{"id": "duel:nobody", "entity_type": "duel:wraith", "condition": {{"op": "eq", "args": [1, 1]}}, "effects": [{{"type": "core:emit", "args": {{"event_type": "duel:x"}}}}]}}],
+          "invariants": [{{"id": "duel:loose", "entity_type": "duel:creature", "condition": {{"op": "le", "args": [{{"event_field": "amount"}}, 1]}}}}],
+          "society": [{{"id": "setup:collections", "command": "core:create_collection", "params": {{"id": "pile:1", "definition": "duel:unknown"}}}}]
+        }}"#
+        ),
+    );
+    reported(
+        &mut studio,
+        &[
+            ("collections/duel:bag", "error", "runtime", "set, sequence, multiset or keyed"),
+            ("collections/duel:pile", "error", "runtime", "cannot permit shuffle"),
+            ("collections/duel:sack", "error", "runtime", "declares a capacity"),
+            ("collections/duel:odd/members", "error", "editor", "duel:ghost"),
+            ("collections/duel:odd/visibility", "warning", "editor", "duel:nobody"),
+            ("procedures/duel:bad", "error", "runtime", "duel:fly"),
+            ("stabilization/duel:idle", "error", "runtime", "effects must be a non-empty list"),
+            ("stabilization/duel:retry", "error", "runtime", "on_limit"),
+            ("stabilization/duel:nobody/entity_type", "error", "editor", "duel:wraith"),
+            ("invariants/duel:loose/condition", "error", "editor", "amount"),
+        ],
+    );
+    drive(&mut studio, vec![view(STRUCTURE), pick("collection", "duel:pile"), see("cannot permit shuffle"), view(BEHAVIOUR), pick("procedure", "duel:bad"), see("duel:fly"), pick("stabilization_rule", "duel:retry"), see("on_limit")]);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // What the world refuses only when the content is checked whole or put to use: a procedure's cost in a resource
+    // nobody declared (EDICT's check of every procedure), and an instance of a definition nobody wrote (refused when
+    // the world reaches its initial state, which it is asked to only when nothing else is wrong).
+    for (i, (section, entry, path, words)) in [
+        ("procedures", r#"{"id": "duel:dear", "steps": [{"id": "main", "operations": [{"action": "duel:strike", "cost": [{"resource": "duel:gold", "quantity": 1}]}]}]}"#, "procedures/duel:dear", "duel:gold"),
+        ("society", r#"{"id": "setup:collections", "command": "core:create_collection", "params": {"id": "pile:1", "definition": "duel:unknown"}}"#, "society/setup:collections", "duel:unknown"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (dir, mut studio) = studio_with(&format!("duel-refused{i}"), &format!(r#"{{{DUEL}, "{section}": [{entry}]}}"#));
+        reported(&mut studio, &[(path, "error", "runtime", words)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Save and reload: what the forms do not show is kept, and a rename is carried to what names it.
+    let (dir, mut studio) = studio_with("duel-reload", &format!("{{{DUEL}}}"));
+    drive(&mut studio, duel_steps());
+    let mut doc = studio.project.doc.clone();
+    if let Value::Map(m) = &mut doc {
+        for section in ["collections", "procedures", "stabilization", "invariants"] {
+            if let Some(Value::List(l)) = m.get_mut(section) {
+                for d in l.iter_mut() {
+                    if let Value::Map(x) = d {
+                        x.insert("note".into(), format!("kept in {section}").as_str().into());
+                    }
+                }
+            }
+        }
+    }
+    studio.handle("POST", "/api/doc", &json::encode(&Value::map([("doc", doc)])));
+    let before = studio.project.doc.clone();
+    drive(
+        &mut studio,
+        vec![
+            view(STRUCTURE),
+            pick("collection", "duel:hand"),
+            set("fm.capacity", "3"),
+            view(BEHAVIOUR),
+            pick("stabilization_rule", "duel:fall"),
+            set("fm.max_iterations", "6"),
+            pick("invariant", "duel:endurance_cap"),
+            set("fm.condition.a1.v", "12"),
+            pick("procedure", "duel:priority"),
+            set("fm.work_limit", "5"),
+            set("id", "duel:turn"),
+            view(STRUCTURE),
+            pick("collection", "duel:field"),
+            set("id", "duel:board"),
+        ],
+    );
+    let saved = Project::load(&dir).unwrap().doc;
+    assert_eq!(saved, studio.project.doc);
+    let renamed = json::parse(&json::encode(&before).replace("duel:priority", "duel:turn").replace("duel:field", "duel:board")).unwrap();
+    let find = |doc: &Value, section: &str, id: &str| list(doc, section).iter().find(|d| text(d, "id") == id).cloned().unwrap();
+    let with = |d: Value, k: &str, x: Value| {
+        let mut m = d.as_map().cloned().unwrap();
+        m.insert(k.into(), x);
+        Value::Map(m)
+    };
+    assert_eq!(find(&saved, "collections", "duel:hand"), with(find(&renamed, "collections", "duel:hand"), "capacity", 3.into()));
+    assert_eq!(find(&saved, "collections", "duel:board"), find(&renamed, "collections", "duel:board"), "renamed, all else kept");
+    assert_eq!(find(&saved, "stabilization", "duel:fall"), with(find(&renamed, "stabilization", "duel:fall"), "max_iterations", 6.into()), "the rule names the instance field:1, which no rename touches");
+    assert_eq!(find(&saved, "procedures", "duel:turn"), with(find(&renamed, "procedures", "duel:turn"), "work_limit", 5.into()));
+    let cap = find(&saved, "invariants", "duel:endurance_cap");
+    assert_eq!(text(&cap, "note"), "kept in invariants");
+    assert_eq!(cap.get("condition").and_then(|c| c.get("args")).map(|a| list(&Value::Map(BTreeMap::from([("l".to_string(), a.clone())])), "l")[1].clone()), Some(12.into()));
+    assert_eq!(saved.get("society"), renamed.get("society"), "the window names the renamed procedure, the instance the renamed definition");
+
+    let (wp, raw) = exported_world(&mut studio);
+    let mut reloaded = StudioState::new(Project::load(&dir).unwrap());
+    let (again, raw_again) = exported_world(&mut reloaded);
+    assert_eq!((again.package_hash(), raw_again), (wp.package_hash(), raw));
+    let (_, field, discard, _, status, _, _) = duel(&wp);
+    assert_eq!((status.as_str(), field, discard), ("completed", vec!["creature:y".to_string()], vec!["creature:x".to_string()]), "the renamed definitions run as before");
     let _ = std::fs::remove_dir_all(&dir);
 }
