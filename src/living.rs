@@ -413,6 +413,18 @@ pub(crate) fn resume(record: &Value, folder: &str, checkpoint: &Value, spec: &Va
     run_session(&host, spec, folder, text(record, "world_id"), graphs, seed, until, manifest, Plan { keep, from: Some(from), read })
 }
 
+/// Runs a recorded run again from the export's beginning, in a session of its own (`folder` holds the record's
+/// export, as `materialise` writes it), as `spec` says, and lets `read` read the session where it stops. A world
+/// opened from the export, never loaded, can give the frontier of every tick it ran.
+pub(crate) fn rerun(record: &Value, folder: &str, spec: &Value, read: &mut dyn FnMut(&Session)) -> Result<Value, String> {
+    let manifest = record.get("manifest").cloned().unwrap_or(Value::Null);
+    let seed = manifest.get("seed").and_then(Value::as_int).unwrap_or(1).max(0) as u64;
+    let graphs: Vec<String> = list(record, "graphs").iter().filter_map(|g| g.as_str().map(str::to_string)).collect();
+    let until = spec.get("until").and_then(Value::as_int).unwrap_or(1).max(0);
+    let host = record.get("host").cloned().unwrap_or(Value::Null);
+    run_session(&host, spec, folder, text(record, "world_id"), graphs, seed, until, manifest, Plan { keep: None, from: None, read: Some(read) }).map(|(report, _)| report)
+}
+
 /// One slot's journal over the whole run, as history rows. A loaded session's journal may start afresh (the
 /// agency's is not in its checkpoint), so what was read before a load is kept, and a loaded session's journal is
 /// read from where it stood at the load.
@@ -543,7 +555,11 @@ pub(crate) fn read_state(s: &Session, q: &Value) -> Result<Value, String> {
 /// The world's own causal lineage of a value it holds (EDICT 20): the events about what an `attribute`, `fact` or
 /// `balance` query names, as the world's historical query gives them at the session's frontier. Empty for a query
 /// of another kind.
-pub(crate) fn world_lineage(s: &Session, q: &Value) -> Vec<Value> {
+/// The world's own causal lineage of the value a query reads, at the session's frontier: what the world names as
+/// the events about what holds the value. A query the world does not hold, or a session with no world, names none.
+/// The world may refuse the frontier (EDICT: a world loaded from a checkpoint saved after inputs were accepted at its
+/// tick cannot reconstruct that tick's frontier); the refusal is returned, not taken for an empty lineage.
+pub(crate) fn world_lineage(s: &Session, q: &Value) -> Result<Vec<Value>, String> {
     // The world's own query for what the value is held in: the entity, the fact records of the subject and
     // predicate, the accounts of the holder.
     let query = match text(q, "kind") {
@@ -551,10 +567,10 @@ pub(crate) fn world_lineage(s: &Session, q: &Value) -> Vec<Value> {
         "fact" => Value::map([("kind", "records".into()), ("collection", "facts".into()), ("field", "subject".into()), ("equals", text(q, "subject").into())]),
         "balance" if text(q, "account").is_empty() => Value::map([("kind", "accounts".into()), ("owner", text(q, "entity").into())]),
         "balance" => Value::map([("kind", "account".into()), ("id", text(q, "account").into())]),
-        _ => return Vec::new(),
+        _ => return Ok(Vec::new()),
     };
-    let Some(world) = s.edict_world() else { return Vec::new() };
-    let Ok(mut found) = world.query_at_frontier(s.tick(), &query, &nexus::Observer::unrestricted(HOST_ISSUER)) else { return Vec::new() };
+    let Some(world) = s.edict_world() else { return Ok(Vec::new()) };
+    let mut found = world.query_at_frontier(s.tick(), &query, &nexus::Observer::unrestricted(HOST_ISSUER)).map_err(|e| format!("{:?}: {}", e.code, e.message))?;
     if text(q, "kind") == "fact" {
         // Of the subject's fact records, those of the predicate asked about.
         found.page.items.retain(|f| text(f, "predicate") == text(q, "predicate"));
@@ -563,9 +579,9 @@ pub(crate) fn world_lineage(s: &Session, q: &Value) -> Vec<Value> {
     }
     // The world names the events about what the query found; a query that found nothing names none.
     if query.get("id").is_none() && !found.page.items.iter().any(|i| !text(i, "id").is_empty()) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    found.lineage.iter().map(|l| Value::map([("event", l.event_id.as_str().into()), ("tick", l.tick.into()), ("type", l.event_type.as_str().into()), ("correlation", l.correlation_id.as_deref().map_or(Value::Null, Value::from))])).collect()
+    Ok(found.lineage.iter().map(|l| Value::map([("event", l.event_id.as_str().into()), ("tick", l.tick.into()), ("type", l.event_type.as_str().into()), ("correlation", l.correlation_id.as_deref().map_or(Value::Null, Value::from))])).collect())
 }
 
 /// The actors of a session with the goal each pursues: {actor, entity, goal}.

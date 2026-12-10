@@ -319,7 +319,15 @@ fn inspector_filters_history_and_recovers_state_at_recorded_frontier() {
     }
     // The world's own causal lineage of a value it holds: what set it, by the tick asked about.
     let lineage_of = |s: &Value, n: usize| list(&list(at(s, &["state"]), "answers")[n], "lineage").iter().map(|l| (text(l, "event").to_string(), text(l, "type").to_string(), text(l, "correlation").to_string())).collect::<Vec<_>>();
-    assert!(!lineage_of(&state(1), 0).iter().any(|(e, _, _)| e == "event:13"));
+    // The checkpoints at ticks 1 and 2 were saved after the stand-in host's inputs at those ticks, and EDICT gives
+    // a world loaded from one the frontiers after it, not its own: the lineage there is the world's as the run
+    // carried on from the checkpoint before (tick 2), or run again from the export's beginning (tick 1), gives it.
+    let (s1, s2) = (state(1), state(2));
+    assert_eq!(s1.get("lineage_from"), Some(&q(r#"{"checkpoint": null, "replayed_ticks": 0}"#)));
+    assert_eq!(s2.get("lineage_from"), Some(&q(r#"{"checkpoint": 1, "replayed_ticks": 1}"#)));
+    assert_eq!(state(3).get("lineage_from"), None, "a frontier its own checkpoint serves");
+    assert!(!lineage_of(&s1, 0).is_empty(), "the world names what set store:1's attribute at tick 1");
+    assert!(!lineage_of(&s1, 0).iter().any(|(e, _, _)| e == "event:13"));
     assert!(lineage_of(&state(2), 0).contains(&("event:13".into(), "entity.attribute_set".into(), "intent.1".into())), "{:?}", lineage_of(&state(2), 0));
     assert_eq!(lineage_of(&state(2), 2).iter().map(|(e, t, _)| (e.as_str(), t.as_str())).collect::<Vec<_>>(), [("event:5", "account.created"), ("event:6", "resource.produced"), ("event:14", "resource.transferred")]);
     assert_eq!(lineage_of(&state(2), 3), [("event:11".to_string(), "fact.asserted".to_string(), "living:step:1".to_string())]);
@@ -475,7 +483,7 @@ fn inspector_filters_history_and_recovers_state_at_recorded_frontier() {
         (vec![], vec!["of run:inspected (local:inspected), seed 3", "ticks 1 to 8", "world: 15 rows", "checkpoints at ticks 1, 2, 3, 4, 5, 6, 7, 8"]),
         (vec!["history", "--type", "example:seize"], vec!["tick 2   world     example:seize event:12 by person:a intent intent.1", "1 of 47 rows"]),
         (vec!["history", "--component", "host"], vec!["host      submit living:step:1", "host      outcome request:6 occurrence occurrence:5", "2 of 47 rows"]),
-        (vec!["state", "--tick", "2", "--attribute", "store:1=guarded"], vec!["state at tick 2 (from the checkpoint at tick 2, 0 tick(s) stepped again)", "attribute entity store:1, key guarded: true", "from tick 2 entity.attribute_set event:13", "actor agent:a (person:a) pursues goal:hold", "development instance:1 of example:response: running"]),
+        (vec!["state", "--tick", "2", "--attribute", "store:1=guarded"], vec!["state at tick 2 (from the checkpoint at tick 2, 0 tick(s) stepped again)", "the world's lineage from the checkpoint at tick 1, 1 tick(s) stepped again", "attribute entity store:1, key guarded: true", "from tick 2 entity.attribute_set event:13", "actor agent:a (person:a) pursues goal:hold", "development instance:1 of example:response: running"]),
         (vec!["trend", "--balance", "person:a=example:coin"], vec!["tick 1   0", "tick 2   2", "changed at tick 2: 0 to 2"]),
         (vec!["lineage", "--event", "event:13"], vec!["intent intent.1 of agent:a: action:seize (committed, reported at tick 2), for goal:hold", "decisions behind it:", "agency    goal.selected animus:ev:1 by agent:a", "the world's events of the same operation:"]),
         (vec!["developments", "--tick", "2"], vec!["developments at tick 2", "under way: instance:1 of example:response", "occurrence occurrence:2 of example:raise_alarm: active", "obligation obligation:4 (example:answer_raid): open"]),
@@ -756,9 +764,17 @@ fn selected_checkpoint_starts_separate_session_without_modifying_original() {
     // The branch is a record like any other: its state is read, it is compared, and it is carried on again.
     assert_eq!(at(&inspect::state_at(&branch, 3, &[]).unwrap(), &["state"]), at(&inspect::state_at(&record, 3, &[]).unwrap(), &["state"]));
     assert!(inspect::state_at(&branch, 7, &[q(r#"{"kind": "attribute", "entity": "store:1", "key": "guarded"}"#)]).is_ok());
-    let ambiguous = inspect::lineage(&branch, &q(r#"{"event": "animus:ev:1"}"#)).unwrap_err();
-    assert_eq!((text(&ambiguous, "code"), list(&ambiguous, "seqs").len()), ("AMBIGUOUS_EVENT", 2), "the agency numbers its journal afresh after a load: a row is named by its number");
-    assert!(inspect::lineage(&branch, &q(&format!(r#"{{"seq": {}}}"#, list(&ambiguous, "seqs")[1].as_int().unwrap()))).is_ok());
+    // The agency keeps its decision journal in its checkpoint and goes on numbering it after a load (ANIMUS 5508e01),
+    // so the branch's agency rows, from before the checkpoint at tick 4 and after it, each have an id of their own,
+    // and an id names the same row as its number in the history.
+    let agency: Vec<&Value> = list(&branch, "events").iter().filter(|r| text(r, "component") == "agency").collect();
+    assert!(agency.iter().any(|r| int(r, "tick") <= 4) && agency.iter().any(|r| int(r, "tick") > 4), "{agency:?}");
+    let ids: BTreeSet<&str> = agency.iter().map(|r| text(r, "id")).collect();
+    assert_eq!(ids.len(), agency.len(), "no agency id twice in a branch");
+    for id in ["animus:ev:1", text(agency.last().unwrap(), "id")] {
+        let seq = int(agency.iter().find(|r| text(r, "id") == id).unwrap(), "seq");
+        assert_eq!(inspect::lineage(&branch, &q(&format!(r#"{{"event": "{id}"}}"#))).unwrap(), inspect::lineage(&branch, &q(&format!(r#"{{"seq": {seq}}}"#))).unwrap(), "{id}");
+    }
     let further = inspect::branch(&branch, 7, &q(r#"{"until": 9}"#)).unwrap();
     assert_eq!((text(at(&further, &["branched_from"]), "record"), int(at(&further, &["branched_from"]), "tick"), at(&inspect::summary(&further).unwrap(), &["ticks"])), (text(&branch, "id"), 7, &q(r#"{"from": 1, "to": 10}"#)));
     assert_eq!(frontiers(&further)[..8], frontiers(&branch)[..]);

@@ -3452,7 +3452,8 @@ function inspectorPanel(def) {
   out.push(h("button", { disabled: INSP.busy || INSP.tick === null, onclick: inspectState }, "State at this tick"));
   if (INSP.state) {
     const st = INSP.state.state;
-    out.push(h("div", { class: "sect" }, h("div", { class: "sh" }, "Tick " + INSP.state.tick + "  · from the checkpoint at tick " + INSP.state.recovered_from.checkpoint),
+    out.push(h("div", { class: "sect" }, h("div", { class: "sh" }, "Tick " + INSP.state.tick + "  · from the checkpoint at tick " + INSP.state.recovered_from.checkpoint
+        + (INSP.state.lineage_from ? "  · the world's lineage from " + (INSP.state.lineage_from.checkpoint == null ? "the export's beginning" : "the checkpoint at tick " + INSP.state.lineage_from.checkpoint) : "")),
       st.answers.map((a) => h("div", { style: "font-size:12px", title: a.lineage.map((l) => "tick " + l.tick + " " + l.type + " " + l.event).join("\n") }, h("span", { class: "mono" }, brief(a.query)), " = " + JSON.stringify(a.value))),
       st.actors.map((a) => h("div", { style: "font-size:12px" }, h("span", { class: "mono" }, a.actor), " pursues " + (a.goal || "nothing"))),
       st.developments.map((i) => h("div", { style: "font-size:12px" }, h("span", { class: "mono" }, i.instance), " of " + i.graph + ": " + i.status + "  · " + i.occurrences.filter((o) => !["resolved", "failed", "invalidated", "expired", "cancelled"].includes(o.status)).map((o) => o.node + " " + o.status).join(", ")))));

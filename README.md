@@ -291,8 +291,9 @@ scribe run <project> <living run> --record <file> [--seed N] [--checkpoint-every
 
 A history row is `{seq, tick, component, id, type, actor, entities, correlation, causes, intent, occurrence, payload}`.
 `component` is `world`, `agency`, `narrative` or `host`. Each journal keeps its own ids; `seq` is the row's place in
-the record and is the only name that is unique (the agency numbers its entries afresh after a load, so a branch can
-hold one agency id twice: `lineage --event` refuses it as `AMBIGUOUS_EVENT` and lists the `seq`s). `intent` and
+the record. The agency keeps its decision journal in its checkpoint and goes on numbering it after a load, so an id
+names one row; a history that holds one id twice (a journal that starts afresh after a load) is refused by
+`lineage --event` as `AMBIGUOUS_EVENT`, with the `seq`s that name each row. `intent` and
 `occurrence` are set only where a journal or the host's own call says so. Nothing is inferred.
 
 A checkpoint is a full save, so a record grows with the number of checkpoints. `--checkpoint-every N` keeps fewer;
@@ -314,7 +315,11 @@ state at a tick between two checkpoints is recovered by loading the nearest earl
 load the nearest checkpoint at or before the tick into a session of their own (the record's export in a temporary
 folder), step it to the tick with the run's own steps, and check each part's state hash against the frontier the
 record holds for that tick. A mismatch is refused (`FRONTIER_NOT_REPRODUCED`), never shown. The answer says which
-checkpoint it came from and how many ticks were played again.
+checkpoint it came from and how many ticks were played again. A checkpoint is saved after the stand-in host has acted
+at its tick, and EDICT gives a world loaded from a checkpoint saved after inputs at its tick the frontiers after it,
+not its own; the world's lineage at such a tick is then read from the run carried on from the checkpoint before, or
+run again from the export's beginning, and the answer says so (`lineage_from`). A lineage the world refuses is
+refused, never shown as empty.
 
 **Comparing** (`scribe inspect <a> compare <b>`, exit code 1 when they differ; `POST /api/inspect/compare`). The
 comparison is the host session's (`Session::compare_recordings`, NEXUS's `DivergenceReport`): the first tick, part,
@@ -353,7 +358,7 @@ Tests: `tests/inspector.rs`.
 
 These are gaps in authoring, not in the engines. Something with no form here may still be specified and run by its engine; check the engine before concluding it is missing.
 
-- Actors: every field of ANIMUS's agent package has a form (see the table above). A goal's execution window and an actor's visibility policies are not in ANIMUS's package, which has no field for them: the kernel takes both from a host (`set_goal_temporal`, `set_agent_observer_policies`), so they are written to the actor bindings, SCRIBE's actors runs apply them, and a host applies them the same way (`blackaxiom-host`'s session does not read the bindings yet, so a living run does not apply them). A goal's or an action's `interruptible` is consulted by ANIMUS: an uninterruptible goal is not replaced before it is met, no longer eligible or failed, and an uninterruptible action under way runs to its outcome when urgent work interrupts its activity (tested in `tests/authoring_animus.rs`). In a project that does not use the world module, the shared names an actor package needs (predicates, capabilities, event types, observer policies and the other NEXUS symbol kinds) are defined in the actors view (and in the narrative view), with the same forms and in the same sections as the world view's (tested in `tests/authoring_animus.rs`). World events do not yet reach actors as observations in an actors run (a run tells them facts, and confirms an action's expected result when it succeeds); actor actions do not yet feed narrative trials.
+- Actors: every field of ANIMUS's agent package has a form (see the table above). A goal's execution window and an actor's visibility policies are not in ANIMUS's package, which has no field for them: the kernel takes both from a host (`set_goal_temporal`, `set_agent_observer_policies`), so they are written to the actor bindings, SCRIBE's actors runs apply them, and a host applies them the same way (`blackaxiom-host`'s `Session::open` reads the bindings beside the actor package and applies both; its `tests/actor_bindings.rs` shows it). A goal's or an action's `interruptible` is consulted by ANIMUS: an uninterruptible goal is not replaced before it is met, no longer eligible or failed, and an uninterruptible action under way runs to its outcome when urgent work interrupts its activity (tested in `tests/authoring_animus.rs`). In a project that does not use the world module, the shared names an actor package needs (predicates, capabilities, event types, observer policies and the other NEXUS symbol kinds) are defined in the actors view (and in the narrative view), with the same forms and in the same sections as the world view's (tested in `tests/authoring_animus.rs`). World events do not yet reach actors as observations in an actors run (a run tells them facts, and confirms an action's expected result when it succeeds); actor actions do not yet feed narrative trials.
 - World: a world action's form has no fields for what EDICT's action definition does not read (EDICT 14.2's execution mode, reservations, outcome alternatives, cancellation and failure effects).
 - Imports: the `imports` list is made and edited in the project settings, which list what resolved (version and hash), whether it is locked and every finding (`tests/imports.rs`); accepting a changed dependency is `scribe lock` or `POST /api/lock`, with no button in the page; a version requirement is one exact version; an imported action is a signature only.
 - Living runs: steps, the stand-in host's policy and expectations are JSON fields inside the run's form.

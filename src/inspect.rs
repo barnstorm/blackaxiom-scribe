@@ -27,7 +27,9 @@
 //!   about the world carries the world's own causal lineage of that value. Every recorded frontier is supported:
 //!   the nearest checkpoint at or before it is loaded and, when it is before, the run is stepped on to the
 //!   frontier as it was recorded; the session must then stand where the record says the run stood
-//!   (`FRONTIER_NOT_REPRODUCED` otherwise);
+//!   (`FRONTIER_NOT_REPRODUCED` otherwise). A world loaded from a checkpoint saved after inputs at its tick gives the
+//!   frontiers after it, not its own (EDICT), so the lineage at such a tick is read from the run carried on from the
+//!   checkpoint before, or run again from the export's beginning (`lineage_from`); a refused lineage is refused;
 //! - `trend` (`query`, `from`, `to`): one query at every recorded frontier of a range, with the ticks at which the
 //!   value changed;
 //! - `lineage` (`event`: an id, or `seq`: a row's number): what a row of the history came from and belongs to, as
@@ -281,7 +283,7 @@ pub fn lineage(record: &Value, of: &Value) -> Result<Value, Value> {
             match found.len() {
                 0 => return Err(refusal("UNKNOWN_EVENT", format!("the history has no event {id:?}"), vec![("event", id.into())])),
                 1 => found[0],
-                // A journal that is not in its engine's checkpoint numbers its entries afresh after a load.
+                // A journal that is not in its engine's checkpoint would number its entries afresh after a load.
                 _ => return Err(refusal("AMBIGUOUS_EVENT", format!("{} rows of the history have the id {id:?}; name one by its seq", found.len()), vec![("event", id.into()), ("seqs", ints(found.iter().filter_map(|r| int(r, "seq"))))])),
             }
         }
@@ -370,9 +372,17 @@ pub fn lineage(record: &Value, of: &Value) -> Result<Value, Value> {
 /// frontier as recorded. The session must then stand where the record says the run stood. Returns the tick of the
 /// checkpoint it was recovered from.
 fn at(record: &Value, folder: &str, tick: i64, read: &mut dyn FnMut(&Session)) -> Result<i64, Value> {
-    let frontier = frontier_at(record, tick)?;
+    frontier_at(record, tick)?;
     let checkpoint = list(record, "checkpoints").iter().filter(|c| int(c, "tick").map_or(false, |t| t <= tick)).max_by_key(|c| int(c, "tick")).ok_or_else(|| refusal("NO_CHECKPOINT", format!("the record holds no checkpoint at or before tick {tick}"), vec![("tick", tick.into()), ("checkpoints", ints(checkpoint_ticks(record)))]))?;
-    let from = int(checkpoint, "tick").unwrap_or(0);
+    run_to(record, folder, tick, Some(checkpoint), read)?;
+    Ok(int(checkpoint, "tick").unwrap_or(0))
+}
+
+/// The record's run carried on to the frontier of `tick` from `checkpoint`, or run again from the export's beginning
+/// when there is none; `read` reads the session there, which must stand where the record says the run stood.
+fn run_to(record: &Value, folder: &str, tick: i64, checkpoint: Option<&Value>, read: &mut dyn FnMut(&Session)) -> Result<(), Value> {
+    let frontier = frontier_at(record, tick)?;
+    let from = checkpoint.map_or("the export's beginning".to_string(), |c| format!("the checkpoint at tick {}", int(c, "tick").unwrap_or(0)));
     // The record's run, stopped at the frontier; what it expects of its end is not asked of its middle.
     let mut spec = record.get("spec").cloned().unwrap_or(Value::Null);
     set(&mut spec, "until", (tick - span(record).0).into());
@@ -382,15 +392,19 @@ fn at(record: &Value, folder: &str, tick: i64, read: &mut dyn FnMut(&Session)) -
         hashes = s.state_hashes();
         read(s);
     };
-    living::resume(record, folder, checkpoint, &spec, None, Some(&mut stand)).map_err(refused)?;
+    match checkpoint {
+        Some(c) => living::resume(record, folder, c, &spec, None, Some(&mut stand)).map(|_| ()),
+        None => living::rerun(record, folder, &spec, &mut stand).map(|_| ()),
+    }
+    .map_err(refused)?;
     if Some(&hashes) != frontier.get("hashes") {
         return Err(refusal(
             "FRONTIER_NOT_REPRODUCED",
-            format!("the run carried on from the checkpoint at tick {from} does not stand at tick {tick} where the record says it stood"),
-            vec![("tick", tick.into()), ("checkpoint", from.into()), ("recorded", frontier.get("hashes").cloned().unwrap_or(Value::Null)), ("reached", hashes)],
+            format!("the run carried on from {from} does not stand at tick {tick} where the record says it stood"),
+            vec![("tick", tick.into()), ("checkpoint", checkpoint.and_then(|c| c.get("tick")).cloned().unwrap_or(Value::Null)), ("recorded", frontier.get("hashes").cloned().unwrap_or(Value::Null)), ("reached", hashes)],
         ));
     }
-    Ok(from)
+    Ok(())
 }
 
 /// The record's export in a folder of its own, for the sessions of one view.
@@ -403,18 +417,50 @@ fn folder_of(export: &living::Export) -> Result<&str, Value> {
 }
 
 /// The state at a recorded frontier (the module's header says how it is recovered): `{tick, frontier,
-/// recovered_from: {checkpoint, replayed_ticks}, state: {actors, developments, answers: [{query, value, lineage}]}}`.
+/// recovered_from: {checkpoint, replayed_ticks}, state: {actors, developments, answers: [{query, value, lineage}]}}`,
+/// with `lineage_from: {checkpoint, replayed_ticks}` when the world's lineage was recovered from elsewhere.
 pub fn state_at(record: &Value, tick: i64, queries: &[Value]) -> Result<Value, Value> {
     check(record)?;
     let frontier = frontier_at(record, tick)?.clone();
     let export = export_of(record)?;
-    let mut out: Option<Result<Value, String>> = None;
-    let from = at(record, folder_of(&export)?, tick, &mut |s: &Session| {
-        let answers: Result<Vec<Value>, String> = queries.iter().map(|q| Ok(Value::map([("query", q.clone()), ("value", living::read_state(s, q)?), ("lineage", Value::List(living::world_lineage(s, q)))]))).collect();
-        out = Some(answers.map(|answers| Value::map([("actors", living::actors_state(s)), ("developments", living::developments_state(s)), ("answers", Value::List(answers))])));
+    let folder = folder_of(&export)?;
+    let mut out: Option<Result<(Value, Vec<Result<Vec<Value>, String>>), String>> = None;
+    let from = at(record, folder, tick, &mut |s: &Session| {
+        let values: Result<Vec<Value>, String> = queries.iter().map(|q| living::read_state(s, q)).collect();
+        let lineages = queries.iter().map(|q| living::world_lineage(s, q)).collect();
+        out = Some(values.map(|values| (Value::map([("actors", living::actors_state(s)), ("developments", living::developments_state(s)), ("answers", Value::List(values))]), lineages)));
     })?;
-    let state = out.ok_or_else(|| refusal("RUN_FAILED", "the session at the frontier was not read", vec![]))?.map_err(refused)?;
-    Ok(Value::map([("tick", tick.into()), ("frontier", frontier), ("recovered_from", Value::map([("checkpoint", from.into()), ("replayed_ticks", (tick - from).into())])), ("state", state)]))
+    let (mut state, mut lineages) = out.ok_or_else(|| refusal("RUN_FAILED", "the session at the frontier was not read", vec![]))?.map_err(refused)?;
+    // A world loaded from a checkpoint saved after inputs were accepted at its tick gives the frontiers after it, not
+    // its own (EDICT reconstructs a frontier from a checkpoint before it). The lineage of that frontier is then the
+    // world's as the run carried on from the checkpoint before, or run again from the export's beginning, gives it.
+    let mut lineage_from = None;
+    if lineages.iter().any(Result::is_err) {
+        let earlier = list(record, "checkpoints").iter().filter(|c| int(c, "tick").map_or(false, |t| t < tick)).max_by_key(|c| int(c, "tick"));
+        let mut again: Option<Vec<Result<Vec<Value>, String>>> = None;
+        run_to(record, folder, tick, earlier, &mut |s: &Session| again = Some(queries.iter().map(|q| living::world_lineage(s, q)).collect()))?;
+        lineages = again.ok_or_else(|| refusal("RUN_FAILED", "the session at the frontier was not read", vec![]))?;
+        let start = earlier.and_then(|c| int(c, "tick")).unwrap_or(span(record).0);
+        lineage_from = Some(Value::map([("checkpoint", earlier.and_then(|c| c.get("tick")).cloned().unwrap_or(Value::Null)), ("replayed_ticks", (tick - start).into())]));
+    }
+    let answers: Vec<Value> = queries
+        .iter()
+        .zip(list(&state, "answers").to_vec())
+        .zip(lineages)
+        .map(|((q, value), lineage)| {
+            let lineage = lineage.map_err(|e| refusal("RUN_FAILED", format!("the world gives no lineage at tick {tick} for {}: {e}", json::encode(q)), vec![("tick", tick.into()), ("query", q.clone())]))?;
+            Ok(Value::map([("query", q.clone()), ("value", value), ("lineage", Value::List(lineage))]))
+        })
+        .collect::<Result<_, Value>>()?;
+    if let Value::Map(m) = &mut state {
+        m.insert("answers".into(), Value::List(answers));
+    }
+    let mut result = vec![("tick", tick.into()), ("frontier", frontier), ("recovered_from", Value::map([("checkpoint", from.into()), ("replayed_ticks", (tick - from).into())]))];
+    if let Some(l) = lineage_from {
+        result.push(("lineage_from", l));
+    }
+    result.push(("state", state));
+    Ok(Value::map(result))
 }
 
 /// One query at every recorded frontier from `from` to `to` (the record's first and last unless stated), with the
@@ -715,6 +761,10 @@ pub fn render(name: &str, v: &Value) -> String {
         "state" => {
             let from = v.get("recovered_from").cloned().unwrap_or(Value::Null);
             out.push(format!("state at tick {} (from the checkpoint at tick {}, {} tick(s) stepped again)", int(v, "tick").unwrap_or(0), int(&from, "checkpoint").unwrap_or(0), int(&from, "replayed_ticks").unwrap_or(0)));
+            if let Some(l) = v.get("lineage_from") {
+                let place = int(l, "checkpoint").map_or("the export's beginning".to_string(), |t| format!("the checkpoint at tick {t}"));
+                out.push(format!("the world's lineage from {place}, {} tick(s) stepped again", int(l, "replayed_ticks").unwrap_or(0)));
+            }
             let state = v.get("state").cloned().unwrap_or(Value::Null);
             for a in list(&state, "answers") {
                 let q = a.get("query").cloned().unwrap_or(Value::Null);
