@@ -4,6 +4,7 @@
 //! - `narrative`, `compiler`, `analysis`: OMEN conditional narrative graphs, compiled to a portable package.
 //! - `actors`: ANIMUS actors (needs, goals, actions, archetypes and actors), compiled to an agent package.
 //! - `symbols`: the definitions both views share, and where each is used.
+//! - `forms`: the catalogue the studio page renders the world view's forms from (EDICT's own schemas as data).
 //! - `imports`: the packages a project imports, the lock that pins them and the project's own manifest.
 //! - `workspace`, `studio`: the project document and the local web studio over it.
 //!
@@ -15,6 +16,7 @@ pub mod analysis;
 pub mod compiler;
 pub mod bundle;
 pub mod calibration;
+pub mod forms;
 pub mod generate;
 pub mod imports;
 pub mod inspect;

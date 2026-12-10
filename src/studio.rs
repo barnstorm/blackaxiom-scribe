@@ -55,6 +55,8 @@ impl StudioState {
             ("symbols", crate::symbols::index(&self.built.composed)),
             ("imports", self.imports_json()),
             ("catalog", edict::schema::catalog()),
+            // The world view's forms, as data the page renders (`crate::forms`).
+            ("forms", crate::forms::catalog()),
             ("can_undo", (!self.undo.is_empty()).into()),
             ("can_redo", (!self.redo.is_empty()).into()),
             ("templates", Value::List(TEMPLATES.iter().map(|t| Value::from(*t)).collect())),
