@@ -683,3 +683,211 @@ fn goal_eligibility_terms_and_hysteresis_are_made_in_the_page_and_run_on_animus_
     assert_eq!(goal_of(&k, "agent:a"), Some("local:avenge".into()));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The intents of one actor not yet ended, as (action, reserved resources).
+fn open_intents(k: &animus::AnimusKernel, actor: &str) -> Vec<(String, Vec<String>)> {
+    k.intents
+        .values()
+        .filter(|i| i.agent_id == actor && !i.status.is_terminal())
+        .map(|i| (i.action_type.clone(), i.reservations.iter().map(|r| k.active_reservations[r].reservation.resource.clone()).collect()))
+        .collect()
+}
+
+/// Fails the open intent of `actor`, as an executor reports it.
+fn fail(k: &mut animus::AnimusKernel, actor: &str, tick: i64) {
+    let id = k.intents.values().find(|i| i.agent_id == actor && !i.status.is_terminal()).map(|i| i.intent_id.clone()).expect("an open intent");
+    k.apply_outcome(animus::ActionOutcome { intent_id: id.clone(), outcome_id: format!("out:{id}"), status: animus::IntentStatus::Failed, completion_tick: tick, effects: Value::Map(Default::default()), event_refs: vec![], reason_code: "FAILED".into() })
+        .unwrap();
+}
+
+/// SC-01.T1 and T2 for an action's reservations, retry and interruption, and the kernel's failure cooldown and planner
+/// budget (ANIMUS 10.1: `required_reservations`, `interruptibility`, `retry_policy`; 11.3: "Acquire multiple
+/// reservations in stable resource order or as an atomic bundle"; 9.2: "failure cooldowns"; 10.2: "Support a bounded
+/// search with limits for node expansions. Return BUDGET_EXHAUSTED when the search reaches a limit"). Two actors want
+/// to rest; resting takes lying down, which reserves the bed, then sleeping. All made in the page, with lying down
+/// retried two ticks after a failure and not interruptible. ANIMUS alone, with a bed for one (the host's capacity):
+/// the first actor lies down holding the bed, the second is refused the bed and sends nothing; a failure releases the
+/// bed and leaves lying down out for two ticks. After edits in the page the kernel's failure cooldown, set to seven,
+/// applies to an action with no retry of its own, and a planner budget of one node expansion leaves the two-step
+/// plan unfound (BUDGET_EXHAUSTED) where the kernel's own budget finds it.
+#[test]
+fn action_reservations_retry_and_planner_settings_are_made_in_the_page_and_run_on_animus_alone() {
+    let (dir, mut studio) = studio_with_names("actions", &["lying", "rested"], &[], &[], &[]);
+    let mut steps = archetype_steps("local:sleeper", "", &["agent:a", "agent:b"]);
+    steps.extend([add("Goals"), set("id", "local:rest"), set("g.need", ""), set("g.min_commitment_ticks", "0"), click("g.wants.add"), set("g.wants.0.k", "self.rested")]);
+    steps.extend([
+        add("Actions"),
+        set("id", "local:lie_down"),
+        click("a.pro.add"),
+        set("a.pro.0.k", "self.lying"),
+        set("a.reservations", "bed"),
+        set("a.retry_after", "2"),
+        set("a.interruptible", ""),
+    ]);
+    steps.extend([add("Actions"), set("id", "local:sleep"), click("a.req.add"), set("a.req.0.k", "self.lying"), click("a.pro.add"), set("a.pro.0.k", "self.rested")]);
+    drive(&mut studio, steps);
+
+    let (pkg, _) = validate_and_export(&mut studio);
+    let lie = pkg.actions.iter().find(|a| a.id == "local:lie_down").unwrap();
+    assert_eq!((lie.required_reservations.clone(), lie.interruptible), (vec!["bed".to_string()], false));
+    assert_eq!(pkg.action_failure_cooldowns.get("local:lie_down"), Some(&2));
+    assert!(pkg.actions.iter().find(|a| a.id == "local:sleep").unwrap().required_reservations.is_empty());
+
+    // ANIMUS alone; the host has one bed.
+    let start = |pkg: &AgentPackage| {
+        let mut k = pkg.instantiate().unwrap();
+        k.resource_capacities.insert("bed".into(), 1);
+        k.step(1, 100).unwrap();
+        k
+    };
+    let mut k = start(&pkg);
+    assert!(!k.actions.iter().find(|a| a.id == "local:lie_down").unwrap().interruptible, "the interruption policy reaches the kernel");
+    assert_eq!(k.plans["agent:b"].steps, vec!["local:lie_down", "local:sleep"], "both plan to lie down, then sleep");
+    assert_eq!(open_intents(&k, "agent:a"), vec![("local:lie_down".to_string(), vec!["bed".to_string()])], "the first holds the bed while it lies down");
+    assert_eq!(open_intents(&k, "agent:b"), vec![], "the bed is taken: nothing is sent");
+    assert_eq!(k.filter_events(Some("agent:b"), Some("reservation.conflict")).len(), 1);
+    fail(&mut k, "agent:a", 1);
+    assert!(k.active_reservations.is_empty(), "a failure releases the bed");
+    assert_eq!(k.failure_cooldowns.get(&("agent:a".to_string(), "local:lie_down".to_string())), Some(&3), "failed at tick 1: the action's own retry of two ticks");
+
+    // Edits in the page: lying down has no retry of its own; the kernel's failure cooldown is seven.
+    drive(&mut studio, vec![view(ACTORS), pick("action", "local:lie_down"), set("a.retry_after", ""), pick("actor_settings", "actor_settings"), set("ks.failure_cooldown_ticks", "7")]);
+    let (pkg, _) = validate_and_export(&mut studio);
+    assert!(pkg.action_failure_cooldowns.is_empty());
+    assert_eq!(pkg.failure_cooldown_ticks, 7);
+    let mut k = start(&pkg);
+    fail(&mut k, "agent:a", 1);
+    assert_eq!(k.failure_cooldowns.get(&("agent:a".to_string(), "local:lie_down".to_string())), Some(&8), "failed at tick 1: the kernel's failure cooldown of seven");
+
+    // And the planner may expand one node: the two-step plan is not found, and the kernel says why.
+    drive(&mut studio, vec![view(ACTORS), pick("actor_settings", "actor_settings"), set("ks.max_planning_expansions", "1")]);
+    let (pkg, _) = validate_and_export(&mut studio);
+    assert_eq!(pkg.max_planning_expansions, 1);
+    let k = start(&pkg);
+    assert!(!k.plans.contains_key("agent:a"), "no plan within one expansion");
+    let rejected: Vec<_> = k.filter_events(Some("agent:a"), Some("plan.rejected")).iter().map(|e| e.reason_code.clone()).collect();
+    assert_eq!(rejected, vec!["BUDGET_EXHAUSTED".to_string()]);
+    assert_eq!(open_intents(&k, "agent:a"), vec![]);
+
+    let saved = Project::load(&dir).unwrap().doc;
+    assert_eq!(saved.get("actor_settings"), Some(&v(r#"{"failure_cooldown_ticks": 7, "max_planning_expansions": 1}"#)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A host's goal provider: it takes the last candidate it is offered, and keeps who asked and with what budget.
+struct LastChoice(std::rc::Rc<std::cell::RefCell<Vec<(String, u64)>>>);
+
+impl animus::decision::DecisionProvider for LastChoice {
+    fn name(&self) -> &str {
+        "host:menu"
+    }
+    fn select_goal(&mut self, request: &animus::decision::GoalRequest) -> nexus::Result<animus::decision::GoalResult> {
+        self.0.borrow_mut().push((request.agent_id.clone(), request.budget));
+        Ok(request.candidates.last().map_or(animus::decision::GoalResult::None, |c| animus::decision::GoalResult::Selected(c.goal_id.clone())))
+    }
+    fn plan(&mut self, _request: &animus::decision::PlanRequest) -> nexus::Result<animus::decision::PlanOutcome> {
+        Err(nexus::NexusError::new(nexus::ErrorCode::Unsupported, "this host decides goals only"))
+    }
+}
+
+fn goal_ids(k: &animus::AnimusKernel, actor: &str) -> Vec<String> {
+    k.profile_for(actor).0.iter().map(|g| g.id.clone()).collect()
+}
+
+/// The goal decisions of one actor: (goal, reason, provider).
+fn goal_decisions(k: &animus::AnimusKernel, actor: &str) -> Vec<(String, String, Option<String>)> {
+    k.filter_events(Some(actor), Some("goal.selected")).iter().map(|e| (e.correlation_id.clone(), e.reason_code.clone(), e.provider.clone())).collect()
+}
+
+/// SC-01.T1 and T2 for an actor's location, needs, preferences, groups, profile and visibility policies, archetypes as
+/// profiles, and decision profiles (ANIMUS 7.1: "needs ... capabilities ... preferences ... memberships"; addendum
+/// A6.1: "Resolve each archetype to a profile; permit per-agent, per-group, and per-fidelity overrides"; A9: "Define
+/// per-profile budgets for decision work"). In the page: a place; guards that watch and cooks that cook, each
+/// archetype naming its own goals and actions and a preference; a cook who uses the guards' profile; a cook who
+/// starts at the place, is in the kitchen group, prefers otherwise and may read the barracks' policy; and a decision
+/// profile that gives the kitchen group's goal stage to a host provider with a budget of five, and a second, more
+/// specific, that binds one actor and leaves its stages to the kernel. ANIMUS alone resolves each actor's goals by
+/// its archetype or its override, puts the kitchen cook's goal stage to the host within its budget, and decides for
+/// the others itself. Edits in the page move the override and the binding, and ANIMUS follows them.
+#[test]
+fn actors_profiles_and_decision_profiles_are_made_in_the_page_and_run_on_animus_alone() {
+    let (dir, mut studio) = studio_with_names("profiles", &["guarded", "fed"], &[], &[], &["local:barracks"]);
+    let mut steps = vec![package(), set("pk.profile", "persistent_society"), view("Structure"), add("Places"), set("fm.params.name", "Kitchen")];
+    let plain_goal = |id: &str, fact: &str| vec![add("Goals"), set("id", id), set("g.need", ""), click("g.wants.add"), set("g.wants.0.k", fact)];
+    steps.push(view(ACTORS));
+    steps.extend(plain_goal("local:keep_watch", "self.guarded"));
+    steps.extend(plain_goal("local:cook_meal", "self.fed"));
+    steps.extend([add("Actions"), set("id", "local:watch"), click("a.pro.add"), set("a.pro.0.k", "self.guarded")]);
+    steps.extend([add("Actions"), set("id", "local:cook"), click("a.pro.add"), set("a.pro.0.k", "self.fed")]);
+    steps.extend(archetype_steps("local:guard", "", &["guard:1"]));
+    steps.extend([pick("archetype", "local:guard"), set("ar.goals.local:keep_watch", "on"), set("ar.actions.local:watch", "on"), set("ar.preferences.new", "vigilance"), set("ar.preferences.vigilance", "700")]);
+    steps.extend(archetype_steps("local:cook", "", &["cook:1", "cook:2"]));
+    steps.extend([pick("archetype", "local:cook"), set("ar.goals.local:cook_meal", "on"), set("ar.actions.local:cook", "on"), set("ar.preferences.new", "vigilance"), set("ar.preferences.vigilance", "100")]);
+    steps.extend([pick("actor", "cook:1"), set("ac.profile", "local:guard")]);
+    steps.extend([
+        pick("actor", "cook:2"),
+        set("ac.location", "place:1"),
+        set("ac.groups", "kitchen"),
+        set("ac.preferences.new", "vigilance"),
+        set("ac.preferences.vigilance", "300"),
+        set("ac.sees", "local:barracks"),
+    ]);
+    steps.extend([add("Decision profiles"), set("id", "decision:kitchen"), set("fm.group", "kitchen"), click("fm.goal.add"), set("fm.goal.provider", "host:menu"), set("fm.goal.budget", "5")]);
+    steps.extend([add("Decision profiles"), set("id", "decision:guard"), set("fm.version", "3"), set("fm.agent", "guard:1"), set("fm.archetype", "local:guard"), set("fm.fidelity", "individual")]);
+    drive(&mut studio, steps);
+
+    let (pkg, bindings) = validate_and_export(&mut studio);
+    assert_eq!(
+        pkg.profiles.iter().map(|p| (p.id.clone(), p.goals.clone(), p.actions.clone())).collect::<Vec<_>>(),
+        vec![("local:guard".into(), vec!["local:keep_watch".into()], vec!["local:watch".into()]), ("local:cook".into(), vec!["local:cook_meal".into()], vec!["local:cook".into()])]
+    );
+    assert_eq!(pkg.profile_overrides.get("cook:1").map(String::as_str), Some("local:guard"));
+    let cook2 = pkg.agents.iter().find(|a| a.id == "cook:2").unwrap();
+    assert_eq!(cook2.to_value(), v(r#"{"id": "cook:2", "archetype": "local:cook", "location": "place:1", "needs": {}, "capabilities": [], "memberships": ["kitchen"], "preferences": {"vigilance": 300}, "beliefs": []}"#));
+    assert_eq!(pkg.agents.iter().find(|a| a.id == "guard:1").unwrap().preferences.get("vigilance"), Some(&700), "the archetype's preference");
+    assert_eq!(
+        pkg.decision_profiles.iter().map(DecisionProfile::to_value).collect::<Vec<_>>(),
+        vec![
+            v(r#"{"id": "decision:kitchen", "version": 1, "group": "kitchen", "goal": {"provider": "host:menu", "budget": 5}}"#),
+            v(r#"{"id": "decision:guard", "version": 3, "archetype": "local:guard", "agent": "guard:1", "fidelity": "individual"}"#),
+        ]
+    );
+    // The visibility policies are for the host: ANIMUS's agent has no field for them.
+    assert_eq!(bindings.get("actors").and_then(|a| a.get("cook:2")).and_then(|c| c.get("policies")), Some(&v(r#"["local:barracks"]"#)));
+
+    // ANIMUS alone, with the host's provider registered under the name the profile gives.
+    let run = |pkg: &AgentPackage| {
+        let mut k = pkg.instantiate().unwrap();
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        k.register_decision_provider("host:menu", Box::new(LastChoice(asked.clone()))).unwrap();
+        k.step(1, 100).unwrap();
+        let asked = asked.borrow().clone();
+        (k, asked)
+    };
+    let (k, asked) = run(&pkg);
+    assert_eq!(goal_ids(&k, "guard:1"), vec!["local:keep_watch"]);
+    assert_eq!(goal_ids(&k, "cook:1"), vec!["local:keep_watch"], "the override: the guards' goals");
+    assert_eq!(goal_ids(&k, "cook:2"), vec!["local:cook_meal"]);
+    assert_eq!((k.agents["cook:2"].location.as_deref(), k.agents["cook:2"].memberships.contains("kitchen")), (Some("place:1"), true));
+    assert_eq!(asked, vec![("cook:2".to_string(), 5)], "only the kitchen group's goal stage is the host's, within its budget");
+    assert_eq!(goal_decisions(&k, "cook:2"), vec![("local:cook_meal".into(), "PROVIDER".into(), Some("host:menu".into()))]);
+    assert_eq!(goal_decisions(&k, "guard:1"), vec![("local:keep_watch".into(), "UTILITY".into(), Some("reference".into()))], "bound to the guard profile, whose stages are the kernel's");
+    assert_eq!(goal_decisions(&k, "cook:1"), vec![("local:keep_watch".into(), "UTILITY".into(), None)], "no profile binds cook:1");
+
+    // Edits in the page: cook:1 uses its own archetype's goals and is the one the host decides for.
+    drive(&mut studio, vec![view(ACTORS), pick("actor", "cook:1"), set("ac.profile", ""), pick("decision_profile", "decision:kitchen"), set("fm.group", ""), set("fm.agent", "cook:1")]);
+    let (pkg, _) = validate_and_export(&mut studio);
+    assert!(pkg.profile_overrides.is_empty());
+    let (k, asked) = run(&pkg);
+    assert_eq!(goal_ids(&k, "cook:1"), vec!["local:cook_meal"]);
+    assert_eq!(asked, vec![("cook:1".to_string(), 5)]);
+    assert_eq!(goal_decisions(&k, "cook:2"), vec![("local:cook_meal".into(), "UTILITY".into(), None)]);
+    // The goal stage removed in the page: the profile binds cook:1 and the kernel decides both stages.
+    drive(&mut studio, vec![view(ACTORS), pick("decision_profile", "decision:kitchen"), click("fm.goal.remove")]);
+    let (pkg, _) = validate_and_export(&mut studio);
+    assert_eq!(pkg.decision_profiles[0].goal, None);
+    let (k, asked) = run(&pkg);
+    assert!(asked.is_empty());
+    assert_eq!(goal_decisions(&k, "cook:1"), vec![("local:cook_meal".into(), "UTILITY".into(), Some("reference".into()))]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

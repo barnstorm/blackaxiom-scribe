@@ -537,10 +537,12 @@ pub fn bindings(doc: &Value) -> Value {
         .filter(|a| a.get("satisfies").is_some() || a.get("performs").is_some())
         .map(|a| (text(a, "id").to_string(), Value::map([("satisfies", a.get("satisfies").cloned().unwrap_or(Value::Null)), ("performs", a.get("performs").cloned().unwrap_or(Value::Null))])))
         .collect();
-    // An actor's `sees` lists the world visibility policies it may read besides public events and its own beliefs.
+    // An actor's `sees` lists the world visibility policies it may read besides public events and its own beliefs. An
+    // actor is listed when it stands for a world entity or names a policy: one with policies and no entity reads
+    // what is addressed to it by its own id.
     let actors = list(doc, "actors")
         .iter()
-        .filter(|a| !text(a, "entity").is_empty())
+        .filter(|a| !text(a, "entity").is_empty() || !list(a, "sees").is_empty())
         .map(|a| (text(a, "id").to_string(), Value::map([("entity", text(a, "entity").into()), ("policies", strings(a, "sees"))])))
         .collect();
     let mut b = Value::map([("format", "scribe.actor_bindings".into()), ("format_version", 1.into()), ("actions", Value::Map(actions)), ("actors", Value::Map(actors))]);
