@@ -432,7 +432,7 @@ fn shared_kinds() -> Vec<Value> {
 /// (EDICT 12.1 "optional expiry rules"; 12.2 conservation, BA-CAR-001 ED-03).
 fn resource_fields() -> Value {
     Value::List(vec![
-        done(with(field("expiry_ticks", "Expires after (ticks)", "int", "Carried in the resource definition (EDICT 12.1, optional expiry rules). Empty: never."), vec![("min", 1.into()), ("blank", true.into())])),
+        done(with(field("expiry_ticks", "Expires after (ticks)", "int", "Each quantity credited to an account expires this many ticks after its credit: the world removes what is not reserved and commits resource.expired (EDICT 12.1, optional expiry rules). A debit takes the credit that expires first. Empty: never."), vec![("min", 1.into()), ("blank", true.into())])),
         done(with(field("conserved", "", "bool", "The world's invariant check then holds every balance of it to what was produced minus what was consumed."), vec![("text", s("Conserved: only production and consumption change its total"))])),
         done(with(field("conserved_total", "Total held across all accounts", "int", "Checked by the world's invariant check. Empty: not checked."), vec![("min", 0.into()), ("blank", true.into())])),
     ])

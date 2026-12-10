@@ -1135,3 +1135,62 @@ fn a_world_action_reads_the_inputs_an_intent_supplies_and_every_score_term_count
 fn parse_v(t: &str) -> Value {
     json::parse(t).unwrap()
 }
+
+/// SC-01.T2 for a resource's expiry (EDICT 12.1 "optional expiry rules"; 17 phase 3 "Resolve due scheduled actions
+/// and expirations"; 12.2): an expiry set in the page's resource inspector runs on EDICT alone. Each quantity
+/// credited to an account expires that many ticks after its credit: the world removes it in phase 3 and commits
+/// resource.expired; a debit takes the credit that expires first; a quantity a host transfers later expires on its
+/// own clock; the declared conserved total still holds, counting what expired. Clearing the expiry in the page turns
+/// it off: nothing expires.
+#[test]
+fn an_expiry_authored_in_the_page_runs_on_edict_alone() {
+    let dir = temp_dir("expiry");
+    let mut studio = StudioState::new(Project::create(&dir, "stock").unwrap());
+    drive(&mut studio, vec![view("Structure"), pick("resource", "example:widget"), set("res.expiry_ticks", "3"), set("res.conserved", "true"), set("res.conserved_total", "115")]);
+    let pkg = validate_and_export(&mut studio);
+    assert_eq!(pkg.content.resource_defs["example:widget"].expiry_ticks, Some(3));
+
+    let mut w = pkg.instantiate(false).unwrap();
+    let start = w.tick();
+    let bal = |w: &edict::World, holder: &str| w.state().accounts[&format!("account:{holder}")].balance("example:widget");
+    // Tick start+1: the host moves 10 from the supplier to the south store; that quantity is a fresh credit there.
+    w.submit_command(&host_command("host:refill", "core:transfer", parse_v(r#"{"from": "account:supplier:acme", "to": "account:store:south", "resource": "example:widget", "quantity": 10}"#))).unwrap();
+    let mut seen = vec![(w.tick(), bal(&w, "supplier:acme"), bal(&w, "store:north"), bal(&w, "store:south"))];
+    for _ in 0..5 {
+        w.step().unwrap();
+        seen.push((w.tick(), bal(&w, "supplier:acme"), bal(&w, "store:north"), bal(&w, "store:south")));
+        w.check_invariants().expect("the conserved total holds, counting what expired");
+    }
+    let expired: Vec<(i64, String, i64)> = w
+        .events()
+        .iter()
+        .filter(|e| e.event_type == "resource.expired")
+        .map(|e| (e.tick as i64, text(&e.payload, "account").to_string(), e.payload.get("quantity").and_then(Value::as_int).unwrap()))
+        .collect();
+    let s = start as i64;
+    // The initial balances were credited when the initial state was reached (tick `start`) and expire at start+3; the
+    // 10 the supplier gave at start+1 expire at start+4. The transfer took the supplier's credit that expires first.
+    assert_eq!(
+        seen.iter().map(|(t, a, n, so)| (*t as i64 - s, *a, *n, *so)).collect::<Vec<_>>(),
+        [(0, 100, 12, 3), (1, 90, 12, 13), (2, 90, 12, 13), (3, 0, 0, 10), (4, 0, 0, 0), (5, 0, 0, 0)],
+        "{expired:?}"
+    );
+    let at = |k: i64, acct: &str, q: i64| (s + k, acct.to_string(), q);
+    let mut expected = vec![at(3, "account:store:north", 12), at(3, "account:store:south", 3), at(3, "account:supplier:acme", 90), at(4, "account:store:south", 10)];
+    let mut got = expired.clone();
+    expected.sort();
+    got.sort();
+    assert_eq!(got, expected);
+
+    // Cleared in the page: the same run, and nothing expires.
+    drive(&mut studio, vec![view("Structure"), pick("resource", "example:widget"), set("res.expiry_ticks", "")]);
+    let pkg = validate_and_export(&mut studio);
+    assert_eq!(pkg.content.resource_defs["example:widget"].expiry_ticks, None);
+    let mut w = pkg.instantiate(false).unwrap();
+    for _ in 0..6 {
+        w.step().unwrap();
+    }
+    assert!(w.events().iter().all(|e| e.event_type != "resource.expired"));
+    assert_eq!((bal(&w, "supplier:acme"), bal(&w, "store:north"), bal(&w, "store:south")), (100, 12, 3));
+    let _ = std::fs::remove_dir_all(&dir);
+}
