@@ -643,3 +643,107 @@ fn rebuilding_from_identical_content_and_lock_produces_identical_hashes_and_load
     assert!(seen, "the narrative noticed the sale the imported event type names: {instances:?}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// ------------------------------------------------------------------------------------------------ the page's form
+
+/// Runs the studio page's script under Node (`tests/page/harness.js`) on the studio's current state, does `steps` on
+/// its controls, and posts the document the page ended with to the studio (`POST /api/doc`, as the page does).
+fn drive(studio: &mut scribe::studio::StudioState, tag: &str, steps: Vec<Value>) -> Value {
+    let (_, state) = studio.handle("GET", "/api/state", "");
+    let dir = temp_dir(&format!("page-{tag}"));
+    let (state_path, steps_path, out_path) = (dir.join("state.json"), dir.join("steps.json"), dir.join("out.json"));
+    std::fs::write(&state_path, json::encode(&state)).unwrap();
+    std::fs::write(&steps_path, json::encode(&Value::List(steps))).unwrap();
+    let root = env!("CARGO_MANIFEST_DIR");
+    let out = std::process::Command::new("node")
+        .arg(format!("{root}/tests/page/harness.js"))
+        .arg(format!("{root}/src/studio_ui.html"))
+        .args([&state_path, &steps_path, &out_path])
+        .output()
+        .expect("the page tests run the studio page under Node.js, which must be on the PATH");
+    let result = std::fs::read_to_string(&out_path).ok().and_then(|t| json::parse(&t).ok()).unwrap_or(Value::Null);
+    assert!(out.status.success(), "the page could not do a step: {}\n{}", String::from_utf8_lossy(&out.stderr), json::encode(&result));
+    assert!(list(&result, "toasts").is_empty(), "the page refused something: {:?}", list(&result, "toasts"));
+    let (status, state) = studio.handle("POST", "/api/doc", &json::encode(&Value::map([("doc", result.get("doc").cloned().unwrap())])));
+    assert_eq!(status, 200, "{state:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+    state
+}
+
+fn step(pairs: &[(&str, &str)]) -> Value {
+    Value::Map(pairs.iter().map(|(k, v)| (k.to_string(), Value::from(*v))).collect())
+}
+
+/// SC-01.T1 for the project's imports (guidance AA-011: "Each editor shall support compatible external definitions
+/// through imports or bindings"; AA-027; SCRIBE 4): the list is made and edited in the page's project settings, and the
+/// page lists what resolved and every finding. A farm whose content uses what two shared packages define has nothing
+/// to resolve its names with until its two imports are added in the page; then NEXUS resolves the set, with the shared
+/// dependency once, and the page lists each package with its version and hash. An import edited in the page to a
+/// version its folder does not hold is reported (`INCOMPATIBLE_VERSION`, with both versions) and listed in the page,
+/// and the export is refused; edited back, the project exports its locked set. Removing an import in the page
+/// removes it from the document.
+#[test]
+fn the_imports_are_made_and_edited_in_the_page_and_their_findings_listed_there() {
+    use scribe::studio::StudioState;
+    use scribe::workspace::Project;
+    let root = temp_dir("page");
+    let dir = farm_project(&root);
+    let mut doc = farm();
+    set(&mut doc, &["imports"], Value::List(vec![]));
+    write_project(&dir, &doc);
+    let mut studio = StudioState::new(Project::load(&dir).unwrap());
+    let (_, state) = studio.handle("GET", "/api/state", "");
+    assert!(list(&state, "diagnostics").iter().any(|d| text(d, "severity") == "error"), "without its imports the farm's names do not resolve");
+
+    let set_step = |fk: &str, value: &str| step(&[("do", "set"), ("fk", fk), ("value", value)]);
+    let click = |fk: &str| step(&[("do", "click"), ("fk", fk)]);
+    let package = step(&[("do", "package")]);
+    let steps = vec![
+        package.clone(),
+        click("pk.imports.add"),
+        set_step("pk.imports.0.package", "shared:harvest"),
+        set_step("pk.imports.0.version", "1.0.0"),
+        set_step("pk.imports.0.path", "packages/harvest"),
+        click("pk.imports.add"),
+        set_step("pk.imports.1.package", "shared:market"),
+        set_step("pk.imports.1.version", "1.0.0"),
+        set_step("pk.imports.1.path", "packages/market"),
+    ];
+    let state = drive(&mut studio, "add", steps);
+    assert_eq!(
+        state.get("doc").and_then(|d| d.get("imports")),
+        Some(&parse(r#"[{"package": "shared:harvest", "version": "1.0.0", "path": "packages/harvest"}, {"package": "shared:market", "version": "1.0.0", "path": "packages/market"}]"#)),
+        "the page wrote the imports"
+    );
+    let imports = state.get("imports").unwrap();
+    assert!(list(imports, "findings").is_empty(), "{imports:?}");
+    let resolved: Vec<&str> = list(imports, "packages").iter().map(|p| text(p, "pack_id")).collect();
+    assert_eq!(resolved, ["shared:base", "shared:harvest", "shared:market"], "NEXUS resolved the set, the shared dependency once");
+    let errors: Vec<&Value> = list(&state, "diagnostics").iter().filter(|d| text(d, "severity") == "error").collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    // The page lists what resolved, by version and hash.
+    let base_hash = text(&list(imports, "packages")[0], "content_hash")[..12].to_string();
+    drive(&mut studio, "listed", vec![package.clone(), step(&[("do", "see"), ("text", &format!("shared:base 1.0.0 · {base_hash}"))]), step(&[("do", "see"), ("text", "shared:market 1.0.0")])]);
+
+    // Edited in the page to a version the folder does not hold: a finding, listed in the page, and no export.
+    let state = drive(&mut studio, "edit", vec![package.clone(), set_step("pk.imports.0.version", "2.0.0")]);
+    let f = list(state.get("imports").unwrap(), "findings").iter().find(|f| text(f, "code") == "INCOMPATIBLE_VERSION").cloned().unwrap_or_else(|| panic!("{:?}", state.get("imports")));
+    assert_eq!((text(&f, "required_version"), text(&f, "found_version")), ("2.0.0", "1.0.0"));
+    drive(&mut studio, "finding", vec![package.clone(), step(&[("do", "see"), ("text", "INCOMPATIBLE_VERSION")]), step(&[("do", "see"), ("text", text(&f, "message"))])]);
+    let (status, _) = studio.handle("POST", "/api/export", "");
+    assert_eq!(status, 400, "a project with an import finding is not exported");
+    assert!(!dir.join("dist").exists());
+
+    // Edited back: the set resolves and exports with its lock.
+    let state = drive(&mut studio, "back", vec![package.clone(), set_step("pk.imports.0.version", "1.0.0")]);
+    assert!(list(state.get("imports").unwrap(), "findings").is_empty());
+    let (status, reply) = studio.handle("POST", "/api/export", "");
+    assert_eq!(status, 200, "{reply:?}");
+    assert!(dir.join("dist").join(LOCK_FILE).exists() && dir.join(LOCK_FILE).exists());
+
+    // Removed in the page: gone from the document, and the farm's names it supplied are unresolved again.
+    let state = drive(&mut studio, "remove", vec![package, click("pk.imports.1.remove")]);
+    assert_eq!(list(state.get("doc").unwrap(), "imports").len(), 1);
+    assert!(list(&state, "diagnostics").iter().any(|d| text(d, "severity") == "error"));
+    let _ = std::fs::remove_dir_all(&root);
+}

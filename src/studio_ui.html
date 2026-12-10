@@ -979,9 +979,26 @@ function inspPackage() {
     h("p", { class: "muted" }, "Each module is authored in its own view and exported as its own package. A project needs only the ones it uses; turning one off hides its view and keeps its content."),
     [["world", "World (EDICT): types, resources, rules, initial state"], ["narrative", "Narrative (OMEN): progressions of beats and obligations"], ["actors", "Actors (ANIMUS): needs, goals, actions and the actors that use them"]].map(([m, text]) =>
       h("label", { style: "display:block;margin-bottom:4px" }, h("input", { "data-fk": "pk.mod." + m, type: "checkbox", checked: uses(m), onchange: (e) => mutate((doc) => { doc.modules = Object.assign({ world: true, narrative: true, actors: uses("actors") }, doc.modules); doc.modules[m] = e.target.checked; }) }), " " + text)),
+    importsPanel(),
     h("h4", {}, "Shared symbols"),
     h("p", { class: "muted" }, S.symbols.defined.length + " definitions are shared by every view. ", h("span", { class: "lnk", onclick: () => openDrawer("symbols") }, "See where each is used"), "."),
     generatePanel()];
+}
+// The packages this project imports (SCRIBE 4; guidance AA-011, AA-027): each by its id, the exact version required
+// and the folder in the project that holds its export. NEXUS resolves them on the server; the page lists what
+// resolved, with version and hash, whether the project is locked, and every finding, both sides named.
+function importsPanel() {
+  const im = S.imports || { packages: [], findings: [] };
+  return [h("h4", {}, "Imports"),
+    h("p", { class: "muted" }, "Packages whose shared definitions this project uses. An imported definition keeps its owner, version and hash, and is marked in Shared symbols. The first export pins them in cng.lock; a later change is reported until it is accepted (scribe lock)."),
+    lifeRows("pk.imports", { one: "import", make: () => ({ package: "", version: "1.0.0", path: "packages/" }),
+      cols: [{ key: "package", label: "Package", type: "mono", help: "Its identifier, as its manifest states it." },
+        { key: "version", label: "Version", type: "mono", help: "The exact version required." },
+        { key: "path", label: "Folder", type: "mono", help: "Inside the project, with / separators: the folder that holds the package's export." }] },
+      S.doc.imports || [], (rows) => mutate((doc) => { if (rows.length) doc.imports = rows; else delete doc.imports; })),
+    (im.packages || []).length ? h("div", { class: "sect" }, h("div", { class: "sh" }, h("span", {}, "Resolved" + (im.locked ? ", locked" : ""))),
+      im.packages.map((p) => h("div", { class: "mono", style: "font-size:12px" }, p.pack_id + " " + p.version + " · " + String(p.content_hash || "").slice(0, 12)))) : null,
+    (im.findings || []).map((f) => h("div", { class: "diag error" }, h("b", {}, f.code), " " + (f.path ? f.path + ": " : "") + f.message))];
 }
 // The capabilities the narrative's content pack requires of whatever fills the world slot (OMEN refuses a world that
 // lacks one). Not declared, the studio derives them from the effects (scribe::narrative); declared, they are the ones
