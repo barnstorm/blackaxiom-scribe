@@ -807,3 +807,94 @@ fn invalid_edict_definitions_are_reported_at_the_definition_and_shown_in_its_for
     drive(&mut studio, vec![view("Structure"), pick("resource", "example:widget"), see("differs from declared conserved total 100")]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// SC-01.T3, second sentence: save and reload preserve unedited fields and references. Definitions carry fields
+/// the forms do not show (a note, keys of the author's own, a bare predicate name, a society entry's note); one
+/// field is edited in each of six forms in the page and a world action is renamed. The saved project.json holds
+/// every field nobody edited as it was, the edited ones as the page set them, and every reference to the renamed
+/// action (a work offer's, an actor action's performs) follows the new name. Reloading the project from disk gives
+/// the same document and the same package hashes, and the export of the reloaded project is the same world.
+#[test]
+fn save_and_reload_keep_unedited_fields_and_references() {
+    let (dir, mut studio) = studio_with(
+        "preserve",
+        "blank",
+        r#"{
+          "project": {"profile": "persistent_society"},
+          "units": [{"id": "crate", "label": "Crate", "symbol": "cr"}],
+          "predicates": ["stocked", {"id": "owes", "type": "bool", "x_since": "v1"}],
+          "resources": [{"id": "local:coin", "label": "Coin", "unit": "crate", "x_shelf": "top"}],
+          "event_types": [{"id": "local:sold", "label": "Sold", "fields": [{"name": "buyer", "kind": "value"}]}],
+          "world_actions": [{"id": "local:sell", "label": "Sell", "command": "core:emit", "inputs": ["buyer"], "note": "kept as written", "x_rationale": "from the design",
+            "parameters": {"event_type": "local:sold"},
+            "precondition": {"op": "ne", "args": [{"event_field": "buyer"}, {"event_field": "actor_id"}]},
+            "preference": 2}],
+          "society": [
+            {"id": "setup:market", "command": "core:create_place", "params": {"id": "place:market", "name": "Market"}, "note": "the square"},
+            {"id": "setup:ada", "command": "core:create_individual", "params": {"id": "individual:1", "display_name": "Ada", "place": "place:market"}}
+          ],
+          "offers": [{"id": "offer:stall", "label": "The stall", "place": "place:market", "action": "local:sell", "capacity": 1}],
+          "actions": [{"id": "action:sell", "label": "Sell", "performs": {"command": "local:sell", "params": {"buyer": "$actor"}}}],
+          "host_actions": [{"id": "local:unload", "x_engine": "godot", "parameters": [{"name": "n", "type": "int"}]}]
+        }"#,
+    );
+    let before = studio.project.doc.clone();
+    let (_, state) = studio.handle("GET", "/api/state", "");
+    assert!(!diagnostics(&state).iter().any(|(s, _, _)| s == "error"), "{:?}", diagnostics(&state));
+
+    drive(
+        &mut studio,
+        vec![
+            view("Structure"),
+            pick("predicate", "stocked"),
+            set("fm.type", "bool"),
+            pick("unit", "crate"),
+            set("fm.label", "Crates"),
+            pick("society_entry", "setup:market"),
+            set("fm.params.name", "The market"),
+            pick("host_action", "local:unload"),
+            set("fm.label", "Unload"),
+            pick("resource", "local:coin"),
+            set("res.expiry_ticks", "12"),
+            view("Behaviour"),
+            pick("world_action", "local:sell"),
+            set("fm.label", "Sell goods"),
+            set("id", "local:trade"),
+        ],
+    );
+
+    // What was saved: the edits, the rename followed everywhere, and everything else as it was.
+    let saved = Project::load(&dir).unwrap().doc;
+    let at = |doc: &Value, section: &str, i: usize| list(doc, section)[i].clone();
+    let parse = |t: &str| json::parse(t).unwrap();
+    assert_eq!(at(&saved, "units", 0), parse(r#"{"id": "crate", "label": "Crates", "symbol": "cr"}"#));
+    assert_eq!(at(&saved, "predicates", 0), parse(r#"{"id": "stocked", "type": "bool"}"#), "a bare name becomes a definition when its form is edited");
+    assert_eq!(at(&saved, "predicates", 1), at(&before, "predicates", 1));
+    assert_eq!(at(&saved, "resources", 0), parse(r#"{"id": "local:coin", "label": "Coin", "unit": "crate", "x_shelf": "top", "expiry_ticks": 12}"#));
+    assert_eq!(at(&saved, "society", 0), parse(r#"{"id": "setup:market", "command": "core:create_place", "params": {"id": "place:market", "name": "The market"}, "note": "the square"}"#));
+    assert_eq!(at(&saved, "society", 1), at(&before, "society", 1));
+    assert_eq!(at(&saved, "host_actions", 0), parse(r#"{"id": "local:unload", "label": "Unload", "x_engine": "godot", "parameters": [{"name": "n", "type": "int"}]}"#));
+    let mut sell = at(&before, "world_actions", 0);
+    if let Value::Map(m) = &mut sell {
+        m.insert("id".into(), "local:trade".into());
+        m.insert("label".into(), "Sell goods".into());
+    }
+    assert_eq!(at(&saved, "world_actions", 0), sell, "every field the form did not change is kept");
+    assert_eq!(text(&at(&saved, "offers", 0), "action"), "local:trade", "the offer follows the rename");
+    assert_eq!(at(&saved, "actions", 0).get("performs").and_then(|p| p.get("command")), Some(&Value::from("local:trade")), "the actor action's performs follows it");
+    assert_eq!(at(&saved, "event_types", 0), at(&before, "event_types", 0));
+
+    // Reload: the same document and the same packages.
+    let (_, state) = studio.handle("GET", "/api/state", "");
+    let hashes = |s: &Value| ["package_hash", "actors_hash", "narrative_hash"].map(|k| s.get(k).cloned().unwrap_or(Value::Null));
+    let mut reloaded = StudioState::new(Project::load(&dir).unwrap());
+    let (_, again) = reloaded.handle("GET", "/api/state", "");
+    assert_eq!(again.get("doc"), Some(&saved));
+    assert_eq!(hashes(&again), hashes(&state));
+    assert!(hashes(&again)[0] != Value::Null, "the world compiled: {:?}", diagnostics(&again));
+    let pkg = validate_and_export(&mut reloaded);
+    let trade = pkg.content.actions.iter().find(|a| a.id == "local:trade").expect("the renamed action is packaged");
+    assert_eq!((trade.preference, trade.raw.get("x_rationale")), (2, Some(&Value::from("from the design"))));
+    assert_eq!(pkg.content.resource_defs["local:coin"].expiry_ticks, Some(12));
+    let _ = std::fs::remove_dir_all(&dir);
+}
