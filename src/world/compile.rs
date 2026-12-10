@@ -598,7 +598,9 @@ fn check_expr(e: &Expr, cx: &ExprCtx, ix: &Index, path: &str, d: &mut Diags) {
                 }
             }
         }
-        Expr::Attr(ent, key) => {
+        // A derived value is an attribute as the active rules adjust it (EDICT Addendum 01): its entity and
+        // attribute are checked as an attribute's.
+        Expr::Attr(ent, key) | Expr::Derived(ent, key) => {
             check_expr(ent, cx, ix, path, d);
             if let Some(id) = literal(ent) {
                 match ix.entities.get(id) {
