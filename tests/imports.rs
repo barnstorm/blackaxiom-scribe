@@ -60,6 +60,19 @@ fn write_project(dir: &Path, doc: &Value) {
     std::fs::write(dir.join("project.json"), scribe::workspace::pretty(doc)).unwrap();
 }
 
+/// The `scribe` binary, run: `(exit code, stdout, stderr)`.
+fn scribe_cli(args: &[&str]) -> (Option<i32>, String, String) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_scribe")).args(args).output().unwrap();
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
+}
+
+/// The names of the files in a folder, in order.
+fn files_in(dir: &Path) -> Vec<String> {
+    let mut n: Vec<String> = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())).map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    n.sort();
+    n
+}
+
 /// A package that only defines shared symbols: no engine module is turned on.
 fn symbols_only(id: &str, version: &str, world_id: &str, body: &str) -> Value {
     parse(&format!(
@@ -297,6 +310,35 @@ fn a_project_imports_two_packages_with_shared_dependencies_and_exports_a_locked_
     // The world package holds what the imported definitions say exists: EDICT alone gives the farm its grain.
     let world = edict::WorldPackage::from_value(&read(&dist.join("farm.edictpack.json"))).unwrap().instantiate(false).unwrap();
     assert_eq!(world.state().accounts["account:farm:north"].balance("shared:grain"), 5);
+
+    // The same through the command line, which is how a project is built without the studio: `scribe validate`,
+    // `scribe export` and `scribe lock` on the same document and import folders in another place give the same
+    // package hashes, the same files byte for byte, and the same lock.
+    let cli = root.join("cli/farm");
+    copy_dir(&dir.join("packages"), &cli.join("packages"));
+    std::fs::copy(dir.join("project.json"), cli.join("project.json")).unwrap();
+    let at = cli.to_str().unwrap();
+    let (code, out, err) = scribe_cli(&["validate", at]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.lines().any(|l| l == format!("world valid, package {}", b.world.as_ref().unwrap().package.as_ref().unwrap().package_hash())), "{out}");
+    assert!(out.lines().any(|l| l == format!("narrative valid, package {}", b.narrative.as_ref().unwrap().package.as_ref().unwrap().package_hash)), "{out}");
+    assert!(out.lines().any(|l| l == format!("actors valid, package {}", b.actors.as_ref().unwrap().package.as_ref().unwrap().package_hash())), "{out}");
+    assert!(!out.lines().any(|l| l.starts_with("error")), "{out}");
+    assert!(!cli.join("dist").exists() && !cli.join(LOCK_FILE).exists(), "validating writes nothing");
+    let (code, out, err) = scribe_cli(&["export", at]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    let written = files_in(&dist);
+    assert!(written.len() >= 7, "{written:?}");
+    assert_eq!(files_in(&cli.join("dist")), written);
+    for f in &written {
+        assert!(out.lines().any(|l| l.starts_with("wrote ") && l.ends_with(f.as_str())), "{f} is reported: {out}");
+        assert_eq!(std::fs::read(cli.join("dist").join(f)).unwrap(), std::fs::read(dist.join(f)).unwrap(), "{f} is the file the library wrote");
+    }
+    assert_eq!(read(&cli.join(LOCK_FILE)), lock, "the command line pins the project to the same lock");
+    let (code, out, err) = scribe_cli(&["lock", at]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert_eq!(out.lines().collect::<Vec<_>>(), [format!("locked 3 package(s), lock {}", text(&lock, "lockfile_hash")).as_str()], "nothing changed under the lock: {out}");
+    assert_eq!(read(&cli.join(LOCK_FILE)), lock);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -420,6 +462,63 @@ fn missing_incompatible_and_conflicting_imports_produce_diagnostics_without_repl
     assert_eq!(text(f, "locked_hash"), manifest_of(&root.join("harvest/dist")).content_hash, "{f:?}");
     assert!(scribe::export(&dir, &good).is_err(), "a dependency changed under the lock");
     assert_eq!(std::fs::read_to_string(dir.join("dist").join(MANIFEST_FILE)).unwrap(), exported_manifest, "the export made under the lock is left as it was");
+
+    // The command line reports the same findings at the same places and replaces nothing. A changed dependency:
+    // `scribe validate` names it with both hashes and fails, `scribe export` writes nothing over the export made
+    // under the lock, and `scribe lock` is the explicit acceptance (AA-027), after which the project builds again.
+    let cli = root.join("cli-farm");
+    copy_dir(&dir, &cli);
+    let at = cli.to_str().unwrap();
+    let (code, out, err) = scribe_cli(&["validate", at]);
+    assert_eq!(code, Some(1), "{out}{err}");
+    let line = out.lines().find(|l| l.starts_with("error [imports] imports/shared:harvest: ")).unwrap_or_else(|| panic!("the finding is printed at its place: {out}"));
+    assert!(line.contains(text(f, "locked_hash")) && line.contains(text(f, "found_hash")), "both hashes are named: {line}");
+    assert!(out.lines().any(|l| l == "1 error(s)"), "{out}");
+    let dist_before: Vec<(String, Vec<u8>)> = files_in(&cli.join("dist")).into_iter().map(|n| (n.clone(), std::fs::read(cli.join("dist").join(&n)).unwrap())).collect();
+    let lock_before = std::fs::read(cli.join(LOCK_FILE)).unwrap();
+    let (code, out, err) = scribe_cli(&["export", at]);
+    assert!(code != Some(0) && err.starts_with("error: "), "the export is refused: {code:?} {out}{err}");
+    let dist_after: Vec<(String, Vec<u8>)> = files_in(&cli.join("dist")).into_iter().map(|n| (n.clone(), std::fs::read(cli.join("dist").join(&n)).unwrap())).collect();
+    assert!(dist_after == dist_before, "the export made under the lock is left as it was");
+    assert_eq!(std::fs::read(cli.join(LOCK_FILE)).unwrap(), lock_before, "a refused export does not move the lock");
+    let (code, out, err) = scribe_cli(&["lock", at]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    let changed_line = format!("changed shared:harvest: 1.0.0 {} -> 1.0.0 {}", text(f, "locked_hash"), text(f, "found_hash"));
+    assert_eq!(out.lines().next(), Some(changed_line.as_str()), "{out}");
+    let relocked = read(&cli.join(LOCK_FILE));
+    assert_eq!(out.lines().nth(1), Some(format!("locked 3 package(s), lock {}", text(&relocked, "lockfile_hash")).as_str()), "{out}");
+    let pinned = list(&relocked, "packages").iter().find(|p| text(p, "pack_id") == "shared:harvest").map(|p| text(p, "content_hash").to_string());
+    assert_eq!(pinned.as_deref(), Some(text(f, "found_hash")), "the lock now pins what the import holds");
+    assert_ne!(std::fs::read(cli.join(LOCK_FILE)).unwrap(), lock_before);
+    let (code, out, err) = scribe_cli(&["validate", at]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(!out.lines().any(|l| l.starts_with("error")), "{out}");
+    let (code, out, err) = scribe_cli(&["export", at]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert_eq!(read(&cli.join("dist").join(LOCK_FILE)), relocked, "the export carries the accepted lock");
+    // A package that is not there, and a version that is not the one required: each is printed at its import, the
+    // command fails, nothing is exported, and no lock is written over imports that do not resolve.
+    for (tag, doc, place, says) in [
+        ("cli-nowhere", &nowhere, "imports/shared:market", "shared:market 1.0.0 is not in packages/nowhere"),
+        ("cli-wants-two", &wants_two, "imports/shared:harvest", "2.0.0"),
+    ] {
+        let at_dir = root.join(tag);
+        copy_dir(&dir.join("packages"), &at_dir.join("packages"));
+        write_project(&at_dir, doc);
+        let at = at_dir.to_str().unwrap();
+        let (code, out, err) = scribe_cli(&["validate", at]);
+        assert_eq!(code, Some(1), "{tag}: {out}{err}");
+        let line = out.lines().find(|l| l.starts_with(&format!("error [imports] {place}: "))).unwrap_or_else(|| panic!("{tag}: the finding is printed at its place: {out}"));
+        assert!(line.contains(says), "{tag}: {line}");
+        let (code, out, err) = scribe_cli(&["export", at]);
+        assert!(code != Some(0) && err.starts_with("error: "), "{tag}: the export is refused: {code:?} {out}{err}");
+        assert!(!at_dir.join("dist").exists(), "{tag}: nothing is written");
+        let (code, out, err) = scribe_cli(&["lock", at]);
+        assert!(code != Some(0) && err.starts_with("error: "), "{tag}: no lock over imports that do not resolve: {code:?} {out}{err}");
+        assert!(!at_dir.join(LOCK_FILE).exists(), "{tag}: no lock is written");
+        let (code, out, err) = scribe_cli(&["bundle", at, at_dir.join("bundle.json").to_str().unwrap()]);
+        assert!(code != Some(0) && !at_dir.join("bundle.json").exists(), "{tag}: no bundle either: {code:?} {out}{err}");
+    }
     // The studio shows the same finding, and accepting the change is an explicit act there (as `scribe lock` is
     // headless): the lock is written again, what changed is listed, and the project builds against it.
     let mut studio = scribe::studio::StudioState::new(scribe::Project::load(&dir).unwrap());
@@ -485,6 +584,12 @@ fn rebuilding_from_identical_content_and_lock_produces_identical_hashes_and_load
     let bundle = scribe::bundle::export(&a, &doc, None).unwrap();
     assert_eq!(bundle.get("manifest"), Some(&read(&dir.join("dist").join(MANIFEST_FILE))));
     assert_eq!(bundle.get("lock"), Some(&read(&dir.join("dist").join(LOCK_FILE))));
+    // `scribe bundle` on the rebuilt project writes that same bundle.
+    let bundle_file = root.join("farm.bundle.json");
+    let (code, out, err) = scribe_cli(&["bundle", again.to_str().unwrap(), bundle_file.to_str().unwrap()]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert_eq!(read(&bundle_file), bundle, "the command line's bundle is the library's, from the other folder");
+    assert!(out.contains(&format!("bundle {}", text(&bundle, "hash"))), "{out}");
 
     // From here on no SCRIBE code takes part: NEXUS reads the manifest, the lock and the symbol file; each engine
     // loads its own package; and the host session runs the three together on the exported folder.
