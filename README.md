@@ -5,8 +5,8 @@ onto it, shaped by what that engine is for. Anything defined in one view is avai
 
 | View | Engine | What you author | How you test it |
 |---|---|---|---|
-| World · Structure | EDICT | entity types, resources, event types, relationships, instances | compiled to a real initial state on every edit |
-| World · Behaviour | EDICT | rules (when / if / then), test steps, checks | scenario run: accepted or refused, what changed, which rule caused it |
+| World · Structure | EDICT | entity types, resources, event types, relationships, instances, the society (places, individuals, institutions, offices, facts, beliefs, goals, commitments, grants, channels, tasks, setup commands), the shared kinds (attributes, units, predicates, capabilities, result types, time types, authority scopes, observer policies, transitions, host actions) | compiled to a real initial state on every edit |
+| World · Behaviour | EDICT | rules (when / if / then), world actions, projections, end conditions, test steps, checks | scenario run: accepted or refused, what changed, which rule caused it |
 | Narrative · Progressions | OMEN | beats, outcomes, connections, obligations, roles | trial run: which beats happened, which did not and why |
 | Actors · Goals & actions | ANIMUS | needs, goals, actions (what an actor must believe, what it expects), and actors with starting beliefs | actors run: what each actor wanted, planned and did, and why it had no plan |
 
@@ -14,14 +14,26 @@ onto it, shaped by what that engine is for. Anything defined in one view is avai
 
 **Shared symbols.** Entity types, resources, event types and relationship kinds are defined once per project.
 The "Shared symbols" panel lists each one with every place it is used in each view. Renaming one updates every
-reference. A reference with no definition is reported where it is used.
+reference. A reference with no definition is reported where it is used. The other kinds NEXUS's vocabulary holds
+(attributes of an engine's type, units, predicates, capabilities, result types, time types, authority scopes,
+observer policies, transitions, host actions) have a form each in the World · Structure library; a name one of
+their definitions uses and nobody defines is reported in that definition's form.
 
-**Cross-pollination.** An action can perform a world command: in an actors run it executes on a real EDICT world, and a refusal makes the action fail and the actor replan. An actor can stand for a world instance. A narrative trial can take its events from a world scenario: the scenario runs on the
+**Cross-pollination.** An action can perform a world command: in an actors run it executes on a real EDICT world, and a refusal makes the action fail and the actor replan. A world action has its own identifier, and an actor action the world carries out names it in its `performs`, which is the mapping from the actor's action to the world's (`examples/alife`: `action:trade` performs `example:trade`); one name used for both is reported as a conflict at both places. An actor can stand for a world instance. A narrative trial can take its events from a world scenario: the scenario runs on the
 EDICT runtime and every event it commits reaches the OMEN progression at the same tick.
 
 **Standalone.** A project turns on only the modules it uses (Project settings → Modules). A world-only or
 narrative-only project needs no content for the other. Each module exports its own package, which loads with
 that engine alone; no editor code is needed at run time. Nothing here is specific to games.
+
+**World forms from the engine's own schemas.** The world view's forms for world actions, projections, end conditions, a
+resource's expiry and conservation, the intent order, the society entries and the shared kinds above are rendered from
+a catalogue (`src/forms.rs`, sent to the page as `forms` in `GET /api/state`). A society entry's form is EDICT's own
+signature of its command (`edict::schema`), one field per parameter, under a library group per record collection the
+command writes; any other command is a setup command. A form writes back only the field it changed, so a field it does
+not show is kept as it was. The page is tested as it runs: `tests/page/harness.js` runs its script under Node with a
+stand-in document, and `tests/authoring_edict.rs` makes and edits each definition through the controls it renders,
+then validates, exports and runs the package on EDICT alone. Those tests need Node.js on the PATH.
 
 **The engines are the authority.** Every edit is compiled and checked by the EDICT, OMEN and ANIMUS runtimes, not by
 a copy of their logic. Problems say whether the engine or an editor check reported them.
@@ -303,7 +315,7 @@ Tests: `tests/inspector.rs`.
 These are gaps in authoring, not in the engines. Something with no form here may still be specified and run by its engine; check the engine before concluding it is missing.
 
 - Actors: inference rules are the actors view's `inference_rules` section (ANIMUS spec 8: premises, output, confidence factor), persistent activities its `activities` section and recurring routines its `routines` section (addendum A4.1, A4.4: a routine names an archetype or an actor and the activity it repeats; the kernel registers one routine per actor named), each entry that does not load reported at its place; an actor's groups and sensor rules are edited as JSON; world events do not yet reach actors as observations (a run tells them facts, and confirms an action's expected result when it succeeds); actor actions do not yet feed narrative trials.
-- World: forms for society commands (places, individuals and institutions are editable as JSON), declarative actions.
+- World: EDICT Addendum 01's content (collections, procedures, stabilization rules, invariants) and its society entries (collection instances, active rules, windows) have no form; they are kept as written. A world action's form has no fields for what EDICT's action definition does not read (EDICT 14.2's execution mode, reservations, outcome alternatives, cancellation and failure effects). A resource's `expiry_ticks` is carried in its definition; EDICT does not yet expire balances by it.
 - Imports: the `imports` list is edited in `project.json` (the studio's state lists what resolved and every finding, and an imported definition is marked in the Shared symbols index, but the page has no form for the list); a version requirement is one exact version; an imported action is a signature only.
 - Living runs: steps, the stand-in host's policy and expectations are JSON fields inside the run's form.
 - Inspector: a record is of a living run only (world scenarios, narrative trials and actors runs are not recorded); the studio's Inspector shows the history, a state query, a comparison and a branch as tables and text, with no timeline or side-by-side canvas (specification 21 and 22); the page's history form has no field for intent or correlation (the command line and the endpoint read them); a comparison of a branch with its origin runs the origin on again from the checkpoint, which costs a run.

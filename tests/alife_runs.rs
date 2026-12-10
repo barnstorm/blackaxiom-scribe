@@ -1,5 +1,6 @@
 //! Artificial life across the engines, proved on the example project `examples/alife` through the runtime a game
-//! uses (`link::living`). Each run is one join from `blackaxiom-nexus/A_LIFE_REVIEW.md`:
+//! uses (`blackaxiom_host::Session`, which `scribe::living` opens on the export). Each run is one join from
+//! `blackaxiom-nexus/A_LIFE_REVIEW.md`:
 //!
 //! - `run:market`: a place offers work, actors find it from what they perceive, and the world gives the one slot to
 //!   one of them (G2).
