@@ -12,8 +12,9 @@
 //   {"do": "view", "view": "structure"}                     click the view's tab
 //   {"do": "add", "group": "World actions"}                 click the "+" of a library group
 //   {"do": "pick", "sel": {"kind": "...", "id": "..."}}     click a library item
-//   {"do": "set", "fk": "fm.preference", "value": "5"}      change a control in the inspector (input, select, checkbox)
-//   {"do": "click", "fk": "fm.precondition.add"}            click a control in the inspector
+//   {"do": "set", "fk": "fm.preference", "value": "5"}      change a control in the inspector or the drawer (input,
+//                                                           select, checkbox)
+//   {"do": "click", "fk": "fm.precondition.add"}            click a control in the inspector or the drawer
 //   {"do": "package"}                                       open the project settings (the top bar's project button)
 //   {"do": "see", "text": "..."}                            the inspector shows this text (a problem at the definition)
 // Writes {doc, posts, toasts, selected, log} to out.json; exits 1 with the reason when a step cannot be done.
@@ -127,9 +128,10 @@ ctx.toast = (m) => { toasts.push(String(m)); };
 const run = (js) => vm.runInContext(js, ctx);
 async function settle() { for (let i = 0; i < 50; i++) { await new Promise((r) => setImmediate(r)); if (!pending) { await new Promise((r) => setImmediate(r)); if (!pending) return; } } }
 function fail(why) { fs.writeFileSync(outPath, JSON.stringify({ error: why, log, toasts })); console.error(why); process.exit(1); }
+// A control is looked for in the inspector, then in the drawer (a trial's form is in the drawer).
 function inInspector(fk) {
-  const el = ids.insp && ids.insp.querySelector('[data-fk="' + fk + '"]');
-  if (!el) fail("no control " + fk + " in the inspector; it has: " + (ids.insp ? ids.insp.querySelectorAll("[data-fk]").map((e) => e.attrs["data-fk"]).join(", ") : "nothing"));
+  const el = [ids.insp, ids.drawer].map((p) => p && p.querySelector('[data-fk="' + fk + '"]')).find(Boolean);
+  if (!el) fail("no control " + fk + " in the inspector or the drawer; they have: " + [ids.insp, ids.drawer].map((p) => (p ? p.querySelectorAll("[data-fk]").map((e) => e.attrs["data-fk"]).join(", ") : "nothing")).join(" | "));
   return el;
 }
 

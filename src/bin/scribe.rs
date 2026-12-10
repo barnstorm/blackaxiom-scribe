@@ -369,12 +369,20 @@ fn run() -> Result<bool, String> {
                 let Some(pkg) = b.narrative.as_ref().and_then(|n| n.package.as_ref()) else { break };
                 ran += 1;
                 let report = scribe::narrative::run(pkg, &p.doc, t, world_pkg)?;
+                let summary = report.get("summary").cloned().unwrap_or(Value::Null);
+                // A trial with expectations passes or fails by them; one without has nothing to fail.
+                let ok = text(&summary, "verdict") != "failed";
+                all &= ok;
                 if json {
                     print!("{}", pretty(&report));
                     continue;
                 }
-                let summary = report.get("summary").cloned().unwrap_or(Value::Null);
-                println!("TRIAL {} ({}): graph {}", text(t, "id"), text(t, "label"), text(&summary, "instance_status"));
+                println!("{} TRIAL {} ({}): graph {}", if ok { "PASS" } else { "FAIL" }, text(t, "id"), text(t, "label"), text(&summary, "instance_status"));
+                for e in list(&report, "expectations") {
+                    let passed = e.get("passed").and_then(Value::as_bool).unwrap_or(false);
+                    let what = ["node", "role", "proposition", "obligation", "status"].iter().map(|k| text(e, k)).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+                    println!("  {} {} {}: {}", if passed { "ok  " } else { "FAIL" }, text(e, "op"), what, text(e, "found"));
+                }
                 for tick in list(&report, "ticks") {
                     for o in list(tick, "occurred") {
                         println!("  tick {} {} {} {}", tick.get("tick").and_then(Value::as_int).unwrap_or(0), text(o, "node"), text(o, "status"), text(o, "outcome"));

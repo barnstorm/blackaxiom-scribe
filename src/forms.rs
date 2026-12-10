@@ -26,6 +26,9 @@
 //!   archetype's goals, actions and preferences, which make it a profile); and `actor_settings`, the kernel settings
 //!   the actor package carries. ANIMUS's own loader and `AgentPackage::validate` judge what they write.
 //!
+//! - The narrative view's own inspectors (OMEN) take `narrative_capabilities` (what a pack may require of its world)
+//!   and `trial_expectations` (what a trial can be held to) from here.
+//!
 //! Every form edits a copy of the definition and writes back only the field it changed, so a field the form does
 //! not show is kept as it was (SC-01.T3).
 
@@ -464,6 +467,27 @@ fn engine_entity_types() -> Value {
     )
 }
 
+// ------------------------------------------------------------------------------------------------ narrative (OMEN)
+
+/// The capabilities a content pack may require of its world provider (NEXUS `cap`), for the project's declared
+/// `narrative_capabilities`.
+const CAPABILITIES: [&str; 14] = [
+    nexus::cap::STATE_QUERY,
+    nexus::cap::HISTORY_READ,
+    nexus::cap::ACTION_SUBMIT,
+    nexus::cap::ACTION_STATUS,
+    nexus::cap::ACTION_CANCEL,
+    nexus::cap::RESERVATION_ACQUIRE,
+    nexus::cap::CHECKPOINT_EXPORT,
+    nexus::cap::CHECKPOINT_RESTORE,
+    nexus::cap::BRANCH_CLONE,
+    nexus::cap::DECISION_COLLECT,
+    nexus::cap::EXECUTION_CHECKPOINT,
+    nexus::cap::EXECUTION_FENCING,
+    nexus::cap::NARRATIVE_EPOCH,
+    nexus::cap::PRESENTATION_DISCLOSE,
+];
+
 // ------------------------------------------------------------------------------------------------ actors (ANIMUS)
 
 /// A kind of the actors view: the same form as a world kind, shown when the project uses the actors module.
@@ -734,5 +758,7 @@ pub fn catalog() -> Value {
         ("settings", settings()),
         ("actor_fields", actor_fields()),
         ("actor_settings", actor_settings()),
+        ("narrative_capabilities", Value::List(CAPABILITIES.iter().map(|c| s(c)).collect())),
+        ("trial_expectations", Value::List(crate::narrative::EXPECTATIONS.iter().map(|c| s(c)).collect())),
     ])
 }

@@ -42,7 +42,7 @@ fn strip(v: &Value, keys: &[&str]) -> Value {
 pub fn graph_body(graph: &Value) -> Value {
     let mut body = strip(graph, &["id", "label", "note"]);
     if let Value::Map(m) = &mut body {
-        for section in ["nodes", "roles", "edges", "obligations", "constraints", "outcome_groups"] {
+        for section in PARTS {
             if let Some(Value::List(items)) = m.get_mut(section) {
                 for item in items.iter_mut() {
                     *item = strip(item, &["label", "note"]);
@@ -69,14 +69,15 @@ fn capabilities(doc: &Value) -> BTreeSet<String> {
     caps
 }
 
-/// Where a compiler diagnostic belongs: the graph, or the node inside a graph, that it names.
+/// Where a compiler diagnostic belongs: the graph, or the part inside a graph (a beat, a role, a constraint, a
+/// trigger...), that it names.
 fn path_of(doc: &Value, definition_id: &str) -> String {
     for g in list(doc, "graphs") {
         let gid = text(g, "id");
         if gid == definition_id {
             return format!("graphs/{gid}");
         }
-        for section in ["nodes", "roles", "obligations", "edges"] {
+        for section in PARTS {
             if list(g, section).iter().any(|n| text(n, "id") == definition_id) {
                 return format!("graphs/{gid}/{section}/{definition_id}");
             }
@@ -106,12 +107,10 @@ pub fn compile(doc: &Value) -> NarrativeCompiled {
     }
     let result = Compiler::compile(&authoring, &SchemaRegistry::reference_default());
     for d in result.diagnostics {
-        diagnostics.push(Diagnostic {
-            severity: if d.severity == "error" { Severity::Error } else { Severity::Warning },
-            source: "runtime",
-            path: path_of(doc, &d.definition_id),
-            message: d.message,
-        });
+        // A refusal of OMEN's loader names the graph: it is reported at the part the loader refuses.
+        let graph = list(doc, "graphs").iter().find(|g| text(g, "id") == d.definition_id);
+        let path = graph.and_then(|g| loader_part(&d.definition_id, g, &d.message)).unwrap_or_else(|| path_of(doc, &d.definition_id));
+        diagnostics.push(Diagnostic { severity: if d.severity == "error" { Severity::Error } else { Severity::Warning }, source: "runtime", path, message: d.message });
     }
     diagnostics.extend(reference_checks(doc));
     let mut package = if diagnostics.iter().any(|d| d.severity == Severity::Error) { None } else { result.package };
@@ -140,7 +139,226 @@ pub fn compile(doc: &Value) -> NarrativeCompiled {
             }
         }
     }
+    // Checked after OMEN's own validation, which is not stopped by them: what OMEN would read silently otherwise.
+    let checks = editor_checks(doc);
+    if checks.iter().any(|d| d.severity == Severity::Error) {
+        package = None;
+    }
+    diagnostics.extend(checks);
     NarrativeCompiled { diagnostics, package }
+}
+
+/// The parts of a graph kept in lists by id, as the paths of their diagnostics name them.
+const PARTS: [&str; 7] = ["roles", "nodes", "edges", "obligations", "constraints", "outcome_groups", "activation_triggers"];
+
+/// Where in a graph OMEN's loader refused it. The loader stops at the first part it cannot read and names only the
+/// graph, so each part is read alone, in a graph of its own, and within a part that is refused each condition and
+/// effect: the path of the smallest one the loader refuses with `message`. `None` when no part alone is refused so.
+fn loader_part(gid: &str, g: &Value, message: &str) -> Option<String> {
+    let refuses = |body: Value| omen::load::parse_graph_def(gid, &body).err().map_or(false, |e| message.contains(&e.message));
+    let alone = |section: &str, item: &Value| Value::Map(BTreeMap::from([(section.to_string(), Value::List(vec![item.clone()]))]));
+    let cond_refused = |c: Option<&Value>| c.map_or(false, |c| omen::load::parse_cond(c).err().map_or(false, |e| message.contains(&e.message)));
+    let body = graph_body(g);
+    for section in PARTS {
+        for item in list(&body, section) {
+            if !refuses(alone(section, item)) {
+                continue;
+            }
+            let base = format!("graphs/{gid}/{section}/{}", text(item, "id"));
+            let finer = match section {
+                "nodes" => node_part(item, &cond_refused, &|n| refuses(alone("nodes", &n))),
+                "constraints" if cond_refused(item.get("condition")) => Some("condition".to_string()),
+                "activation_triggers" if cond_refused(item.get("condition")) => Some("condition".to_string()),
+                _ => None,
+            };
+            return Some(finer.map_or(base.clone(), |f| format!("{base}/{f}")));
+        }
+    }
+    None
+}
+
+/// The condition or effect of a beat the loader refuses: its eligibility, its invalidation's condition, an outcome's
+/// condition, or one effect (each effect is read in a copy of the beat that has only it).
+fn node_part(n: &Value, cond_refused: &dyn Fn(Option<&Value>) -> bool, refuses: &dyn Fn(Value) -> bool) -> Option<String> {
+    if cond_refused(n.get("eligibility")) {
+        return Some("eligibility".into());
+    }
+    if cond_refused(n.get("invalidation").and_then(|i| i.get("when"))) {
+        return Some("invalidation/when".into());
+    }
+    let with = |key: &str, v: Value| {
+        let mut m = n.as_map().cloned().unwrap_or_default();
+        m.remove("start_effects");
+        m.remove("outcomes");
+        m.insert(key.into(), v);
+        Value::Map(m)
+    };
+    for (i, f) in list(n, "start_effects").iter().enumerate() {
+        if refuses(with("start_effects", Value::List(vec![f.clone()]))) {
+            return Some(format!("start_effects/{i}"));
+        }
+    }
+    for o in list(n, "outcomes") {
+        let oid = text(o, "id");
+        if cond_refused(o.get("when")) {
+            return Some(format!("outcomes/{oid}/when"));
+        }
+        for (i, f) in list(o, "effects").iter().enumerate() {
+            if refuses(with("outcomes", Value::List(vec![Value::map([("id", oid.into()), ("effects", Value::List(vec![f.clone()]))])]))) {
+                return Some(format!("outcomes/{oid}/effects/{i}"));
+            }
+        }
+    }
+    None
+}
+
+/// The control policies OMEN knows (`omen::load`: any other name is read as hybrid).
+const POLICIES: [&str; 5] = ["observational", "emergent", "directed", "scripted", "hybrid"];
+/// The states a closing sets (`omen::load` reads any other as fulfilled).
+const TERMINAL: [&str; 4] = ["fulfilled", "broken", "waived", "invalidated"];
+/// The states an obligation can be in, and an instance.
+const OBLIGATION_STATES: [&str; 6] = ["open", "suspended", "fulfilled", "broken", "waived", "invalidated"];
+const INSTANCE_STATES: [&str; 6] = ["created", "running", "suspended", "resolved", "failed", "cancelled"];
+
+/// What OMEN would read differently from what the author wrote, without a word, or that names a part of the
+/// progression that is not there (OMEN's validation does not look inside these): each at the field.
+fn editor_checks(doc: &Value) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    let mut put = |severity: Severity, path: String, message: String| out.push(Diagnostic { severity, source: "editor", path, message });
+    for g in list(doc, "graphs") {
+        let gid = text(g, "id");
+        let base = format!("graphs/{gid}");
+        let has = |section: &str, id: &str| list(g, section).iter().any(|x| text(x, "id") == id);
+        let outcome_of = |node: &str, outcome: &str| list(g, "nodes").iter().any(|n| text(n, "id") == node && list(n, "outcomes").iter().any(|o| text(o, "id") == outcome));
+        // A condition's references to the graph's own beats, obligations and roles.
+        let mut conds: Vec<(String, &Value)> = Vec::new();
+        conds.extend(g.get("completion_condition").map(|c| (format!("{base}/completion_condition"), c)));
+        for t in list(g, "activation_triggers") {
+            conds.extend(t.get("condition").map(|c| (format!("{base}/activation_triggers/{}/condition", text(t, "id")), c)));
+        }
+        for c in list(g, "constraints") {
+            conds.extend(c.get("condition").map(|x| (format!("{base}/constraints/{}/condition", text(c, "id")), x)));
+        }
+        for n in list(g, "nodes") {
+            let nid = text(n, "id");
+            let at = format!("{base}/nodes/{nid}");
+            conds.extend(n.get("eligibility").map(|c| (format!("{at}/eligibility"), c)));
+            conds.extend(n.get("invalidation").and_then(|i| i.get("when")).map(|c| (format!("{at}/invalidation/when"), c)));
+            if let Some(p) = n.get("policy").and_then(Value::as_str) {
+                if !POLICIES.contains(&p) {
+                    put(Severity::Error, format!("{at}/policy"), format!("{p:?} is not a control policy OMEN knows ({}); it would be read as hybrid", POLICIES.join(", ")));
+                }
+            }
+            if let Some(m) = n.get("repeat").and_then(|r| r.get("max_count")).and_then(Value::as_int) {
+                if m < 1 {
+                    put(Severity::Error, format!("{at}/repeat/max_count"), format!("a beat that repeats happens at least 1 time; OMEN would read {m} as 1"));
+                }
+            }
+            let mut effects: Vec<(String, &Value)> = list(n, "start_effects").iter().enumerate().map(|(i, f)| (format!("{at}/start_effects/{i}"), f)).collect();
+            for o in list(n, "outcomes") {
+                let oid = text(o, "id");
+                conds.extend(o.get("when").map(|c| (format!("{at}/outcomes/{oid}/when"), c)));
+                effects.extend(list(o, "effects").iter().enumerate().map(|(i, f)| (format!("{at}/outcomes/{oid}/effects/{i}"), f)));
+            }
+            for (path, f) in effects {
+                match text(f, "type") {
+                    "dispose_obligation" => {
+                        if let Some(s) = f.get("status").and_then(Value::as_str) {
+                            if !TERMINAL.contains(&s) {
+                                put(Severity::Error, format!("{path}/status"), format!("{s:?} is not a state a closing sets ({}); OMEN would read it as fulfilled", TERMINAL.join(", ")));
+                            }
+                        }
+                    }
+                    "adjust_urgency" if !text(f, "node").is_empty() && !has("nodes", text(f, "node")) => {
+                        put(Severity::Error, path, format!("{} is not a beat of {gid}", text(f, "node")));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (path, c) in conds {
+            walk_cond(c, &mut |c| {
+                let (op, node, ob, role) = (text(c, "op"), text(c, "node"), text(c, "obligation"), text(c, "role"));
+                if op == "outcome_is" && !has("nodes", node) {
+                    put(Severity::Error, path.clone(), format!("{node} is not a beat of {gid}"));
+                } else if op == "outcome_is" && !outcome_of(node, text(c, "outcome")) {
+                    put(Severity::Error, path.clone(), format!("{node} has no outcome {}", text(c, "outcome")));
+                }
+                if (op == "obligation_is" || op == "latest_obligation_is") && !has("obligations", ob) {
+                    put(Severity::Error, path.clone(), format!("{ob} is not an obligation of {gid}"));
+                }
+                if op == "event_matched" && !role.is_empty() && !has("roles", role) {
+                    put(Severity::Error, path.clone(), format!("{role} is not a role of {gid}"));
+                }
+            });
+        }
+        for o in list(g, "obligations") {
+            for e in list(o, "escalation") {
+                let t = text(e, "target_node");
+                if !t.is_empty() && !has("nodes", t) {
+                    put(Severity::Error, format!("{base}/obligations/{}/escalation/{}", text(o, "id"), text(e, "id")), format!("it raises the urgency of {t}, which is not a beat of {gid}"));
+                }
+            }
+        }
+        for c in list(g, "constraints") {
+            let t = text(c, "target_node");
+            if !has("nodes", t) {
+                put(Severity::Error, format!("{base}/constraints/{}/target_node", text(c, "id")), format!("{t:?} is not a beat of {gid}"));
+            }
+        }
+        for og in list(g, "outcome_groups") {
+            let at = format!("{base}/outcome_groups/{}", text(og, "id"));
+            let (min, max) = (og.get("min_count").and_then(Value::as_int).unwrap_or(1), og.get("max_count").and_then(Value::as_int).unwrap_or(1));
+            if min > max {
+                put(Severity::Error, at.clone(), format!("at least {min} and at most {max}: no count satisfies both, so the progression could never be done"));
+            }
+            for m in list(og, "members") {
+                if !outcome_of(text(m, "node"), text(m, "outcome")) {
+                    put(Severity::Error, at.clone(), format!("{} {} is not an outcome of a beat of {gid}; OMEN never counts it", text(m, "node"), text(m, "outcome")));
+                }
+            }
+        }
+        for t in list(g, "activation_triggers") {
+            let keys = t.get("context_map").and_then(Value::as_map);
+            for k in list(t, "dedup_key").iter().filter_map(Value::as_str) {
+                if !keys.map_or(false, |m| m.contains_key(k)) {
+                    put(Severity::Warning, format!("{base}/activation_triggers/{}", text(t, "id")), format!("it counts starts by {k}, which is not a key of its start context, so every start counts the same"));
+                }
+            }
+        }
+    }
+    // A trial's expectations name parts of its progression, and states OMEN has.
+    for t in list(doc, "trials") {
+        let g = list(doc, "graphs").iter().find(|g| text(g, "id") == text(t, "graph"));
+        let has = |section: &str, id: &str| g.map_or(false, |g| list(g, section).iter().any(|x| text(x, "id") == id));
+        for (i, x) in list(t, "expect").iter().enumerate() {
+            let path = format!("trials/{}/expect/{i}", text(t, "id"));
+            let (node, role, ob, status) = (text(x, "node"), text(x, "role"), text(x, "obligation"), text(x, "status"));
+            let problem = match text(x, "op") {
+                "occurred" | "not_occurred" if !has("nodes", node) => Some(format!("{node} is not a beat of {}", text(t, "graph"))),
+                "binding" if !has("roles", role) => Some(format!("{role} is not a role of {}", text(t, "graph"))),
+                "obligation" if !has("obligations", ob) => Some(format!("{ob} is not an obligation of {}", text(t, "graph"))),
+                "obligation" if !OBLIGATION_STATES.contains(&status) => Some(format!("{status:?} is not a state an obligation can be in ({})", OBLIGATION_STATES.join(", "))),
+                "status" if !INSTANCE_STATES.contains(&status) => Some(format!("{status:?} is not a state a progression can be in ({})", INSTANCE_STATES.join(", "))),
+                op if !EXPECTATIONS.contains(&op) => Some(format!("{op:?} is not an expectation a trial knows ({})", EXPECTATIONS.join(", "))),
+                _ => None,
+            };
+            if let Some(m) = problem {
+                put(Severity::Error, path, m);
+            }
+        }
+    }
+    out
+}
+
+fn walk_cond<'a>(c: &'a Value, f: &mut dyn FnMut(&'a Value)) {
+    f(c);
+    for a in list(c, "args") {
+        walk_cond(a, f);
+    }
+    if let Some(a) = c.get("arg") {
+        walk_cond(a, f);
+    }
 }
 
 /// References from graphs to shared symbols that do not resolve. OMEN accepts any name, so these are
@@ -316,6 +534,14 @@ pub fn run(package: &PortablePackage, doc: &Value, trial: &Value, world_package:
         ]));
     }
     let inst = &dom.instances[&inst_id];
+    let expectations: Vec<Value> = list(trial, "expect").iter().map(|x| judge(x, &ticks, inst)).collect();
+    let verdict = if expectations.is_empty() {
+        "no expectations"
+    } else if expectations.iter().all(|x| x.get("passed") == Some(&Value::Bool(true))) {
+        "passed"
+    } else {
+        "failed"
+    };
     Ok(Value::map([
         (
             "manifest",
@@ -338,8 +564,82 @@ pub fn run(package: &PortablePackage, doc: &Value, trial: &Value, world_package:
                 ("occurrences", (inst.occurrences.len() as i64).into()),
                 ("obligations_open", (inst.obligations.values().filter(|o| !o.status.is_terminal()).count() as i64).into()),
                 ("outcome", inst.terminal_outcome.as_deref().map_or(Value::Null, Value::from)),
+                ("verdict", verdict.into()),
             ]),
         ),
+        ("expectations", Value::List(expectations)),
         ("ticks", Value::List(ticks)),
     ]))
+}
+
+/// The kinds of a trial's expectations (SCRIBE section 20: a scenario defines its assertions; the studio owns test
+/// definitions, section 3), each with the fields it reads:
+/// - `occurred`: `node` happened (an occurrence of it ended with an outcome), with `outcome` if given, by tick
+///   `by_tick` if given;
+/// - `not_occurred`: no occurrence of `node` was made at all;
+/// - `binding`: an occurrence that happened bound `role` to `entity`;
+/// - `assertion`: at the end the assertion `proposition` is active, or not when `holds` is false;
+/// - `obligation`: at the end the obligation `obligation` is in `status`;
+/// - `status`: at the end the progression's instance is in `status`.
+pub const EXPECTATIONS: [&str; 6] = ["occurred", "not_occurred", "binding", "assertion", "obligation", "status"];
+
+/// Holds one expectation to what the trial did: the expectation as written, `passed`, and `found`, what the run did
+/// in words. Read from the run's own record (the ticks' occurrences) and the instance at its end, never from the
+/// graph's definition (section 20: "Distinguish assertion failure, runtime failure, and incomplete execution").
+fn judge(x: &Value, ticks: &[Value], inst: &omen::GraphInstance) -> Value {
+    let node = text(x, "node");
+    let happened: Vec<(i64, String, BTreeMap<String, Value>)> = ticks
+        .iter()
+        .flat_map(|t| {
+            let tick = t.get("tick").and_then(Value::as_int).unwrap_or(0);
+            list(t, "occurred").iter().filter(|o| o.get("outcome").and_then(Value::as_str).is_some()).map(move |o| {
+                (tick, text(o, "node").to_string(), o.get("bindings").and_then(Value::as_map).cloned().unwrap_or_default())
+            })
+        })
+        .collect();
+    let outcome_at = |tick: i64, node: &str| -> String {
+        ticks.iter().filter(|t| t.get("tick").and_then(Value::as_int) == Some(tick)).flat_map(|t| list(t, "occurred")).filter(|o| text(o, "node") == node).filter_map(|o| o.get("outcome").and_then(Value::as_str)).next().unwrap_or("").to_string()
+    };
+    let (passed, found) = match text(x, "op") {
+        "occurred" => {
+            let wanted = text(x, "outcome");
+            let by = x.get("by_tick").and_then(Value::as_int);
+            let matching: Vec<&(i64, String, BTreeMap<String, Value>)> = happened.iter().filter(|(_, n, _)| n == node).collect();
+            match matching.iter().find(|(t, n, _)| (wanted.is_empty() || outcome_at(*t, n) == wanted) && by.map_or(true, |b| *t <= b)) {
+                Some((t, n, _)) => (true, format!("{node} happened at tick {t} with outcome {}", outcome_at(*t, n))),
+                None => match matching.first() {
+                    Some((t, n, _)) => (false, format!("{node} happened at tick {t} with outcome {}", outcome_at(*t, n))),
+                    None => (false, format!("{node} did not happen")),
+                },
+            }
+        }
+        "not_occurred" => match inst.occurrences.values().find(|o| o.node_id == node) {
+            Some(o) => (false, format!("{node} was {} (occurrence {})", o.status.as_str(), o.occurrence_id)),
+            None => (true, format!("{node} did not happen")),
+        },
+        "binding" => {
+            let (role, entity) = (text(x, "role"), text(x, "entity"));
+            let bound: Vec<String> = happened.iter().filter_map(|(_, _, b)| b.get(role)).flat_map(|l| l.as_list().map(<[Value]>::to_vec).unwrap_or_default()).filter_map(|e| e.as_str().map(str::to_string)).collect();
+            (bound.iter().any(|e| e == entity), if bound.is_empty() { format!("nothing that happened bound {role}") } else { format!("{role} was bound to {}", bound.join(", ")) })
+        }
+        "assertion" => {
+            let proposition = text(x, "proposition");
+            let holds = x.get("holds").and_then(Value::as_bool).unwrap_or(true);
+            let active = inst.assertions.values().any(|a| a.active && a.proposition == proposition);
+            (active == holds, format!("{proposition} is {}", if active { "established" } else { "not established" }))
+        }
+        "obligation" => {
+            let id = text(x, "obligation");
+            match inst.obligations.values().filter(|o| o.definition_id == id).last() {
+                Some(o) => (o.status.as_str() == text(x, "status"), format!("{id} is {}", o.status.as_str())),
+                None => (false, format!("{id} was never opened")),
+            }
+        }
+        "status" => (inst.status.as_str() == text(x, "status"), format!("the progression is {}", inst.status.as_str())),
+        other => (false, format!("{other:?} is not an expectation a trial knows")),
+    };
+    let mut out = x.as_map().cloned().unwrap_or_default();
+    out.insert("passed".into(), passed.into());
+    out.insert("found".into(), found.as_str().into());
+    Value::Map(out)
 }

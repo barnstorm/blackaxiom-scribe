@@ -686,7 +686,14 @@ pub fn narrative_uses(doc: &Value) -> Vec<Use> {
             }
         }
         for n in list(g, "nodes") {
-            walk(n, &format!("graphs/{gid}/nodes/{}", text(n, "id")), "narrative", &mut out);
+            let path = format!("graphs/{gid}/nodes/{}", text(n, "id"));
+            if let Some(t) = n.get("timeout_after_event").and_then(Value::as_str) {
+                push(&mut out, "event_type", t, &path, "narrative");
+            }
+            walk(n, &path, "narrative", &mut out);
+        }
+        for t in list(g, "activation_triggers") {
+            walk(t, &format!("graphs/{gid}/activation_triggers/{}", text(t, "id")), "narrative", &mut out);
         }
         for c in list(g, "constraints") {
             walk(c, &format!("graphs/{gid}/constraints/{}", text(c, "id")), "narrative", &mut out);

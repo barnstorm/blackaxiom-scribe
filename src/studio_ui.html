@@ -965,6 +965,7 @@ function inspPackage() {
     field("Domain profile", selectIn("pk.profile", p.profile, S.catalog.profiles.map((x) => [x.id, x.id.replace(/_/g, " ") + (x.society ? "" : "  (core commands only)")]), set("profile")),
       "Which world engine modules are active. A minimal profile needs no places, individuals or institutions."),
     uses("world") ? lifeFields("pk", S.doc, S.forms.settings, (key, v) => mutate((doc) => lifeSet(doc, key, v))) : null,
+    uses("narrative") ? narrativeCapabilities() : null,
     h("h4", {}, "Modules"),
     h("p", { class: "muted" }, "Each module is authored in its own view and exported as its own package. A project needs only the ones it uses; turning one off hides its view and keeps its content."),
     [["world", "World (EDICT): types, resources, rules, initial state"], ["narrative", "Narrative (OMEN): progressions of beats and obligations"], ["actors", "Actors (ANIMUS): needs, goals, actions and the actors that use them"]].map(([m, text]) =>
@@ -972,6 +973,16 @@ function inspPackage() {
     h("h4", {}, "Shared symbols"),
     h("p", { class: "muted" }, S.symbols.defined.length + " definitions are shared by every view. ", h("span", { class: "lnk", onclick: () => openDrawer("symbols") }, "See where each is used"), "."),
     generatePanel()];
+}
+// The capabilities the narrative's content pack requires of whatever fills the world slot (OMEN refuses a world that
+// lacks one). Not declared, the studio derives them from the effects (scribe::narrative); declared, they are the ones
+// ticked here.
+function narrativeCapabilities() {
+  const caps = S.doc.narrative_capabilities;
+  return [h("h4", {}, "What the narrative needs of its world"),
+    checkIn("pk.ncaps", Array.isArray(caps), (on) => mutate((doc) => { if (on) doc.narrative_capabilities = []; else delete doc.narrative_capabilities; }), "Declare them (else they follow from what its beats do: state and history, and the world's actions or disclosure when a beat asks for them)"),
+    Array.isArray(caps) ? h("div", { class: "sect" }, S.forms.narrative_capabilities.map((c) => checkIn("pk.ncaps." + c, caps.includes(c),
+      (on) => mutate((doc) => { const l = (doc.narrative_capabilities || []).filter((x) => x !== c); if (on) l.push(c); doc.narrative_capabilities = l.sort(); }), c))) : null];
 }
 // Content from a design (scribe.design): the studio proposes additions, the author reviews them and accepts all, some
 // or none. Nothing changes until an acceptance, which is one edit (Undo takes it back).
@@ -1438,6 +1449,14 @@ const EDGE_KINDS = [["requires", "requires — target waits for the source"], ["
   ["invalidates", "invalidates — source cancels the target"], ["suspends", "suspends — source pauses the target"], ["resumes", "resumes — source un-pauses the target"],
   ["escalates", "escalates — source raises the target's urgency"], ["resolves", "resolves — source settles the target"], ["recontextualizes", "recontextualizes — source changes what the target means"]];
 const NEGATIVE_EDGES = ["excludes", "invalidates", "suspends"];
+// OMEN's names (omen::load): an obligation's states, the terminal ones a closing sets, a node's control policies,
+// what a failed request does, the states an occurrence can be invalidated from, an instance's states.
+const OBLIGATION_STATUSES = ["open", "suspended", "fulfilled", "broken", "waived", "invalidated"];
+const TERMINAL_STATUSES = ["fulfilled", "broken", "waived", "invalidated"];
+const POLICIES = [["", "hybrid (default)"], ["observational", "observational: notices, never acts on the world"], ["emergent", "emergent"], ["directed", "directed"], ["scripted", "scripted"], ["hybrid", "hybrid"]];
+const FAILURES = [["", "the beat fails (default)"], ["fail", "the beat fails"], ["retry", "ask again"], ["resolve", "end with an outcome"], ["suspend", "suspend the beat"], ["invalidate", "invalidate the beat"]];
+const INVALIDATION_STATES = ["selected", "active", "suspended"];
+const INSTANCE_STATUSES = ["created", "running", "suspended", "resolved", "failed", "cancelled"];
 const COND = {
   lit: { label: "always / never", fields: [["value", "enum", ["true", "false", "unknown"]]] },
   all: { label: "all of", group: true },
@@ -1454,7 +1473,17 @@ const COND = {
   tick_at_least: { label: "tick is at least", fields: [["tick", "int"]] },
   all_obligations_disposed: { label: "all obligations are closed", fields: [] },
   request_result_is: { label: "request result is", fields: [["value", "enum", ["completed", "failed", "rejected", "expired"]]] },
+  event_within: { label: "event occurred within", fields: [["event_type", "event"], ["ticks", "int"]] },
+  event_matched: { label: "event matched", fields: [["event_type", "event"], ["scope", "enum", ["global", "instance", "role"]], ["role", "role"], ["payload_equals", "json"], ["consume", "text"]] },
+  attr_equals: { label: "role's attribute equals", fields: [["role", "role"], ["key", "text"], ["value", "json"]] },
+  outcome_is: { label: "beat ended with outcome", fields: [["node", "node"], ["outcome", "text"]] },
+  obligation_is: { label: "an obligation is", fields: [["obligation", "oblig"], ["status", "enum", OBLIGATION_STATUSES]] },
+  latest_obligation_is: { label: "the latest obligation is", fields: [["obligation", "oblig"], ["status", "enum", OBLIGATION_STATUSES]] },
 };
+// What a field of a condition means, for its label. The fields an event match shows depend on its scope: a role is
+// named only for the role scope, and a consumption scope only when there is one.
+const COND_HELP = { event_within: { ticks: "within the last (ticks)" }, event_matched: { scope: "matched against", payload_equals: "with payload fields (JSON)", consume: "consumed under (empty: not consumed)" } };
+const condFields = (c) => ((COND[c.op] || {}).fields || []).filter(([key]) => !(c.op === "event_matched" && key === "role" && c.scope !== "role"));
 const EFFECTS = {
   establish_assertion: { label: "Establish that…", fields: [["proposition", "text"], ["perspective", "text"]] },
   open_obligation: { label: "Open obligation", fields: [["obligation", "oblig"]] },
@@ -1462,6 +1491,10 @@ const EFFECTS = {
   request_world_action: { label: "Ask the world to…", fields: [["action", "command"], ["actor", "role"], ["parameters", "json"]] },
   request_disclosure: { label: "Disclose to an audience", fields: [["audience", "text"], ["content", "text"], ["parameters", "json"]] },
   set_gate: { label: "Activate gate", fields: [["gate", "text"]] },
+  clear_gate: { label: "Clear gate", fields: [["gate", "text"]] },
+  supersede_assertion: { label: "Supersede an assertion", fields: [["old", "text"], ["new", "text"], ["perspective", "text"]] },
+  request_host_task: { label: "Ask the host to…", fields: [["task", "hostaction"], ["parameters", "json"]] },
+  adjust_urgency: { label: "Raise a beat's urgency", fields: [["node", "node"], ["delta", "int"]] },
 };
 const G = () => byId("graphs", UI.graph);
 const editGraph = (fn) => mutate((doc) => { const g = doc.graphs.find((x) => x.id === UI.graph); if (g) fn(g, doc); });
@@ -1488,13 +1521,19 @@ function condText(c) {
     case "tick_at_least": return "tick ≥ " + c.tick;
     case "all_obligations_disposed": return "all obligations closed";
     case "request_result_is": return "request " + c.value;
+    case "event_within": return "event " + c.event_type + " within " + c.ticks + " ticks";
+    case "event_matched": return "event " + c.event_type + " matched" + (c.scope === "role" ? " for " + c.role : c.scope === "instance" ? " in this run" : "") + (c.payload_equals && Object.keys(c.payload_equals).length ? " " + brief(c.payload_equals) : "") + (c.consume ? ", consumed" : "");
+    case "attr_equals": return c.role + "." + c.key + " = " + brief(c.value);
+    case "outcome_is": return c.node + " ended " + c.outcome;
+    case "obligation_is": return c.obligation + " is " + c.status;
+    case "latest_obligation_is": return "the latest " + c.obligation + " is " + c.status;
     default: return c.op;
   }
 }
 function condEvents(c, out) {
   out = out || [];
   if (!c || typeof c !== "object") return out;
-  if (c.op === "event_occurred" && c.event_type && !out.includes(c.event_type)) out.push(c.event_type);
+  if (["event_occurred", "event_within", "event_matched"].includes(c.op) && c.event_type && !out.includes(c.event_type)) out.push(c.event_type);
   (c.args || []).forEach((x) => condEvents(x, out));
   if (c.arg) condEvents(c.arg, out);
   return out;
@@ -1504,7 +1543,10 @@ function condDefault(op, g) {
   if (spec.group) return { op, args: [] };
   if (spec.single) return { op, arg: { op: "lit", value: "true" } };
   const c = { op };
-  for (const [key, type, opts] of spec.fields) c[key] = type === "int" ? 0 : type === "enum" ? opts[0] : type === "json" ? true : type === "event" ? (D("event_types")[0] || {}).id || "" : type === "role" ? ((g.roles || [])[0] || {}).id || "" : "";
+  for (const [key, type, opts] of condFields({ op, scope: "global" })) c[key] = type === "int" ? 0 : type === "enum" ? opts[0] : type === "json" ? (op === "event_matched" ? {} : true) : type === "event" ? (D("event_types")[0] || {}).id || ""
+    : type === "role" ? ((g.roles || [])[0] || {}).id || "" : type === "node" ? ((g.nodes || [])[0] || {}).id || "" : type === "oblig" ? ((g.obligations || [])[0] || {}).id || "" : "";
+  if (op === "outcome_is") c.outcome = "done";
+  if (op === "event_matched") delete c.consume;
   return c;
 }
 // A new shared event type, declared from wherever it is first needed. `extra` runs in the same edit as the reference.
@@ -1518,6 +1560,8 @@ function narrativeField(fk, type, opts, value, set, g) {
   if (type === "json") return jsonIn(fk, value === undefined ? {} : value, (v) => set(v));
   if (type === "role") return selectIn(fk, value || "", [["", "—"]].concat((g.roles || []).map((r) => [r.id, r.id])), (v) => set(v));
   if (type === "oblig") return selectIn(fk, value || "", (g.obligations || []).map((o) => [o.id, label(o)]), (v) => set(v));
+  if (type === "node") return selectIn(fk, value || "", (g.nodes || []).map((n) => [n.id, label(n) + "  ·  " + n.id]), (v) => set(v));
+  if (type === "hostaction") return [textIn(fk, value, (v) => set(v), { class: "mono", list: fk + ".opts" }), h("datalist", { id: fk + ".opts" }, formIds("host_actions").map((o) => h("option", { value: o[0] }, o[1])))];
   if (type === "command") return selectIn(fk, value || "", S.catalog.commands.map((c) => [c.command, c.command + "  ·  " + c.summary]), (v) => set(v));
   if (type === "event") return h("div", { class: "listrow", style: "margin:0;flex:1" }, selectIn(fk, value || "", allEventTypes(), (v) => set(v)),
     h("button", { title: "Declare a new shared event type and use it here. It appears in the world's Structure view too.", onclick: () => { const [id, extra] = declareEvent(); set(id, extra); } }, "+ New"));
@@ -1533,14 +1577,24 @@ function condEditor(fk, c, onChange, g) {
     if (COND[op].group && !c.args && !c.arg && c.op !== "lit") next.args = [c];
     onChange(next);
   });
-  const fields = (spec.fields || []).map(([key, type, opts]) => narrativeField(fk + "." + key, type, opts, c[key], (v, extra) => onChange(Object.assign({}, c, { [key]: v }), extra), g));
+  const put = (key, v) => {
+    const next = Object.assign({}, c, { [key]: v });
+    if (c.op === "event_matched" && key === "scope") { if (v === "role") next.role = next.role || ((g.roles || [])[0] || {}).id || ""; else delete next.role; }
+    if (c.op === "event_matched" && key === "consume" && !v) delete next.consume;
+    return next;
+  };
+  const help = COND_HELP[c.op] || {};
+  const fields = condFields(c).map(([key, type, opts]) => {
+    const ctl = narrativeField(fk + "." + key, type, opts, c[key], (v, extra) => onChange(put(key, v), extra), g);
+    return help[key] ? h("span", { style: "display:contents" }, h("span", { class: "muted" }, help[key]), ctl) : ctl;
+  });
   let args = null;
   if (spec.group) {
     const list = c.args || [];
     args = h("div", { class: "args" }, list.map((x, i) => h("div", { style: "display:flex;gap:4px;align-items:flex-start" },
         h("div", { style: "flex:1;min-width:0" }, condEditor(fk + "." + i, x, (v, extra) => onChange(Object.assign({}, c, { args: list.map((y, j) => (j === i ? v : y)) }), extra), g)),
-        h("button", { class: "ghost", title: "Remove", onclick: () => onChange(Object.assign({}, c, { args: list.filter((_, j) => j !== i) })) }, "✕"))),
-      h("button", { onclick: () => onChange(Object.assign({}, c, { args: list.concat([condDefault("event_occurred", g)]) })) }, "+ Condition"));
+        h("button", { class: "ghost", title: "Remove", "data-fk": fk + "." + i + ".remove", onclick: () => onChange(Object.assign({}, c, { args: list.filter((_, j) => j !== i) })) }, "✕"))),
+      h("button", { "data-fk": fk + ".add", onclick: () => onChange(Object.assign({}, c, { args: list.concat([condDefault("event_occurred", g)]) })) }, "+ Condition"));
   } else if (spec.single) {
     args = h("div", { class: "args" }, condEditor(fk + ".arg", c.arg, (v, extra) => onChange(Object.assign({}, c, { arg: v }), extra), g));
   }
@@ -1554,17 +1608,18 @@ function effectsEditor(fk, list, onChange, g) {
     return h("div", { class: "expr" }, h("div", { class: "top" },
         selectIn(fk + "." + i + ".type", f.type, Object.entries(EFFECTS).map(([k, v]) => [k, v.label]), (t) => {
           const next = { type: t };
-          for (const [key, type, opts] of EFFECTS[t].fields) next[key] = type === "enum" ? opts[0] : type === "json" ? {} : type === "oblig" ? ((g.obligations || [])[0] || {}).id || "" : "";
+          for (const [key, type, opts] of EFFECTS[t].fields) next[key] = type === "enum" ? opts[0] : type === "json" ? {} : type === "int" ? 0 : type === "oblig" ? ((g.obligations || [])[0] || {}).id || ""
+            : type === "node" ? ((g.nodes || [])[0] || {}).id || "" : "";
           if (t === "request_world_action") delete next.actor;
           put(next);
         }),
-        h("button", { class: "ghost", title: "Remove", onclick: () => onChange(list.filter((_, j) => j !== i)) }, "✕")),
+        h("button", { class: "ghost", title: "Remove", "data-fk": fk + "." + i + ".remove", onclick: () => onChange(list.filter((_, j) => j !== i)) }, "✕")),
       spec.fields.map(([key, type, opts]) => h("div", {}, h("div", { class: "lbl" }, key), narrativeField(fk + "." + i + "." + key, type, opts, f[key], (v) => {
         const next = Object.assign({}, f, { [key]: v });
         if (key === "actor" && !v) delete next.actor;
         put(next);
       }, g))));
-  }), h("button", { onclick: () => onChange(list.concat([{ type: "establish_assertion", proposition: namespace() + ":something", perspective: "narrator" }])) }, "+ Effect")];
+  }), h("button", { "data-fk": fk + ".add", onclick: () => onChange(list.concat([{ type: "establish_assertion", proposition: namespace() + ":something", perspective: "narrator" }])) }, "+ Effect")];
 }
 function effectText(f) {
   switch (f.type) {
@@ -1574,6 +1629,10 @@ function effectText(f) {
     case "request_world_action": return "ask world: " + f.action;
     case "request_disclosure": return "disclose " + f.content + " to " + f.audience;
     case "set_gate": return "activate gate " + f.gate;
+    case "clear_gate": return "clear gate " + f.gate;
+    case "supersede_assertion": return f.new + " supersedes " + f.old;
+    case "request_host_task": return "ask host: " + f.task;
+    case "adjust_urgency": return "urgency of " + f.node + " " + (f.delta >= 0 ? "+" : "") + f.delta;
     default: return f.type;
   }
 }
@@ -1697,9 +1756,7 @@ function narrativePalette() {
       eligibility: { op: "lit", value: "true" }, outcomes: [{ id: "done", order: 1, effects: [] }] }); });
   }, NODE_HELP[kind]);
   return [h("h4", {}, "Add to progression"), beat("narrative", "rule"), beat("observe", "event"), beat("world_action", "resource"), beat("host_task", "inject"), beat("disclose", "type"),
-    add("inject", "Obligation", () => { const id = uniq(g.obligations, ns + ":obligation"); UI.sel = { kind: "oblig", id };
-      editGraph((x) => { (x.obligations = x.obligations || []).push({ id, label: "New obligation", open_on: ((x.nodes || [])[0] || {}).id || "", permitted_dispositions: [], deadline_ticks: 10, closure_required: true }); }); },
-      "Something that must be closed once a beat has opened it"),
+    add("inject", "Obligation", addObligation, "Something that must be closed once a beat has opened it"),
     h("p", {}, "Drag from an outcome's dot to another beat to say what follows."),
     h("h4", {}, "Progressions"), add("event", "New progression", newGraph, "Another graph in this project")];
 }
@@ -1724,61 +1781,195 @@ function nestedId(def, siblings, kind) {
     mutate((doc) => renameRefs(doc, def.id, v));
   }, { class: "mono" }), "Renaming updates every reference in the project.");
 }
+// Small controls the narrative inspectors share: a box, a comma-separated list, a whole number that may be blank (a
+// blank one is not written), and a text that is not written when empty.
+function checkIn(fk, checked, onchange, text) { return h("label", { style: "display:block;font-weight:400" }, h("input", { "data-fk": fk, type: "checkbox", checked: !!checked, onchange: (e) => onchange(e.target.checked) }), " " + text); }
+const listText = (l) => (Array.isArray(l) ? l.join(", ") : "");
+const listOf = (t) => t.split(",").map((y) => y.trim()).filter(Boolean);
+const putOpt = (x, key, v) => { if (v === null || v === undefined || v === "" || (Array.isArray(v) && !v.length)) delete x[key]; else x[key] = v; };
+const nodeOpts = (g, blank) => (blank ? [["", blank]] : []).concat((g.nodes || []).map((n) => [n.id, label(n) + "  ·  " + n.id]));
+const outcomeOpts = (g, nodeId) => (((g.nodes || []).find((n) => n.id === nodeId) || {}).outcomes || []).map((o) => [o.id, o.id]);
+// "k=source, k2=source" for an activation trigger's context map (each source an event field, or $subject).
+const mapText = (m) => Object.entries(m || {}).map(([k, v]) => k + "=" + v).join(", ");
+const mapOf = (t) => Object.fromEntries(listOf(t).map((p) => { const i = p.indexOf("="); return i < 0 ? [p, p] : [p.slice(0, i).trim(), p.slice(i + 1).trim()]; }));
+// A part of a graph kept in a list by id (a trigger, a constraint, an outcome group): its identifier, and a remove.
+function partHead(fk, x, list) {
+  return h("div", { class: "listrow" }, textIn(fk + ".id", x.id, (v) => { if (v && v !== x.id && !(list(G()) || []).some((y) => y.id === v)) mutate((doc) => renameRefs(doc, x.id, v)); else render(); }, { class: "mono" }),
+    h("button", { class: "ghost", title: "Remove", "data-fk": fk + ".remove", onclick: () => editGraph((g) => { const l = list(g); l.splice(l.findIndex((y) => y.id === x.id), 1); }) }, "✕"));
+}
 function inspGraph(s) {
   const g = byId("graphs", s.id); if (!g) return null;
   const types = D("entity_types").map((t) => [t.id, label(t)]).concat(["individual", "place", "institution", "generic"].map((t) => [t, t + "  ·  built in"]));
-  const roles = g.roles || [];
+  const roles = g.roles || [], ns = namespace();
   const setRole = (i, fn) => editGraph((x) => fn(x.roles[i]));
+  const sect = (key) => (x) => x[key];
+  const roleRows = roles.map((r, i) => h("div", { class: "sect" },
+    h("div", { class: "listrow" }, textIn("role." + i + ".id", r.id, (v) => v && v !== r.id && mutate((doc) => renameRefs(doc, r.id, v)), { class: "mono" }),
+      h("button", { class: "ghost", title: "Remove role", onclick: () => editGraph((x) => x.roles.splice(i, 1)) }, "✕")),
+    h("div", { class: "two" }, field("Entity type", selectIn("role." + i + ".type", r.entity_type || "individual", types, (v) => setRole(i, (x) => { x.entity_type = v; }))),
+      field("Filled", selectIn("role." + i + ".mode", r.mode || "dynamic", [["dynamic", "by any available entity"], ["fixed", "by one named entity"], ["context", "from the start context"], ["inherited", "as an earlier beat filled a role"], ["collective", "by a group"]],
+        (v) => setRole(i, (x) => {
+          x.mode = v;
+          if (v !== "fixed") delete x.entity;
+          if (v !== "context") delete x.context_key;
+          if (v !== "inherited") { delete x.from_node; delete x.from_role; }
+          if (v === "fixed") x.entity = x.entity || "";
+          if (v === "context") x.context_key = x.context_key || "";
+          if (v === "inherited") { x.from_node = x.from_node || ((g.nodes || [])[0] || {}).id || ""; x.from_role = x.from_role || (roles.find((y) => y.id !== r.id) || {}).id || ""; }
+        })))),
+    r.mode === "fixed" ? field("Entity", uses("world") ? selectIn("role." + i + ".entity", r.entity || "", D("entities").map((e) => [e.id, e.id]), (v) => setRole(i, (x) => { x.entity = v; })) : textIn("role." + i + ".entity", r.entity, (v) => setRole(i, (x) => { x.entity = v; }), { class: "mono" }),
+      uses("world") ? "An instance from the world's initial state." : null) : null,
+    r.mode === "context" ? field("Context key", textIn("role." + i + ".ctx", r.context_key, (v) => setRole(i, (x) => { x.context_key = v; }))) : null,
+    r.mode === "inherited" ? h("div", { class: "two" }, field("From beat", selectIn("role." + i + ".from_node", r.from_node || "", nodeOpts(g), (v) => setRole(i, (x) => { x.from_node = v; }))),
+      field("Its role", selectIn("role." + i + ".from_role", r.from_role || "", roles.map((y) => [y.id, y.id]), (v) => setRole(i, (x) => { x.from_role = v; })), "Whom that beat's latest occurrence bound to it.")) : null,
+    h("div", { class: "two" }, field("At least", intIn("role." + i + ".min", r.min_cardinality, (v) => setRole(i, (x) => putOpt(x, "min_cardinality", v)), { min: 0 })),
+      field("At most", intIn("role." + i + ".max", r.max_cardinality, (v) => setRole(i, (x) => putOpt(x, "max_cardinality", v)), { min: 1 }), "Entities. Empty: one.")),
+    field("Not the same entity as", textIn("role." + i + ".distinct", listText(r.distinct_from), (v) => setRole(i, (x) => putOpt(x, "distinct_from", listOf(v))), { class: "mono" }), "Comma-separated roles."),
+    field("Only an entity that knows", textIn("role." + i + ".fact", r.required_fact, (v) => setRole(i, (x) => putOpt(x, "required_fact", v)), { class: "mono", list: "role." + i + ".facts" }),
+      "A shared predicate the entity must know. Empty: anyone."),
+    h("datalist", { id: "role." + i + ".facts" }, formIds("predicates").map((o) => h("option", { value: o[0] }, o[1]))),
+    checkIn("role." + i + ".avail", r.require_available !== false, (on) => setRole(i, (x) => { if (on) delete x.require_available; else x.require_available = false; }), "Must be available"),
+    checkIn("role." + i + ".replace", r.replacement_allowed !== false, (on) => setRole(i, (x) => { if (on) delete x.replacement_allowed; else x.replacement_allowed = false; }), "May be given to another entity when it becomes unavailable"),
+    field("While it has the role, the world refuses", textIn("role." + i + ".hold", ((r.hold || {}).refuses || []).join(", "), (v) => setRole(i, (x) => { const l = listOf(v); if (l.length) x.hold = Object.assign({ reason: "" }, x.hold, { refuses: l }); else delete x.hold; }), { class: "mono" }),
+      "Comma-separated world commands or world actions, or * for everything. The progression asks the world for the hold when the role is filled and gives it back when it ends. Empty: no hold."),
+    r.hold ? field("Reason", textIn("role." + i + ".why", r.hold.reason, (v) => setRole(i, (x) => { x.hold.reason = v; })), "Shown in the refusal.") : null));
+  const triggers = (g.activation_triggers || []).map((t, i) => {
+    const fk = "trg." + i, up = (fn) => editGraph((x) => fn(x.activation_triggers[i]));
+    return h("div", { class: "sect" }, partHead(fk, t, sect("activation_triggers")),
+      field("When this event occurs", selectIn(fk + ".event", t.event_type || "", [["", "no event: whenever the condition holds"]].concat(allEventTypes()), (v) => up((x) => putOpt(x, "event_type", v)))),
+      t.condition ? [h("div", { class: "lbl" }, "and only when"), condEditor(fk + ".when", t.condition, (c, extra) => editGraph((x, doc) => { x.activation_triggers[i].condition = c; if (extra) extra(doc); }), g),
+          h("button", { class: "ghost", "data-fk": fk + ".when.remove", onclick: () => up((x) => { delete x.condition; }) }, "remove condition")]
+        : h("button", { class: "ghost", "data-fk": fk + ".when.add", onclick: () => up((x) => { x.condition = { op: "lit", value: "true" }; }) }, "+ only when…"),
+      field("Start context", textIn(fk + ".ctx", mapText(t.context_map), (v) => up((x) => { x.context_map = mapOf(v); }), { class: "mono" }),
+        "key=source, comma-separated. A source is a payload field of the event, or $subject."),
+      h("div", { class: "two" }, field("At most (instances)", intIn(fk + ".max", t.max_instances, (v) => up((x) => putOpt(x, "max_instances", v)), { min: 1 }), "For one deduplication key. Empty: no limit."),
+        field("Cooldown (ticks)", intIn(fk + ".cool", t.cooldown_ticks, (v) => up((x) => putOpt(x, "cooldown_ticks", v)), { min: 0 }))),
+      h("div", { class: "two" }, field("Counted by", textIn(fk + ".dedup", listText(t.dedup_key), (v) => up((x) => putOpt(x, "dedup_key", listOf(v))), { class: "mono" }), "Context keys, comma-separated. Empty: one count for the trigger."),
+        field("Priority", intIn(fk + ".pri", t.priority, (v) => up((x) => putOpt(x, "priority", v))), "Higher starts first when the budget is short.")),
+      diagList("graphs/" + g.id + "/activation_triggers/" + t.id));
+  });
+  const constraints = (g.constraints || []).map((c, i) => {
+    const fk = "con." + i, up = (fn) => editGraph((x) => fn(x.constraints[i]));
+    return h("div", { class: "sect" }, partHead(fk, c, sect("constraints")),
+      field("On beat", selectIn(fk + ".target", c.target_node || "", nodeOpts(g), (v) => up((x) => { x.target_node = v; }))),
+      h("div", { class: "lbl" }, "applies when"), condEditor(fk + ".when", c.condition, (v, extra) => editGraph((x, doc) => { x.constraints[i].condition = v; if (extra) extra(doc); }), g),
+      checkIn(fk + ".hard", c.hard !== false, (on) => up((x) => { x.hard = on; }), "Hard: it blocks the beat (else it lowers its rank)"),
+      h("div", { class: "two" }, field("Rank penalty", intIn(fk + ".penalty", c.soft_penalty || 0, (v) => up((x) => { x.soft_penalty = v || 0; }), { min: 0 })),
+        field("Reason given", textIn(fk + ".code", c.reason_code, (v) => up((x) => { x.reason_code = v || "CONSTRAINT_BLOCKED"; }), { class: "mono" }))),
+      diagList("graphs/" + g.id + "/constraints/" + c.id));
+  });
+  const groups = (g.outcome_groups || []).map((o, i) => {
+    const fk = "og." + i, up = (fn) => editGraph((x) => fn(x.outcome_groups[i]));
+    return h("div", { class: "sect" }, partHead(fk, o, sect("outcome_groups")),
+      h("div", { class: "two" }, field("At least", intIn(fk + ".min", o.min_count, (v) => up((x) => { x.min_count = v || 0; }), { min: 0 })), field("At most", intIn(fk + ".max", o.max_count, (v) => up((x) => { x.max_count = v || 0; }), { min: 0 }))),
+      (o.members || []).map((m, j) => h("div", { class: "listrow" },
+        selectIn(fk + ".m." + j + ".node", m.node || "", nodeOpts(g), (v) => up((x) => { x.members[j].node = v; x.members[j].outcome = (outcomeOpts(g, v)[0] || [""])[0]; })),
+        selectIn(fk + ".m." + j + ".outcome", m.outcome || "", outcomeOpts(g, m.node), (v) => up((x) => { x.members[j].outcome = v; })),
+        h("button", { class: "ghost", title: "Remove", "data-fk": fk + ".m." + j + ".remove", onclick: () => up((x) => x.members.splice(j, 1)) }, "✕"))),
+      h("button", { "data-fk": fk + ".addMember", onclick: () => up((x) => { const n = (g.nodes || [])[0] || {}; (x.members = x.members || []).push({ node: n.id || "", outcome: (outcomeOpts(g, n.id)[0] || [""])[0] }); }) }, "+ Outcome"),
+      diagList("graphs/" + g.id + "/outcome_groups/" + o.id));
+  });
+  const done = g.completion_condition;
   return [h("h3", {}, "Progression"), h("p", { class: "sub" }, "A conditional narrative graph, run by OMEN. It does not have to be a story: any progression of conditions and consequences fits."),
     diagList("graphs/" + g.id),
     field("Name", textIn("g.label", g.label, (v) => editGraph((x) => { x.label = v; }))),
     nestedId(g, D("graphs"), "graph"),
+    h("div", { class: "two" }, field("Version", intIn("g.version", g.version, (v) => editGraph((x) => putOpt(x, "version", v)), { min: 1 })),
+      field("Arcs", textIn("g.arcs", listText(g.arcs), (v) => editGraph((x) => { x.arcs = listOf(v); }), { class: "mono" }), "Comma-separated. Each beat belongs to one.")),
+    h("h4", {}, "Done when"),
+    done ? [condEditor("g.done", done, (c, extra) => editGraph((x, doc) => { x.completion_condition = c; if (extra) extra(doc); }), g),
+        h("button", { class: "ghost", "data-fk": "g.done.remove", onclick: () => editGraph((x) => { delete x.completion_condition; }) }, "remove: OMEN's default")]
+      : [h("p", { class: "muted" }, "OMEN's default: when nothing more can happen and every obligation is closed."), h("button", { "data-fk": "g.done.add", onclick: () => editGraph((x) => { x.completion_condition = { op: "all_obligations_disposed" }; }) }, "+ Completion condition")],
+    h("h4", {}, "Started by"), h("p", { class: "muted" }, "What starts a run of this progression without the host asking."),
+    triggers, h("button", { "data-fk": "g.addTrigger", onclick: () => editGraph((x) => { (x.activation_triggers = x.activation_triggers || []).push({ id: uniq(x.activation_triggers, ns + ":trigger"), event_type: (allEventTypes()[0] || [""])[0], context_map: {}, priority: 0 }); }) }, "+ Trigger"),
     h("h4", {}, "Roles"), h("p", { class: "muted" }, "Who takes part. A role is filled by an entity when the progression runs."),
-    roles.map((r, i) => h("div", { class: "sect" },
-      h("div", { class: "listrow" }, textIn("role." + i + ".id", r.id, (v) => v && v !== r.id && mutate((doc) => renameRefs(doc, r.id, v)), { class: "mono" }),
-        h("button", { class: "ghost", title: "Remove role", onclick: () => editGraph((x) => x.roles.splice(i, 1)) }, "✕")),
-      h("div", { class: "two" }, field("Entity type", selectIn("role." + i + ".type", r.entity_type || "individual", types, (v) => setRole(i, (x) => { x.entity_type = v; }))),
-        field("Filled", selectIn("role." + i + ".mode", r.mode || "dynamic", [["dynamic", "by any available entity"], ["fixed", "by one named entity"], ["context", "from the start context"], ["collective", "by a group"]],
-          (v) => setRole(i, (x) => { x.mode = v; if (v !== "fixed") delete x.entity; if (v !== "context") delete x.context_key; if (v === "fixed") x.entity = x.entity || ""; if (v === "context") x.context_key = x.context_key || ""; })))),
-      r.mode === "fixed" ? field("Entity", uses("world") ? selectIn("role." + i + ".entity", r.entity || "", D("entities").map((e) => [e.id, e.id]), (v) => setRole(i, (x) => { x.entity = v; })) : textIn("role." + i + ".entity", r.entity, (v) => setRole(i, (x) => { x.entity = v; }), { class: "mono" }),
-        uses("world") ? "An instance from the world's initial state." : null) : null,
-      r.mode === "context" ? field("Context key", textIn("role." + i + ".ctx", r.context_key, (v) => setRole(i, (x) => { x.context_key = v; }))) : null,
-      field("While it has the role, the world refuses", textIn("role." + i + ".hold", ((r.hold || {}).refuses || []).join(", "), (v) => setRole(i, (x) => { const l = v.split(",").map((y) => y.trim()).filter(Boolean); if (l.length) x.hold = Object.assign({ reason: "" }, x.hold, { refuses: l }); else delete x.hold; }), { class: "mono" }),
-        "Comma-separated world commands or world actions, or * for everything. The progression asks the world for the hold when the role is filled and gives it back when it ends. Empty: no hold."),
-      r.hold ? field("Reason", textIn("role." + i + ".why", r.hold.reason, (v) => setRole(i, (x) => { x.hold.reason = v; })), "Shown in the refusal.") : null)),
-    h("button", { onclick: () => editGraph((x) => { (x.roles = x.roles || []).push({ id: uniq(x.roles, namespace() + ":role"), entity_type: (D("entity_types")[0] || {}).id || "individual", mode: "dynamic" }); }) }, "+ Role"),
+    roleRows,
+    h("button", { "data-fk": "g.addRole", onclick: () => editGraph((x) => { (x.roles = x.roles || []).push({ id: uniq(x.roles, ns + ":role"), entity_type: "individual", mode: "dynamic" }); }) }, "+ Role"),
+    h("h4", {}, "Obligations"), (g.obligations || []).map((o) => h("div", {}, h("span", { class: "lnk mono", onclick: () => select({ kind: "oblig", id: o.id }) }, o.id))),
+    h("button", { "data-fk": "g.addObligation", onclick: addObligation }, "+ Obligation"),
+    h("h4", {}, "Constraints"), h("p", { class: "muted" }, "What blocks a beat, or lowers its rank, while a condition holds."),
+    constraints, h("button", { "data-fk": "g.addConstraint", onclick: () => editGraph((x) => { (x.constraints = x.constraints || []).push({ id: uniq(x.constraints, ns + ":constraint"), target_node: ((x.nodes || [])[0] || {}).id || "", condition: { op: "lit", value: "true" }, hard: true, soft_penalty: 0, reason_code: "CONSTRAINT_BLOCKED" }); }) }, "+ Constraint"),
+    h("h4", {}, "Outcome groups"), h("p", { class: "muted" }, "How many of these outcomes must have happened before the progression can be done."),
+    groups, h("button", { "data-fk": "g.addGroup", onclick: () => editGraph((x) => { (x.outcome_groups = x.outcome_groups || []).push({ id: uniq(x.outcome_groups, ns + ":group"), min_count: 1, max_count: 1, members: [] }); }) }, "+ Outcome group"),
     h("div", {}, removeButton("Remove progression"))];
+}
+function addObligation() {
+  const g = G(), id = uniq(g.obligations, namespace() + ":obligation");
+  UI.sel = { kind: "oblig", id };
+  editGraph((x) => { (x.obligations = x.obligations || []).push({ id, label: "New obligation", open_on: ((x.nodes || [])[0] || {}).id || "", permitted_dispositions: [], deadline_ticks: 10, closure_required: true }); });
+}
+function addEdge(from) {
+  const g = G(), id = uniq(g.edges, namespace() + ":edge"), to = ((g.nodes || []).find((n) => n.id !== from) || {}).id || from;
+  UI.sel = { kind: "edge", id };
+  editGraph((x) => { (x.edges = x.edges || []).push({ id, source: from, target: to, kind: "requires" }); });
 }
 function inspBeat(s) {
   const g = G(), n = g && (g.nodes || []).find((x) => x.id === s.id); if (!n) return null;
   const base = "graphs/" + g.id + "/nodes/" + n.id, up = (fn) => editBeat(n.id, fn);
   const st = trialIndex().nodes[n.id];
-  const outs = n.outcomes || [];
+  const outs = n.outcomes || [], rep = n.repeat, fail = n.failure_policy, failKind = fail && typeof fail === "object" ? fail.kind || "" : fail || "";
+  const inval = n.invalidation, outcomeIds = outs.map((o) => [o.id, o.id]);
+  const setFail = (fn) => up((x) => { const f = x.failure_policy && typeof x.failure_policy === "object" ? x.failure_policy : { kind: x.failure_policy }; fn(f); x.failure_policy = f; });
   return [h("h3", {}, "Beat"), h("p", { class: "sub" }, NODE_HELP[n.kind] || ""),
     diagList(base),
     field("Name", textIn("b.label", n.label, (v) => up((x) => { x.label = v; }))),
     nestedId(n, g.nodes, "beat"),
     h("div", { class: "two" }, field("Kind", selectIn("b.kind", n.kind, NODE_KINDS, (v) => up((x) => { x.kind = v; }))),
-      field("Priority", intIn("b.pri", n.priority === undefined ? 0 : n.priority, (v) => up((x) => { x.priority = v || 0; })), "Higher is chosen first when several beats are possible.")),
+      field("Arc", selectIn("b.arc", n.arc_id || "", (g.arcs || []).map((a) => [a, a]), (v) => up((x) => { x.arc_id = v; })))),
     (g.roles || []).length ? field("Roles involved", h("div", {}, g.roles.map((r) => h("label", { style: "display:block;font-weight:400" },
-      h("input", { type: "checkbox", checked: (n.roles || []).includes(r.id), onchange: (e) => up((x) => { x.roles = (x.roles || []).filter((y) => y !== r.id); if (e.target.checked) x.roles.push(r.id); if (!x.roles.length) delete x.roles; }) }), " " + r.id)))) : null,
+      h("input", { type: "checkbox", "data-fk": "b.role." + r.id, checked: (n.roles || []).includes(r.id), onchange: (e) => up((x) => { x.roles = (x.roles || []).filter((y) => y !== r.id); if (e.target.checked) x.roles.push(r.id); if (!x.roles.length) delete x.roles; }) }), " " + r.id)))) : null,
     h("h4", {}, "When it may happen"),
     condEditor("b.when", n.eligibility, (c, extra) => up((x, doc) => { x.eligibility = c; if (extra) extra(doc); }), g),
     st && st.leaves && st.leaves.length ? h("div", { class: "help", style: "margin-bottom:8px" }, "At the end of the last trial: ", st.leaves.map((l) => h("div", { class: "mono" }, (l.value === "true" ? "✓ " : l.value === "false" ? "✕ " : "? ") + l.predicate + (l.reason ? " — " + l.reason : "")))) : null,
+    h("h4", {}, "Selection"),
+    h("div", { class: "two" }, field("Control", selectIn("b.policy", n.policy || "", POLICIES, (v) => up((x) => putOpt(x, "policy", v)))),
+      field("Priority", intIn("b.pri", n.priority === undefined ? 0 : n.priority, (v) => up((x) => { x.priority = v || 0; })), "Higher is chosen first when several beats are possible.")),
+    h("div", { class: "two" }, field("Cost", intIn("b.cost", n.cost, (v) => up((x) => putOpt(x, "cost", v)), { min: 0 }), "Taken from its rank: of two beats that want one key, the cheaper is chosen."),
+      field("Exclusion keys", textIn("b.excl", listText(n.exclusion_keys), (v) => up((x) => putOpt(x, "exclusion_keys", listOf(v))), { class: "mono" }), "Comma-separated. One beat holds a key at a time.")),
+    field("Seen only by holders of", textIn("b.vis", n.visibility_policy, (v) => up((x) => putOpt(x, "visibility_policy", v)), { class: "mono", list: "b.vis.opts" }), "An observer policy, for what the progression records of it. Empty: everyone."),
+    h("datalist", { id: "b.vis.opts" }, formIds("observer_policies").map((o) => h("option", { value: o[0] }, o[1]))),
+    h("h4", {}, "Repetition"),
+    checkIn("b.rep", !!rep, (on) => up((x) => { if (on) x.repeat = { scope: "instance", max_count: 1, cooldown_ticks: 0, count_on_select: true }; else delete x.repeat; }), "It may happen more than once"),
+    rep ? h("div", { class: "sect" },
+      h("div", { class: "two" }, field("Counted", selectIn("b.rep.scope", rep.scope || "instance", [["instance", "for the run"], ["binding", "for each binding of roles"]], (v) => up((x) => { x.repeat.scope = v; if (v === "binding") x.repeat.key_roles = x.repeat.key_roles || []; else delete x.repeat.key_roles; }))),
+        rep.scope === "binding" ? field("Of the roles", textIn("b.rep.roles", listText(rep.key_roles), (v) => up((x) => { x.repeat.key_roles = listOf(v); }), { class: "mono" }), "Comma-separated.") : h("span")),
+      h("div", { class: "two" }, field("At most", intIn("b.rep.max", rep.max_count, (v) => up((x) => { x.repeat.max_count = v === null ? 1 : v; }), { min: 1 })), field("Ticks between", intIn("b.rep.cool", rep.cooldown_ticks, (v) => up((x) => { x.repeat.cooldown_ticks = v || 0; }), { min: 0 }))),
+      checkIn("b.rep.onselect", rep.count_on_select !== false, (on) => up((x) => { x.repeat.count_on_select = on; }), "Counted when it is chosen (else when it ends)")) : null,
+    h("h4", {}, "Timing"),
+    h("div", { class: "two" }, field("Times out after (ticks)", intIn("b.timeout", n.timeout_ticks, (v) => up((x) => putOpt(x, "timeout_ticks", v)), { min: 1 }), "Empty: never."),
+      field("Counted from", selectIn("b.timeout.after", n.timeout_after_event || "", [["", "when it is chosen"]].concat(allEventTypes()), (v) => up((x) => putOpt(x, "timeout_after_event", v))))),
+    field("Then it ends with", selectIn("b.timeout.outcome", n.timeout_outcome || "", [["", "no outcome: it expires"]].concat(outcomeIds), (v) => up((x) => putOpt(x, "timeout_outcome", v)))),
+    h("h4", {}, "When its request fails"),
+    h("div", { class: "two" }, field("Then", selectIn("b.fail", failKind, FAILURES, (v) => up((x) => {
+        if (!v) delete x.failure_policy; else if (v === "retry") x.failure_policy = { kind: v, max_attempts: 2 }; else if (v === "resolve") x.failure_policy = { kind: v, outcome: (outcomeIds[0] || [""])[0] }; else x.failure_policy = v;
+      }))),
+      failKind === "retry" ? field("Attempts in all", intIn("b.fail.attempts", fail.max_attempts, (v) => setFail((f) => { f.max_attempts = v === null ? 1 : v; }), { min: 1 }))
+        : failKind === "resolve" ? field("With outcome", selectIn("b.fail.outcome", fail.outcome || "", outcomeIds, (v) => setFail((f) => { f.outcome = v; }))) : h("span")),
+    h("h4", {}, "Invalidated"),
+    inval ? h("div", { class: "sect" }, h("div", { class: "lbl" }, "when"), condEditor("b.inval", inval.when, (c, extra) => up((x, doc) => { x.invalidation.when = c; if (extra) extra(doc); }), g),
+        h("div", { class: "lbl" }, "while it is"), INVALIDATION_STATES.map((one) => checkIn("b.inval.states." + one, !inval.states || inval.states.includes(one),
+          (on) => up((x) => { const was = x.invalidation.states || INVALIDATION_STATES; x.invalidation.states = INVALIDATION_STATES.filter((y) => (y === one ? on : was.includes(y))); }), one)),
+        h("button", { class: "ghost", "data-fk": "b.inval.remove", onclick: () => up((x) => { delete x.invalidation; }) }, "never invalidated"))
+      : h("button", { class: "ghost", "data-fk": "b.inval.add", onclick: () => up((x) => { x.invalidation = { when: { op: "lit", value: "false" } }; }) }, "+ invalidated when…"),
     (n.start_effects || []).length || ["world_action", "host_task", "disclose"].includes(n.kind) ? [h("h4", {}, "When it starts"), effectsEditor("b.start", n.start_effects, (list) => up((x) => { x.start_effects = list; if (!list.length) delete x.start_effects; }), g)] : null,
-    h("h4", {}, "Outcomes"), h("p", { class: "muted" }, "How the beat can end, and what each ending does."),
+    h("h4", {}, "Outcomes"), h("p", { class: "muted" }, "How the beat can end, and what each ending does. When several can, the one of lowest order is taken."),
     outs.map((o, i) => h("div", { class: "sect" },
       h("div", { class: "listrow" }, textIn("o." + i + ".id", o.id, (v) => v && v !== o.id && !outs.some((y) => y.id === v) && editGraph((x) => {
           x.nodes.find((y) => y.id === n.id).outcomes[i].id = v;
           for (const e of x.edges || []) if (e.source === n.id && e.source_outcome === o.id) e.source_outcome = v;
+          for (const og of x.outcome_groups || []) for (const m of og.members || []) if (m.node === n.id && m.outcome === o.id) m.outcome = v;
         }), { class: "mono", title: "Outcome name" }),
-        h("button", { class: "ghost", title: "Remove outcome", onclick: () => up((x) => x.outcomes.splice(i, 1)) }, "✕")),
+        intIn("o." + i + ".order", o.order, (v) => up((x) => putOpt(x.outcomes[i], "order", v)), { title: "Order: the lowest is taken first", style: "width:64px" }),
+        h("button", { class: "ghost", title: "Remove outcome", "data-fk": "o." + i + ".remove", onclick: () => up((x) => x.outcomes.splice(i, 1)) }, "✕")),
       o.when ? [h("div", { class: "lbl" }, "only when"), condEditor("o." + i + ".when", o.when, (c, extra) => up((x, doc) => { x.outcomes[i].when = c; if (extra) extra(doc); }), g),
-          h("button", { class: "ghost", onclick: () => up((x) => { delete x.outcomes[i].when; }) }, "remove condition")]
-        : h("button", { class: "ghost", onclick: () => up((x) => { x.outcomes[i].when = condDefault("request_result_is", g); }) }, "+ only when…"),
+          h("button", { class: "ghost", "data-fk": "o." + i + ".when.remove", onclick: () => up((x) => { delete x.outcomes[i].when; }) }, "remove condition")]
+        : h("button", { class: "ghost", "data-fk": "o." + i + ".when.add", onclick: () => up((x) => { x.outcomes[i].when = condDefault("request_result_is", g); }) }, "+ only when…"),
       h("div", { class: "lbl" }, "then"),
       effectsEditor("o." + i + ".fx", o.effects, (list) => up((x) => { x.outcomes[i].effects = list; }), g))),
-    h("button", { onclick: () => up((x) => { (x.outcomes = x.outcomes || []).push({ id: uniq(x.outcomes, "outcome"), order: (x.outcomes.length || 0) + 1, effects: [] }); }) }, "+ Outcome"),
+    h("button", { "data-fk": "o.addOutcome", onclick: () => up((x) => { (x.outcomes = x.outcomes || []).push({ id: uniq(x.outcomes, "outcome"), order: (x.outcomes.length || 0) + 1, effects: [] }); }) }, "+ Outcome"),
+    h("h4", {}, "Connections"),
+    (g.edges || []).filter((e) => e.source === n.id || e.target === n.id).map((e) => h("div", {}, h("span", { class: "lnk mono", onclick: () => select({ kind: "edge", id: e.id }) }, e.source + " " + e.kind + " " + e.target))),
+    h("button", { "data-fk": "b.addEdge", onclick: () => addEdge(n.id) }, "+ Connection from this beat"),
     h("h4", {}, "Analysis"),
     h("button", { onclick: async () => { try { UI.reach = Object.assign(await api("/api/reach", { graph_id: g.id, node_id: n.id }), { for: n.id }); } catch (e) { toast(e.message); } renderInspector(); } }, "Can this beat be reached?"),
     UI.reach && UI.reach.for === n.id ? h("div", { class: "help" }, { WitnessedReachable: "Yes. A path to it exists" + (UI.reach.witness_path.length ? ": " + UI.reach.witness_path.join(" → ") : "") + ".", StructurallyUnreachable: "No. Nothing in the graph can lead to it.",
@@ -1791,14 +1982,21 @@ function inspEdge(s) {
   const src = (g.nodes || []).find((n) => n.id === e.source);
   return [h("h3", {}, "Connection"), h("p", { class: "sub mono" }, e.source + " → " + e.target),
     diagList("graphs/" + g.id + "/edges/" + e.id),
-    field("Meaning", selectIn("e.kind", e.kind, EDGE_KINDS, (v) => up((x) => { x.kind = v; }))),
+    // A resolving connection disposes its obligation with the source's outcome, so it names one.
+    field("Meaning", selectIn("e.kind", e.kind, EDGE_KINDS, (v) => up((x) => { x.kind = v; if (v === "resolves" && !x.source_outcome && src && (src.outcomes || [])[0]) x.source_outcome = src.outcomes[0].id; }))),
+    h("div", { class: "two" }, field("From", selectIn("e.source", e.source, nodeOpts(g), (v) => up((x) => { x.source = v; delete x.source_outcome; }))),
+      field("To", selectIn("e.target", e.target, nodeOpts(g), (v) => up((x) => { x.target = v; })))),
     field("From outcome", selectIn("e.out", e.source_outcome || "", [["", "any outcome"]].concat(((src && src.outcomes) || []).map((o) => [o.id, o.id])), (v) => up((x) => { if (v) x.source_outcome = v; else delete x.source_outcome; }))),
+    field("Token", textIn("e.token", e.token, (v) => up((x) => putOpt(x, "token", v)), { class: "mono" }),
+      e.kind === "resolves" ? "The obligation this settles; the source's outcome is its disposition." : ["suspends", "resumes"].includes(e.kind) ? "A suspension and the resumption that lifts it name the same token." : "What the connection carries, where its meaning needs one."),
+    e.kind === "resolves" ? field("Settles it as", selectIn("e.status", e.status || "", [["", "fulfilled (default)"]].concat(TERMINAL_STATUSES.map((t) => [t, t])), (v) => up((x) => putOpt(x, "status", v)))) : null,
     e.kind === "escalates" ? field("Urgency added", intIn("e.urg", e.urgency_delta || 0, (v) => up((x) => { x.urgency_delta = v || 0; }))) : null,
     removeButton("Remove connection")];
 }
 function inspOblig(s) {
   const g = G(), o = g && (g.obligations || []).find((x) => x.id === s.id); if (!o) return null;
   const up = (fn) => editGraph((x) => fn(x.obligations.find((y) => y.id === o.id)));
+  const dd = o.deadline_disposition;
   return [h("h3", {}, "Obligation"), h("p", { class: "sub" }, "Something that must be closed once it is open. An outcome closes it with the effect “Close obligation”."),
     diagList("graphs/" + g.id + "/obligations/" + o.id),
     field("Name", textIn("ob.label", o.label, (v) => up((x) => { x.label = v; }))),
@@ -1806,7 +2004,21 @@ function inspOblig(s) {
     field("Opened by", selectIn("ob.open", o.open_on, (g.nodes || []).map((n) => [n.id, label(n)]), (v) => up((x) => { x.open_on = v; })), "It opens when this beat happens."),
     h("div", { class: "two" }, field("Due within (ticks)", intIn("ob.due", o.deadline_ticks === undefined ? 20 : o.deadline_ticks, (v) => up((x) => { x.deadline_ticks = v || 0; }))),
       field("Must be closed", selectIn("ob.req", o.closure_required === false ? "no" : "yes", [["yes", "yes"], ["no", "no"]], (v) => up((x) => { x.closure_required = v === "yes"; })))),
-    field("Ways it can close", textIn("ob.disp", (o.permitted_dispositions || []).join(", "), (v) => up((x) => { x.permitted_dispositions = v.split(",").map((y) => y.trim()).filter(Boolean); })), "Comma-separated names, for example: restocked, escalated"),
+    field("Ways it can close", textIn("ob.disp", (o.permitted_dispositions || []).join(", "), (v) => up((x) => { x.permitted_dispositions = listOf(v); })), "Comma-separated names, for example: restocked, escalated"),
+    h("div", { class: "two" }, field("At its deadline it closes as", selectIn("ob.dd", dd ? dd.disposition : "", [["", "nothing: it is broken"]].concat((o.permitted_dispositions || []).map((d) => [d, d])),
+        (v) => up((x) => { if (v) x.deadline_disposition = { disposition: v, status: (x.deadline_disposition || {}).status || "broken" }; else delete x.deadline_disposition; }))),
+      dd ? field("With status", selectIn("ob.dd.status", dd.status || "broken", TERMINAL_STATUSES.map((t) => [t, t]), (v) => up((x) => { x.deadline_disposition.status = v; }))) : h("span")),
+    h("h4", {}, "Escalation"), h("p", { class: "muted" }, "What happens while it stays open."),
+    (o.escalation || []).map((x, i) => {
+      const fk = "esc." + i, put = (fn) => up((y) => fn(y.escalation[i]));
+      return h("div", { class: "sect" },
+        h("div", { class: "listrow" }, textIn(fk + ".id", x.id, (v) => put((y) => { if (v) y.id = v; }), { class: "mono" }), h("button", { class: "ghost", title: "Remove", "data-fk": fk + ".remove", onclick: () => up((y) => y.escalation.splice(i, 1)) }, "✕")),
+        h("div", { class: "two" }, field("After (ticks open)", intIn(fk + ".after", x.after_ticks, (v) => put((y) => { y.after_ticks = v || 0; }), { min: 0 })), field("Urgency added", intIn(fk + ".urg", x.urgency_delta, (v) => put((y) => putOpt(y, "urgency_delta", v))))),
+        h("div", { class: "two" }, field("To beat", selectIn(fk + ".target", x.target_node || "", nodeOpts(g, "none"), (v) => put((y) => putOpt(y, "target_node", v)))),
+          field("Activates gate", textIn(fk + ".gate", x.activate_gate, (v) => put((y) => putOpt(y, "activate_gate", v)), { class: "mono" }))),
+        diagList("graphs/" + g.id + "/obligations/" + o.id + "/escalation/" + x.id));
+    }),
+    h("button", { "data-fk": "ob.addEsc", onclick: () => up((x) => { (x.escalation = x.escalation || []).push({ id: uniq(x.escalation, namespace() + ":escalation"), after_ticks: 1 }); }) }, "+ Escalation"),
     removeButton("Remove obligation")];
 }
 // Where a shared definition is used, in every view. Shown under its inspector.
@@ -1831,33 +2043,83 @@ function addTrial() {
   mutate((doc) => { (doc.trials = doc.trials || []).push({ id, label: "New trial", graph: UI.graph, until: 5, source: world ? "world" : "manual", world_scenario: world ? D("scenarios")[0].id : "",
     complete_requests: true, participants: [], facts: [], events: [] }); });
 }
+// What a trial can be held to (scribe::narrative::EXPECTATIONS), each with the fields it is written with and the
+// row a new one starts as.
+const EXPECT = {
+  occurred: { label: "this beat happened", fresh: (g) => ({ node: ((g && g.nodes) || [])[0] ? g.nodes[0].id : "" }) },
+  not_occurred: { label: "this beat did not happen", fresh: (g) => ({ node: ((g && g.nodes) || [])[0] ? g.nodes[0].id : "" }) },
+  binding: { label: "a role was given to", fresh: (g) => ({ role: ((g && g.roles) || [])[0] ? g.roles[0].id : "", entity: "" }) },
+  assertion: { label: "an assertion", fresh: () => ({ proposition: "", holds: true }) },
+  obligation: { label: "an obligation ended as", fresh: (g) => ({ obligation: ((g && g.obligations) || [])[0] ? g.obligations[0].id : "", status: "fulfilled" }) },
+  status: { label: "the progression is", fresh: () => ({ status: "resolved" }) },
+};
+function expectRow(fk, x, g, put) {
+  const set = (key, v) => put(Object.assign({}, x, { [key]: v }));
+  const opt = (key, v) => { const n = Object.assign({}, x); putOpt(n, key, v); put(n); };
+  const fields = {
+    occurred: () => [selectIn(fk + ".node", x.node || "", nodeOpts(g || {}), (v) => set("node", v)), h("span", { class: "muted" }, "with outcome"),
+      textIn(fk + ".outcome", x.outcome, (v) => opt("outcome", v), { class: "mono", placeholder: "any", style: "width:90px" }), h("span", { class: "muted" }, "by tick"),
+      intIn(fk + ".by_tick", x.by_tick, (v) => opt("by_tick", v), { min: 0, placeholder: "any", style: "width:58px" })],
+    not_occurred: () => [selectIn(fk + ".node", x.node || "", nodeOpts(g || {}), (v) => set("node", v))],
+    binding: () => [selectIn(fk + ".role", x.role || "", ((g && g.roles) || []).map((r) => [r.id, r.id]), (v) => set("role", v)), h("span", { class: "muted" }, "→"),
+      textIn(fk + ".entity", x.entity, (v) => set("entity", v), { class: "mono" })],
+    assertion: () => [textIn(fk + ".proposition", x.proposition, (v) => set("proposition", v), { class: "mono" }),
+      checkIn(fk + ".holds", x.holds !== false, (on) => set("holds", on), "holds")],
+    obligation: () => [selectIn(fk + ".obligation", x.obligation || "", ((g && g.obligations) || []).map((o) => [o.id, o.id]), (v) => set("obligation", v)),
+      selectIn(fk + ".status", x.status || "", OBLIGATION_STATUSES.map((t) => [t, t]), (v) => set("status", v))],
+    status: () => [selectIn(fk + ".status", x.status || "", INSTANCE_STATUSES.map((t) => [t, t]), (v) => set("status", v))],
+  }[x.op];
+  return h("div", { class: "listrow", style: "flex-wrap:wrap" },
+    selectIn(fk + ".op", x.op, (S.forms.trial_expectations || Object.keys(EXPECT)).map((k) => [k, (EXPECT[k] || { label: k }).label]), (op) => put(Object.assign({ op }, (EXPECT[op] || { fresh: () => ({}) }).fresh(g)))),
+    fields ? fields() : jsonIn(fk + ".json", x, (v) => put(v)));
+}
+const manualOf = (t) => !(t.source === "world" && uses("world"));
 function drawerTrial() {
   const t = byId("trials", UI.trial);
-  if (!t) return [h("p", { class: "muted" }, "A trial runs one progression on the OMEN runtime, tick by tick. It answers: which beats happened, which did not and why, and which obligations are still open?"),
+  if (!t) return [h("p", { class: "muted" }, "A trial runs one progression on the OMEN runtime, tick by tick. It answers: which beats happened, which did not and why, and which obligations are still open? Expectations make it pass or fail."),
     h("button", { class: "primary", disabled: !UI.graph, onclick: addTrial }, "+ Trial")];
+  const g = byId("graphs", t.graph);
   const up = (fn) => mutate((doc) => fn(doc.trials.find((x) => x.id === t.id)));
-  const rows = (key, cols, blank) => [h("table", { style: "width:100%" }, h("tr", {}, cols.map((c) => h("th", {}, c[0])), h("th", {})),
-      (t[key] || []).map((r, i) => h("tr", {}, cols.map((c) => h("td", {}, c[1](r, i))), h("td", {}, h("button", { class: "ghost", title: "Remove", onclick: () => up((x) => x[key].splice(i, 1)) }, "✕"))))),
-    h("button", { onclick: () => up((x) => { (x[key] = x[key] || []).push(blank()); }) }, "+ Add")];
+  // A table of a trial's list `key`: its columns, each control's key prefix `short` (tr.<short>.<i>.<column>).
+  const rows = (key, short, cols, blank) => [h("table", { style: "width:100%" }, h("tr", {}, cols.map((c) => h("th", {}, c[0])), h("th", {})),
+      (t[key] || []).map((r, i) => h("tr", {}, cols.map((c) => h("td", {}, c[1](r, i))), h("td", {}, h("button", { class: "ghost", title: "Remove", "data-fk": "tr." + short + "." + i + ".remove", onclick: () => up((x) => { x[key].splice(i, 1); if (!x[key].length && key !== "events" && key !== "participants" && key !== "facts") delete x[key]; }) }, "✕"))))),
+    h("button", { "data-fk": "tr." + key + ".add", onclick: () => up((x) => { (x[key] = x[key] || []).push(blank()); }) }, "+ Add")];
   const setRow = (key, i, fn) => up((x) => fn(x[key][i]));
+  const people = manualOf(t) ? (t.participants || []).map((p) => p.id) : D("entities").map((e) => e.id);
+  const who = (fk, v, set) => [textIn(fk, v, set, { class: "mono", list: fk + ".opts" }), h("datalist", { id: fk + ".opts" }, people.map((id) => h("option", { value: id })))];
+  const manual = manualOf(t);
   const left = [h("div", { style: "display:flex;gap:6px;align-items:center;margin-bottom:8px" },
       textIn("tr.label", t.label, (v) => up((x) => { x.label = v; }), { style: "flex:1;font-weight:650", title: "Trial name" }),
       h("span", { class: "muted" }, "run to tick"), intIn("tr.until", t.until, (v) => up((x) => { x.until = Math.max(0, v || 0); }), { min: 0, style: "width:58px" }),
       h("button", { onclick: addTrial }, "+ Trial"), h("button", { class: "ghost", title: "Remove this trial", onclick: () => removeNarrative({ kind: "trial", id: t.id }) }, "✕")),
     diagList("trials/" + t.id),
-    field("Progression", selectIn("tr.graph", t.graph, D("graphs").map((g) => [g.id, label(g)]), (v) => { UI.graph = v; up((x) => { x.graph = v; }); })),
+    field("Progression", selectIn("tr.graph", t.graph, D("graphs").map((x) => [x.id, label(x)]), (v) => { UI.graph = v; up((x) => { x.graph = v; }); })),
     uses("world") ? field("What happens in the world", selectIn("tr.source", t.source === "world" ? "world" : "manual", [["world", "what a world scenario does (run on EDICT)"], ["manual", "only the events listed here"]], (v) => up((x) => { x.source = v; if (v === "world" && !x.world_scenario) x.world_scenario = (D("scenarios")[0] || {}).id || ""; })),
       t.source === "world" ? "The scenario runs on the EDICT runtime and every event it commits reaches the progression at the same tick." : null) : null,
     t.source === "world" && uses("world") ? field("World scenario", selectIn("tr.scen", t.world_scenario, D("scenarios").map((s) => [s.id, label(s)]), (v) => up((x) => { x.world_scenario = v; }))) : null,
-    h("h4", { class: "dh" }, t.source === "world" && uses("world") ? "Extra events" : "Events"),
-    rows("events", [["Tick", (r, i) => intIn("tr.ev." + i + ".t", r.tick, (v) => setRow("events", i, (x) => { x.tick = v || 0; }), { style: "width:54px;min-width:0" })],
+    h("h4", { class: "dh" }, manual ? "Events" : "Extra events"),
+    rows("events", "ev", [["Tick", (r, i) => intIn("tr.ev." + i + ".t", r.tick, (v) => setRow("events", i, (x) => { x.tick = v || 0; }), { style: "width:54px;min-width:0" })],
       ["Event type", (r, i) => selectIn("tr.ev." + i + ".e", r.event_type, allEventTypes(), (v) => setRow("events", i, (x) => { x.event_type = v; }))]], () => ({ tick: 1, event_type: (D("event_types")[0] || {}).id || "", payload: {} })),
-    t.source === "world" && uses("world") ? null : [h("h4", { class: "dh" }, "Participants"),
-      rows("participants", [["Entity", (r, i) => textIn("tr.p." + i + ".id", r.id, (v) => setRow("participants", i, (x) => { x.id = v; }), { class: "mono" })],
-        ["Type", (r, i) => textIn("tr.p." + i + ".ty", r.type, (v) => setRow("participants", i, (x) => { x.type = v; }), { class: "mono" })]], () => ({ id: "person:1", type: "individual", available: true }))],
+    manual ? [h("h4", { class: "dh" }, "Participants"),
+      rows("participants", "p", [["Entity", (r, i) => textIn("tr.p." + i + ".id", r.id, (v) => setRow("participants", i, (x) => { x.id = v; }), { class: "mono" })],
+        ["Type", (r, i) => textIn("tr.p." + i + ".ty", r.type, (v) => setRow("participants", i, (x) => { x.type = v; }), { class: "mono" })]], () => ({ id: "person:" + ((t.participants || []).length + 1), type: "individual", available: true }))] : null,
+    // What the participants (or the world's instances) know and how they stand to each other, for either source.
+    [h("h4", { class: "dh" }, "What they know"),
+      rows("knows", "k", [["Who", (r, i) => who("tr.k." + i + ".obs", r.observer, (v) => setRow("knows", i, (x) => { x.observer = v; }))],
+        ["Knows", (r, i) => textIn("tr.k." + i + ".fact", r.fact, (v) => setRow("knows", i, (x) => { x.fact = v; }), { class: "mono" })]], () => ({ observer: ((t.participants || [])[0] || {}).id || "", fact: "" })),
+      h("h4", { class: "dh" }, "Between them"),
+      rows("relationships", "r", [["From", (r, i) => who("tr.r." + i + ".from", r.from, (v) => setRow("relationships", i, (x) => { x.from = v; }))],
+        ["To", (r, i) => who("tr.r." + i + ".to", r.to, (v) => setRow("relationships", i, (x) => { x.to = v; }))],
+        ["Dimension", (r, i) => textIn("tr.r." + i + ".dim", r.dimension, (v) => setRow("relationships", i, (x) => { x.dimension = v; }), { class: "mono" })],
+        ["Value", (r, i) => intIn("tr.r." + i + ".val", r.value, (v) => setRow("relationships", i, (x) => { x.value = v || 0; }), { style: "width:58px;min-width:0" })]],
+        () => { const p = t.participants || []; return { from: (p[0] || {}).id || "", to: (p[1] || p[0] || {}).id || "", dimension: (D("relationship_kinds")[0] || {}).id || "", value: 1 }; })],
     h("h4", { class: "dh" }, "World facts"),
-    rows("facts", [["Key", (r, i) => textIn("tr.f." + i + ".k", r.key, (v) => setRow("facts", i, (x) => { x.key = v; }), { class: "mono" })],
+    rows("facts", "f", [["Key", (r, i) => textIn("tr.f." + i + ".k", r.key, (v) => setRow("facts", i, (x) => { x.key = v; }), { class: "mono" })],
       ["Value", (r, i) => textIn("tr.f." + i + ".v", typeof r.value === "string" ? r.value : JSON.stringify(r.value), (v) => setRow("facts", i, (x) => { try { x.value = JSON.parse(v); } catch (e) { x.value = v; } }), { class: "mono" })]], () => ({ key: "", value: true })),
+    h("h4", { class: "dh" }, "Expectations"), h("p", { class: "muted", style: "margin:0 0 4px" }, "What the run must show. One that does not hold fails the trial, here and in scribe run."),
+    (t.expect || []).map((x, i) => h("div", { style: "display:flex;gap:4px;align-items:flex-start" }, h("div", { style: "flex:1;min-width:0" }, expectRow("tr.x." + i, x, g, (v) => up((y) => { y.expect[i] = v; }))),
+      h("button", { class: "ghost", title: "Remove", "data-fk": "tr.x." + i + ".remove", onclick: () => up((y) => { y.expect.splice(i, 1); if (!y.expect.length) delete y.expect; }) }, "✕"))),
+    h("button", { "data-fk": "tr.expect.add", onclick: () => up((y) => { (y.expect = y.expect || []).push(Object.assign({ op: "occurred" }, EXPECT.occurred.fresh(g))); }) }, "+ Expectation"),
     h("label", { style: "display:block;margin-top:8px" }, h("input", { type: "checkbox", checked: t.complete_requests !== false, onchange: (e) => up((x) => { x.complete_requests = e.target.checked; }) }),
       " Answer the progression's requests automatically (the studio stands in for the host)")];
   return h("div", { class: "runwrap" }, h("div", {}, left), h("div", {}, trialResults(t)));
@@ -1871,6 +2133,9 @@ function trialResults(t) {
   const out = [h("div", { style: "margin-bottom:6px" }, h("span", { class: "verdict " + (r.summary.instance_status === "resolved" && !open ? "ok" : "err"), style: r.summary.instance_status === "resolved" && !open ? "" : "background:var(--warn-bg);color:var(--warn)" }, "Progression " + r.summary.instance_status),
       h("span", { class: "muted" }, r.summary.occurrences + " beat" + (r.summary.occurrences === 1 ? "" : "s") + " happened · " + open + " obligation" + (open === 1 ? "" : "s") + " still open")),
     h("div", { class: "muted", style: "font-size:12px" }, r.manifest.runtime + " · " + r.manifest.fixture + " · requests " + r.manifest.requests)];
+  if ((r.expectations || []).length) out.push(h("div", { class: "tick" }, h("div", { class: "th" }, "Expectations", h("span", { class: "spacer" }), h("span", { class: "chip " + (r.summary.verdict === "passed" ? "ok" : "err") }, r.summary.verdict)),
+    h("div", { class: "tb" }, r.expectations.map((x) => h("div", { class: "cmd" }, h("span", { class: "mark " + (x.passed ? "ok" : "err") }, x.passed ? "✓" : "✕"),
+      h("span", {}, (EXPECT[x.op] || { label: x.op }).label + " " + [x.node, x.role, x.entity, x.proposition, x.obligation, x.status].filter(Boolean).join(" ")), h("span", { class: "muted" }, x.found))))));
   const watched = [];
   for (const n of (g && g.nodes) || []) { condEvents(n.eligibility, watched); for (const o of n.outcomes || []) condEvents(o.when, watched); }
   let quiet = [];
@@ -2394,7 +2659,8 @@ function libraryGroups() {
     const color = { observe: "event", narrative: "rule", world_action: "resource", host_task: "inject", disclose: "type" };
     g("beats", "Beats", cur ? (cur.nodes || []).map((n) => libItem({ kind: "beat", id: n.id }, color[n.kind] || "rule", label(n), (NODE_KINDS.find((k) => k[0] === n.kind) || [0, ""])[1].toLowerCase())) : [], cur ? "Beat" : null, "What may happen, and when.");
     g("obligs", "Obligations", cur ? (cur.obligations || []).map((o) => libItem({ kind: "oblig", id: o.id }, "inject", label(o))) : [], cur ? "Obligation" : null, "What must be closed once opened.");
-    g("trials", "Trials", D("trials").map((t) => libItem({ kind: "trial", id: t.id }, "inject", label(t), t.id === UI.trial ? "shown" : "")), null, "Runs of a progression. Add one with ▶ Run trial.");
+    g("edges", "Connections", cur ? (cur.edges || []).map((e) => libItem({ kind: "edge", id: e.id }, NEGATIVE_EDGES.includes(e.kind) ? "err" : "wire", e.source + " " + e.kind + " " + e.target, null, { badge: badge("graphs/" + cur.id + "/edges/" + e.id) })) : [], null, "Drag from a beat's outcome to another beat, or add one from a beat.");
+    g("trials", "Trials", D("trials").map((t) => libItem({ kind: "trial", id: t.id }, "inject", label(t), t.id === UI.trial ? "shown" : "")), cur ? () => { UI.drawer = "trial"; UI.open = true; addTrial(); } : null, "Runs of a progression, held to what they should show.");
     shared();
   } else {
     const ix = UI.actorReport ? actorIndex() : null, roster = [];

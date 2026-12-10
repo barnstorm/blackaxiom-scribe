@@ -7,7 +7,7 @@ onto it, shaped by what that engine is for. Anything defined in one view is avai
 |---|---|---|---|
 | World · Structure | EDICT | entity types, resources, event types, relationships, instances, the society (places, individuals, institutions, offices, facts, beliefs, goals, commitments, grants, channels, tasks, setup commands), the shared kinds (attributes, units, predicates, capabilities, result types, time types, authority scopes, observer policies, transitions, host actions) | compiled to a real initial state on every edit |
 | World · Behaviour | EDICT | rules (when / if / then), world actions, projections, end conditions, test steps, checks | scenario run: accepted or refused, what changed, which rule caused it |
-| Narrative · Progressions | OMEN | beats, outcomes, connections, obligations, roles | trial run: which beats happened, which did not and why |
+| Narrative · Progressions | OMEN | progressions (version, arcs, completion condition, activation triggers), beats (selection, repetition, timing, failure, invalidation, visibility), outcomes and their order, connections and their tokens, obligations (escalation, deadline disposition), roles, constraints, outcome groups, the capabilities the pack needs | trial run: which beats happened, which did not and why, and whether each expectation held |
 | Actors · Goals & actions | ANIMUS | needs, goals, actions (what an actor must believe, what it expects), and actors with starting beliefs | actors run: what each actor wanted, planned and did, and why it had no plan |
 
 **Library and roster.** The left panel lists everything the current view is made of, grouped and searchable: click to select, right-click for actions, "+" to add, and drag an item onto the canvas to place it or onto a box to connect it (an event type onto a rule makes it the trigger; an action onto a goal makes the goal want what it produces). In the actors view its first group is the roster (archetypes and their actors). Shared symbols are listed in every view.
@@ -34,6 +34,21 @@ command writes; any other command is a setup command. A form writes back only th
 not show is kept as it was. The page is tested as it runs: `tests/page/harness.js` runs its script under Node with a
 stand-in document, and `tests/authoring_edict.rs` makes and edits each definition through the controls it renders,
 then validates, exports and runs the package on EDICT alone. Those tests need Node.js on the PATH.
+
+**Narrative forms.** The narrative view's inspectors have a control for every part of an OMEN graph that `omen::load`
+reads: a progression's version, arcs, completion condition and activation triggers (event, condition, start context,
+instance limit, cooldown, deduplication key, priority); a role's cardinality, distinctness, availability, replacement,
+required fact and inheritance; a beat's arc, control policy, cost, exclusion keys, visibility policy, repetition (per run
+or per binding of roles), timeout, failure policy and invalidation, and each outcome's order; a connection's ends and
+token, and the status a resolving one sets; an obligation's escalation and deadline disposition; constraints (hard, or a
+rank penalty) and outcome groups; every condition operator and every effect type. The project settings declare the
+capabilities the content pack requires of its world. A trial's drawer holds what each participant knows, the
+relationships between them and the expectations the run is held to (a beat happened, by a tick, with an outcome; it did
+not; a role's binding; an assertion; an obligation's state; the progression's): one that does not hold fails the trial
+in the studio and makes `scribe run` exit non-zero. What OMEN's loader refuses is reported at the part, and at the
+condition or effect, it refuses; what OMEN would read differently without a word (an unknown control policy, a closing
+status that is not terminal, a repeat of 0, an outcome group no count satisfies, a condition, an escalation or a
+constraint naming a beat the progression lacks) is reported by the editor at the field. Tests: `tests/authoring_omen_ext.rs`, through the page and then on OMEN alone.
 
 **Actor forms from the same catalogue.** The actors view's forms for sensor rules, inference rules, activities,
 routines and decision profiles (with their goal and plan stages), the fields the goal, action, actor and archetype
@@ -338,4 +353,4 @@ These are gaps in authoring, not in the engines. Something with no form here may
 - Imports: the `imports` list is edited in `project.json` (the studio's state lists what resolved and every finding, and an imported definition is marked in the Shared symbols index, but the page has no form for the list); a version requirement is one exact version; an imported action is a signature only.
 - Living runs: steps, the stand-in host's policy and expectations are JSON fields inside the run's form.
 - Inspector: a record is of a living run only (world scenarios, narrative trials and actors runs are not recorded); the studio's Inspector shows the history, a state query, a comparison and a branch as tables and text, with no timeline or side-by-side canvas (specification 21 and 22); the page's history form has no field for intent or correlation (the command line and the endpoint read them); a comparison of a branch with its origin runs the origin on again from the checkpoint, which costs a run.
-- Narrative: constraints and outcome groups are kept and compiled but have no form; trials have no pass/fail expectations.
+- Narrative: a progression's default control policy has no form, because OMEN's loader does not read one (a beat's policy is its own; a beat with none is hybrid). Failure by substitution is specified (OMEN 8) and refused by OMEN's loader, so the beat's form does not offer it. A trial's facts, what its participants know and their relationships are written in the trial, not read from the world's initial state, even when its events come from a world scenario (its participants are then the world's instances).
