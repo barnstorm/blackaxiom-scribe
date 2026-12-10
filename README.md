@@ -35,6 +35,15 @@ not show is kept as it was. The page is tested as it runs: `tests/page/harness.j
 stand-in document, and `tests/authoring_edict.rs` makes and edits each definition through the controls it renders,
 then validates, exports and runs the package on EDICT alone. Those tests need Node.js on the PATH.
 
+**Actor forms from the same catalogue.** The actors view's forms for sensor rules, inference rules, activities,
+routines and decision profiles (with their goal and plan stages), the fields the goal, action, actor and archetype
+inspectors add (a goal's interruption, eligibility and weighted terms; an action's interruption, retry and
+reservations; an actor's location, own needs and preferences, groups, profile and visibility policies; an archetype's
+goals, actions and preferences), and the kernel settings under Life, Deciding, come from `src/forms.rs` too
+(`kinds` with `module: "actors"`, `actor_fields`, `actor_settings`). ANIMUS's loader and `AgentPackage::validate` judge
+what they write; a problem is shown in the definition's form, at the field where one is wrong.
+`tests/authoring_animus.rs` makes and edits each through the page and runs the exported package on ANIMUS alone.
+
 **The engines are the authority.** Every edit is compiled and checked by the EDICT, OMEN and ANIMUS runtimes, not by
 a copy of their logic. Problems say whether the engine or an editor check reported them.
 
@@ -141,6 +150,15 @@ living runs and its calibration. Each section has a form in the studio. What eac
 | `fidelity` | Actors: Life, Perception and detail | actor package |
 | `perception_presets: ["affordances"]`, `perceive_setup` | Actors: Life, Perception and detail | actor package; bindings |
 | `promotions` | Actors: Promotions | bindings |
+| `perception` | Actors: Sensor rules (and the `affordances` preset) | actor package (`perception_rules`) |
+| `inference_rules` | Actors: Inference rules | actor package |
+| `activities`, `routines` | Actors: Activities, Routines | actor package |
+| `decision_profiles` | Actors: Decision profiles | actor package |
+| `actor_settings` (`goal_hysteresis`, `failure_cooldown_ticks`, `max_planning_expansions`) | Actors: Life, Deciding | actor package, written only when set |
+| a goal's `interruptible`, `only_if`, `weights` | Actors: the goal | actor package (`interruptible`, `eligibility`, `terms`) |
+| an action's `interruptible`, `retry_after`, `reservations` | Actors: the action | actor package (`interruptible`, `action_failure_cooldowns`, `required_reservations`) |
+| an actor's `location`, `needs`, `preferences`, `groups`, `profile`, `sees` | Actors: the actor | actor package (`profile` as `profile_overrides`, `groups` as `memberships`); `sees` in the bindings |
+| an archetype's `goals`, `actions`, `preferences` | Actors: the archetype | actor package (`profiles`) |
 | `living_runs` | Living runs (every view) | nothing: a proof run |
 | `calibrations` | Calibrations (every view) | nothing: a comparison |
 
@@ -314,7 +332,7 @@ Tests: `tests/inspector.rs`.
 
 These are gaps in authoring, not in the engines. Something with no form here may still be specified and run by its engine; check the engine before concluding it is missing.
 
-- Actors: inference rules are the actors view's `inference_rules` section (ANIMUS spec 8: premises, output, confidence factor), persistent activities its `activities` section and recurring routines its `routines` section (addendum A4.1, A4.4: a routine names an archetype or an actor and the activity it repeats; the kernel registers one routine per actor named), each entry that does not load reported at its place; an actor's groups and sensor rules are edited as JSON; world events do not yet reach actors as observations (a run tells them facts, and confirms an action's expected result when it succeeds); actor actions do not yet feed narrative trials.
+- Actors: every field of ANIMUS's agent package has a form (see the table above). Three things an author can set are not yet acted on by ANIMUS from the package: a goal's deadline or execution window (the kernel takes them from a host, `set_goal_temporal`, and the package has no field for them, so there is no form), a goal's or an action's `interruptible` (loaded and kept, not consulted when an actor switches goals), and an actor's visibility policies (`sees`: written to the bindings for a host; ANIMUS's agent has no field for them). In a project that does not use the world module, the shared names an actor package needs (predicates, capabilities, event types, observer policies) have no form, because their forms are in the world view. World events do not yet reach actors as observations in an actors run (a run tells them facts, and confirms an action's expected result when it succeeds); actor actions do not yet feed narrative trials.
 - World: EDICT Addendum 01's content (collections, procedures, stabilization rules, invariants) and its society entries (collection instances, active rules, windows) have no form; they are kept as written. A world action's form has no fields for what EDICT's action definition does not read (EDICT 14.2's execution mode, reservations, outcome alternatives, cancellation and failure effects).
 - Imports: the `imports` list is edited in `project.json` (the studio's state lists what resolved and every finding, and an imported definition is marked in the Shared symbols index, but the page has no form for the list); a version requirement is one exact version; an imported action is a signature only.
 - Living runs: steps, the stand-in host's policy and expectations are JSON fields inside the run's form.
