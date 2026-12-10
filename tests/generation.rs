@@ -1,7 +1,8 @@
 //! Structured content generation (BA-CAR-001 SC-03): a neutral design document becomes a reviewed proposal of
 //! additions to the project document, linked across the world's, the actors' and the narrative's packages through
 //! the one shared vocabulary; nothing is substituted in silence; the author accepts all of it, part of it or none;
-//! and what was accepted exports and runs with the engines alone.
+//! and what was accepted exports and runs with the engines alone. The contract is SCRIBE specification section 31
+//! (requirements CG-001 to CG-020, acceptance tests S-31 to S-33).
 
 use nexus::{json, SymbolKind, Value};
 use scribe::generate::{self, Decision};
@@ -128,7 +129,7 @@ fn duplicate_ids(doc: &Value) -> Vec<String> {
 }
 
 /// SC-03.T1: "A structured input produces linked definitions in at least two engine packages without duplicate
-/// symbol identities."
+/// symbol identities." SCRIBE 31: CG-001, CG-004 to CG-006, CG-009, CG-011, CG-012; acceptance test S-31.
 #[test]
 fn structured_input_produces_linked_definitions_in_two_packages_without_duplicates() {
     let (base, design) = (base(), design());
@@ -232,7 +233,8 @@ fn structured_input_produces_linked_definitions_in_two_packages_without_duplicat
 }
 
 /// SC-03.T2: "Incompatible assumptions, unresolved references and unsupported constructs produce diagnostics rather
-/// than silent substitutions."
+/// than silent substitutions." SCRIBE 31: CG-007 (`UNRESOLVED_REFERENCE`, `INCOMPATIBLE_ASSUMPTION`,
+/// `UNSUPPORTED_CONSTRUCT`), CG-008, CG-010; acceptance test S-32.
 #[test]
 fn incompatible_assumptions_and_unsupported_constructs_produce_diagnostics() {
     let base = base();
@@ -333,7 +335,8 @@ fn incompatible_assumptions_and_unsupported_constructs_produce_diagnostics() {
 }
 
 /// SC-03.T3: "A user can review, accept or reject the proposed changes. Accepted content exports and runs without
-/// the generation tool."
+/// the generation tool." SCRIBE 31: CG-002, CG-003, CG-013 to CG-018 (the refusals of CG-014 and the `generated`
+/// record of CG-016), CG-020; acceptance test S-33.
 #[test]
 fn proposal_can_be_reviewed_rejected_or_accepted_and_runs_without_generator() {
     use scribe::studio::StudioState;
@@ -479,4 +482,75 @@ fn proposal_can_be_reviewed_rejected_or_accepted_and_runs_without_generator() {
     let outcomes: Vec<(&str, &str)> = list(&instance, "occurrences").iter().map(|o| (text(o, "node_id"), text(o, "outcome"))).collect();
     assert_eq!(outcomes, [("example:raise_alarm", "raised"), ("example:stand_down", "answered")]);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The section of SCRIBE's specification that governs this generator (SCRIBE 31, CG-001 to CG-020; GEN-01, GEN-06):
+/// every format, design key, diagnostic code, refusal code and record the generator's source uses is named there, so
+/// the contract and the code cannot drift apart in silence.
+#[test]
+fn the_specification_section_names_every_format_key_diagnostic_and_refusal_the_generator_uses() {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let spec = std::fs::read_to_string(format!("{root}/SPECIFICATION.md")).unwrap().replace("\r\n", "\n");
+    let start = spec.find("\n## 31. Structured content generation\n").expect("SCRIBE specification section 31, Structured content generation");
+    let section = &spec[start..];
+    let section = &section[..section[1..].find("\n## ").map_or(section.len(), |e| e + 1)];
+    let named = |word: &str| section.contains(&format!("`{word}`"));
+
+    // The requirement identifiers the tests of this file cite.
+    for id in (1..=20).map(|n| format!("CG-{n:03}")) {
+        assert!(section.contains(&format!("- {id}:")), "requirement {id} is stated in section 31");
+    }
+    for row in ["S-31", "S-32", "S-33"] {
+        assert!(spec.contains(&format!("| {row} |")), "acceptance test {row} is in section 28");
+    }
+
+    // The formats, the generator's name and the document's record.
+    for word in [generate::DESIGN_FORMAT, generate::PROPOSAL_FORMAT, generate::GENERATOR, generate::GENERATED_SECTION] {
+        assert!(named(word), "section 31 names `{word}`");
+    }
+    assert!(section.contains(&format!("version {}", generate::DESIGN_FORMAT_VERSION)) && section.contains(&format!("version {}", generate::PROPOSAL_FORMAT_VERSION)));
+
+    // The diagnostic codes a proposal carries.
+    for code in [generate::UNRESOLVED_REFERENCE, generate::INCOMPATIBLE_ASSUMPTION, generate::UNSUPPORTED_CONSTRUCT] {
+        assert!(named(code), "section 31 names the diagnostic `{code}`");
+    }
+
+    // Every refusal `apply` can give, read from the generator's source.
+    let source = std::fs::read_to_string(format!("{root}/src/generate.rs")).unwrap();
+    let refusals: BTreeSet<&str> = source
+        .match_indices("refusal(")
+        .map(|(i, m)| source[i + m.len()..].trim_start())
+        .filter_map(|rest| rest.strip_prefix('"'))
+        .map(|rest| &rest[..rest.find('"').unwrap()])
+        .collect();
+    assert!(refusals.len() >= 8, "{refusals:?}");
+    for code in &refusals {
+        assert!(named(code), "section 31 names the refusal `{code}`");
+    }
+
+    // Every section and key of a design the generator reads, read from its source.
+    let mut keys = BTreeSet::new();
+    for (i, _) in source.match_indices("entries(design, \"").chain(source.match_indices("g.readable(\"")) {
+        let call = &source[i..i + source[i..].find(')').unwrap()];
+        let mut words = call.split('"').skip(1).step_by(2);
+        let section_name = words.next().unwrap();
+        keys.insert(section_name);
+        keys.extend(words);
+    }
+    assert!(keys.len() > 30, "{keys:?}");
+    for key in &keys {
+        assert!(named(key), "section 31 names the design key `{key}`");
+    }
+    for key in ["format", "format_version", "source", "namespace", "assumes", "profile", "event", "obligation", "as"] {
+        assert!(named(key), "section 31 names `{key}`");
+    }
+
+    // The proposal's fields and a change's fields, as the proposal a design gives carries them.
+    let p = generate::propose(&base(), &design()).to_value();
+    for key in p.as_map().unwrap().keys().chain(list(&p, "changes")[0].as_map().unwrap().keys()).chain(list(&p, "links")[0].as_map().unwrap().keys()) {
+        assert!(named(key), "section 31 names the proposal field `{key}`");
+    }
+    for key in p.get("provenance").and_then(Value::as_map).unwrap().keys() {
+        assert!(named(key), "section 31 names the provenance field `{key}`");
+    }
 }

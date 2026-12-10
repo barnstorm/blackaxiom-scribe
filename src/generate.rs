@@ -1,5 +1,6 @@
-//! Structured content generation (BA-CAR-001 SC-03): a design written in neutral terms becomes a proposal of
-//! additions to the project document, which the author reviews and accepts in full, in part or not at all.
+//! Structured content generation (BA-CAR-001 SC-03; SCRIBE specification 31, CG-001 to CG-020): a design written
+//! in neutral terms becomes a proposal of additions to the project document, which the author reviews and accepts in
+//! full, in part or not at all. The specification section is the contract; this header summarises it.
 //!
 //! The generator is authoring tooling. It writes ordinary project content (the sections every view edits) and
 //! nothing else: no script, no policy, no second language. What it proposes is validated by the engines' own

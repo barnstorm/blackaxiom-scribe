@@ -224,7 +224,7 @@ condition and references, and exits 1 when an expectation fails.
 A living run's form has a Run button; the result lists each expectation (a failed one with its component,
 condition and causal references), the manifest, and what happened each tick.
 
-**Generation from a design** (`src/generate.rs`). A design in neutral terms (`scribe.design`: `nouns`, `facts`,
+**Generation from a design** (`src/generate.rs`; the contract is [SPECIFICATION.md](SPECIFICATION.md) section 31). A design in neutral terms (`scribe.design`: `nouns`, `facts`,
 `units`, `resources`, `places`, `events`, `actions`, `actors`, `goals`, and `developments` with `roles`,
 `obligations` and `steps`; the module's header gives every field) becomes a proposal of additions to the project
 document, never a change to what is there:
