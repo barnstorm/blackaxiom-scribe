@@ -328,7 +328,8 @@ const STOCK: &str = r#"{
     {"id": "example:supply_incident", "label": "Supply incident", "version": 1, "arcs": ["incident"],
      "obligations": [
        {"id": "example:restock_due", "label": "Restock is due", "open_on": "example:shortage_noticed",
-        "permitted_dispositions": ["restocked", "escalated"], "deadline_ticks": 5, "closure_required": true}
+        "permitted_dispositions": ["restocked", "escalated"], "deadline_ticks": 5, "closure_required": true,
+        "deadline_disposition": {"disposition": "escalated", "status": "broken"}}
      ],
      "nodes": [
        {"id": "example:shortage_noticed", "label": "Shortage noticed", "arc_id": "incident", "kind": "observe",

@@ -224,6 +224,37 @@ fn diag_paths(doc: &Value) -> Vec<String> {
     scribe::build(doc).diagnostics().into_iter().map(|d| d.path).collect()
 }
 
+/// The stock template's obligation says what its deadline does (OMEN 17: "An expired deadline shall trigger
+/// escalation or a declared disposition"), so the template draws no finding. Without that declaration, OMEN gives
+/// its `NOTHING_DECLARED` warning from its compiler and from its content validation alike, and the author sees it
+/// once, at the obligation, with its code (guidance UX-009: "Show validation errors at the relevant definition and
+/// field").
+#[test]
+fn an_obligation_whose_deadline_does_nothing_is_reported_once_at_the_obligation() {
+    let doc = stock();
+    let ob = &list(&list(&doc, "graphs")[0], "obligations")[0];
+    assert_eq!(ob.get("deadline_disposition"), Some(&json::parse(r#"{"disposition": "escalated", "status": "broken"}"#).unwrap()));
+    assert!(scribe::build(&doc).diagnostics().is_empty(), "{:?}", scribe::build(&doc).diagnostics());
+
+    let mut doc = stock();
+    if let Value::Map(m) = &mut doc {
+        if let Some(Value::List(graphs)) = m.get_mut("graphs") {
+            if let Value::Map(g) = &mut graphs[0] {
+                if let Some(Value::List(obs)) = g.get_mut("obligations") {
+                    if let Value::Map(o) = &mut obs[0] {
+                        o.remove("deadline_disposition");
+                    }
+                }
+            }
+        }
+    }
+    let found = scribe::build(&doc).diagnostics();
+    assert_eq!(found.len(), 1, "one finding, reported once: {found:?}");
+    assert_eq!(found[0].path, "graphs/example:supply_incident/obligations/example:restock_due");
+    assert_eq!((found[0].severity, found[0].source), (Severity::Warning, "runtime"));
+    assert!(found[0].message.starts_with("NOTHING_DECLARED: obligation example:restock_due: its deadline (5 ticks after it opens)"), "{}", found[0].message);
+}
+
 #[test]
 fn a_symbol_defined_once_is_used_from_both_views() {
     let doc = stock();

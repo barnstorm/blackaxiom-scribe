@@ -122,12 +122,19 @@ pub fn compile(doc: &Value) -> NarrativeCompiled {
             Ok(pack) => {
                 let report = OmenDomain::validate_content(&pack);
                 for d in &report.diagnostics {
-                    diagnostics.push(Diagnostic {
-                        severity: if d.severity == "error" { Severity::Error } else { Severity::Warning },
-                        source: "runtime",
-                        path: path_of(doc, &d.definition_id),
-                        message: format!("{}: {}", d.code, d.message),
-                    });
+                    let (path, message) = (path_of(doc, &d.definition_id), format!("{}: {}", d.code, d.message));
+                    let severity = if d.severity == "error" { Severity::Error } else { Severity::Warning };
+                    // OMEN gives some findings from its compiler and from its content validation alike: the author
+                    // sees each once, at its definition, with its code (UX-009; one finding, one report).
+                    match diagnostics.iter_mut().find(|x| x.source == "runtime" && x.path == path && x.message == d.message) {
+                        Some(same) => {
+                            same.message = message;
+                            if severity == Severity::Error {
+                                same.severity = Severity::Error;
+                            }
+                        }
+                        None => diagnostics.push(Diagnostic { severity, source: "runtime", path, message }),
+                    }
                 }
                 if !report.valid {
                     package = None;
