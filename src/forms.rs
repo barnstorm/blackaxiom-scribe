@@ -21,7 +21,7 @@
 //! - The actors view (BA-CAR-001 SC-01 batch 2; guidance 4.2): `kinds` with `module: "actors"` for the ANIMUS
 //!   definitions with no inspector of their own (sensor rules, inference rules, activities, routines, decision
 //!   profiles: ANIMUS spec 8, addendum A4.1, A4.4, A6.1); `actor_fields`, the fields the goal, action, actor and
-//!   archetype inspectors add (a goal's interruption, eligibility and weighted terms; an action's interruption, retry
+//!   archetype inspectors add (a goal's interruption, eligibility, weighted terms and execution window; an action's interruption, retry
 //!   and reservations; an actor's location, own needs and preferences, groups, profile and visibility policies; an
 //!   archetype's goals, actions and preferences, which make it a profile); and `actor_settings`, the kernel settings
 //!   the actor package carries. ANIMUS's own loader and `AgentPackage::validate` judge what they write.
@@ -653,6 +653,10 @@ fn actor_fields() -> Value {
                 done(field("only_if", "Pursued only while it believes", "facts", "Every fact must be believed with exactly this value. Unknown is not enough.")),
                 // `terms`
                 done(field("weights", "Weighted appeal", "terms", "Each term adds weight × input / 1000 to the goal's utility: a need's level, a preference, or a believed number.")),
+                // the goal's execution window (`TemporalConstraint`): not in ANIMUS's package; the host sets it
+                // (`set_goal_temporal`) from the actor bindings
+                done(with(field("earliest_tick", "Not started before tick", "int", "Nothing is sent for it before this tick. Empty: at once. Exported for the host in the actor bindings."), vec![("min", 0.into()), ("blank", true.into())])),
+                done(with(field("deadline_tick", "Done by tick", "int", "A plan that cannot finish by this tick is refused (INFEASIBLE_TEMPORAL). Empty: no deadline. Exported for the host in the actor bindings."), vec![("min", 0.into()), ("blank", true.into())])),
             ]),
         ),
         (

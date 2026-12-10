@@ -385,6 +385,18 @@ pub fn compile(doc: &Value) -> ActorsCompiled {
                 push(Severity::Error, "editor", format!("{path}/weights"), "a weight is a whole number".into());
             }
         }
+        // The execution window the host sets (ANIMUS `TemporalConstraint`, whose `feasible` refuses every plan when
+        // the window opens after its deadline).
+        for key in ["earliest_tick", "deadline_tick"] {
+            if g.get(key).filter(|x| **x != Value::Null).is_some_and(|x| x.as_int().map_or(true, |t| t < 0)) {
+                push(Severity::Error, "editor", format!("{path}/{key}"), "a tick is a whole number, 0 or more".into());
+            }
+        }
+        if let (Some(e), Some(d)) = (g.get("earliest_tick").and_then(Value::as_int), g.get("deadline_tick").and_then(Value::as_int)) {
+            if e > d {
+                push(Severity::Error, "editor", format!("{path}/deadline_tick"), format!("the deadline, tick {d}, is before the window opens at tick {e}, so no plan can meet it"));
+            }
+        }
     }
     for a in list(doc, "actions") {
         if let Some(r) = a.get("retry_after") {
@@ -530,7 +542,10 @@ pub fn compile(doc: &Value) -> ActorsCompiled {
 }
 
 /// What a host needs besides the agent package: what each action does when it is really carried out, and
-/// which world entity each actor stands for. The kernel does not hold these; a host does.
+/// which world entity each actor stands for. The kernel does not hold these; a host does. Also what the kernel takes
+/// only from a host: each actor's visibility policies (`actors.<id>.policies`, for `set_agent_observer_policies`) and
+/// each goal's execution window (`goals.<id>`: `earliest_tick`, `deadline_tick`, for `set_goal_temporal`). `apply_bindings`
+/// does what a host does with them.
 pub fn bindings(doc: &Value) -> Value {
     let actions = list(doc, "actions")
         .iter()
@@ -547,6 +562,12 @@ pub fn bindings(doc: &Value) -> Value {
         .collect();
     let mut b = Value::map([("format", "scribe.actor_bindings".into()), ("format_version", 1.into()), ("actions", Value::Map(actions)), ("actors", Value::Map(actors))]);
     if let Value::Map(m) = &mut b {
+        // A goal's execution window, under ANIMUS's own keys (`TemporalConstraint`): the kernel takes it from a host
+        // (`set_goal_temporal`), not from the package. Only goals with a window are listed, and the key only when one is.
+        let windows: BTreeMap<String, Value> = goal_windows(doc).into_iter().map(|(g, (earliest, deadline))| (g, window_value(earliest, deadline))).collect();
+        if !windows.is_empty() {
+            m.insert("goals".into(), Value::Map(windows));
+        }
         // Who becomes an actor during a run, and whether the actors see the world's setup (who is where, what is offered).
         if !list(doc, "promotions").is_empty() {
             m.insert("promotions".into(), Value::List(list(doc, "promotions").iter().map(|p| crate::world::compile::without(p, &["label", "note"])).collect()));
@@ -556,6 +577,49 @@ pub fn bindings(doc: &Value) -> Value {
         }
     }
     b
+}
+
+/// Each goal's execution window as the document holds it (`earliest_tick`, `deadline_tick`, each whole and 0 or more;
+/// what is not is left out here and reported by `check`): goal id -> (earliest, deadline), for goals with either.
+fn goal_windows(doc: &Value) -> BTreeMap<String, (Option<i64>, Option<i64>)> {
+    let tick = |g: &Value, key: &str| g.get(key).and_then(Value::as_int).filter(|t| *t >= 0);
+    list(doc, "goals")
+        .iter()
+        .map(|g| (text(g, "id").to_string(), (tick(g, "earliest_tick"), tick(g, "deadline_tick"))))
+        .filter(|(_, (e, d))| e.is_some() || d.is_some())
+        .collect()
+}
+
+fn window_value(earliest: Option<i64>, deadline: Option<i64>) -> Value {
+    let mut m = BTreeMap::new();
+    if let Some(e) = earliest {
+        m.insert("earliest_tick".to_string(), Value::from(e));
+    }
+    if let Some(d) = deadline {
+        m.insert("deadline_tick".to_string(), Value::from(d));
+    }
+    Value::Map(m)
+}
+
+/// What a host does with the actor bindings for ANIMUS, done by SCRIBE's own runs (a host too): each listed actor is
+/// granted its visibility policies (`set_agent_observer_policies`) and each listed goal gets its window
+/// (`set_goal_temporal`). ANIMUS's package carries neither.
+pub fn apply_bindings(kernel: &mut animus::AnimusKernel, bindings: &Value) -> Result<(), String> {
+    for (actor, entry) in bindings.get("actors").and_then(Value::as_map).into_iter().flatten() {
+        let policies: BTreeSet<String> = strings_of(entry.get("policies"));
+        if kernel.agents.contains_key(actor) && !policies.is_empty() {
+            kernel.set_agent_observer_policies(actor, policies).map_err(|e| e.message)?;
+        }
+    }
+    for (goal, window) in bindings.get("goals").and_then(Value::as_map).into_iter().flatten() {
+        let tick = |key: &str| window.get(key).and_then(Value::as_int);
+        kernel.set_goal_temporal(goal, animus::motivation::TemporalConstraint { earliest_tick: tick("earliest_tick"), deadline_tick: tick("deadline_tick") });
+    }
+    Ok(())
+}
+
+fn strings_of(v: Option<&Value>) -> BTreeSet<String> {
+    v.and_then(Value::as_list).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
 }
 
 // ------------------------------------------------------------------------------------------------------- run
@@ -644,6 +708,7 @@ fn explain_no_plan(kernel: &animus::AnimusKernel, actor: &str, goal: &GoalDef) -
 pub fn run(package: &AgentPackage, doc: &Value, scenario: &Value, world_package: Option<&WorldPackage>) -> Result<Value, String> {
     let until = scenario.get("until").and_then(Value::as_int).unwrap_or(1).max(1);
     let mut kernel = package.instantiate().map_err(|e| e.message)?;
+    apply_bindings(&mut kernel, &bindings(doc))?;
     kernel.register_executor("executor:default");
     let mut world = match world_package.filter(|_| uses(doc, "world")) {
         Some(wp) => Some(wp.instantiate(false).map_err(|e| e.message)?),

@@ -11,7 +11,7 @@
 //! it is a small world of this file's own behind ANIMUS's provider contract (`animus::WorldProvider`), not EDICT.
 
 use animus::content::{perception_from_value, perception_to_value, ActivityDefinition, AgentPackage, AgentSpec, DecisionProfile, RoutineSpec};
-use animus::motivation::{AgentActionDef, GoalDef};
+use animus::motivation::{AgentActionDef, GoalDef, TemporalConstraint};
 use animus::InferenceRule;
 use nexus::{json, Value};
 use scribe::studio::StudioState;
@@ -115,7 +115,11 @@ fn the_form_catalogue_covers_every_field_animus_reads() {
     ];
     let added = [("interruptible", "interruptible"), ("only_if", "eligibility"), ("weights", "terms")];
     let fields = list(catalog.get("actor_fields").unwrap(), "goal");
-    assert_eq!(field_keys(fields), added.iter().map(|(d, _)| d.to_string()).collect(), "the goal inspector's new fields");
+    // The execution window: every key of ANIMUS's `TemporalConstraint`, which the kernel takes from a host
+    // (`set_goal_temporal`), so the actor bindings carry it under the same keys.
+    let window = keys_of(&TemporalConstraint { earliest_tick: Some(1), deadline_tick: Some(2) }.to_value());
+    assert_eq!(window, set_of(&["earliest_tick", "deadline_tick"]));
+    assert_eq!(field_keys(fields), added.iter().map(|(d, _)| d.to_string()).chain(window.iter().cloned()).collect(), "the goal inspector's new fields");
     assert_eq!(before.iter().chain(added.iter()).map(|(_, p)| p.to_string()).collect::<BTreeSet<_>>(), keys_of(&goal.to_value()), "goal");
 
     // Actions (spec 10.1). `retry_after` writes the package's per-action failure cooldown.
@@ -295,6 +299,10 @@ struct TestWorld(std::sync::Arc<std::sync::Mutex<Vec<nexus::Event>>>);
 
 impl TestWorld {
     fn publish(&self, tick: i64, event_type: &str, subject: &str, payload: Value) {
+        self.publish_under(tick, event_type, subject, payload, nexus::provider::PUBLIC_POLICY);
+    }
+    /// An event the world publishes under one visibility policy: only an observer holding it may read it (NEXUS 8).
+    fn publish_under(&self, tick: i64, event_type: &str, subject: &str, payload: Value, visibility: &str) {
         let mut events = self.0.lock().unwrap();
         let seq = events.len() as u64 + 1;
         events.push(nexus::Event {
@@ -308,7 +316,7 @@ impl TestWorld {
             payload,
             cause_event_ids: vec![],
             correlation_id: None,
-            visibility: nexus::provider::PUBLIC_POLICY.into(),
+            visibility: visibility.into(),
             schema_version: 1,
         });
     }
@@ -892,6 +900,144 @@ fn actors_profiles_and_decision_profiles_are_made_in_the_page_and_run_on_animus_
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What a host does with the export's actor bindings for ANIMUS, by ANIMUS's own host calls and plain reads of the
+/// file (no SCRIBE code): it grants each actor listed there the visibility policies it names
+/// (`set_agent_observer_policies`, ANIMUS's "whatever the host granted it") and gives each goal listed there its
+/// execution window (`set_goal_temporal`). ANIMUS's package has a field for neither; the kernel takes both from a host.
+fn host_applies(k: &mut animus::AnimusKernel, bindings: &Value) {
+    for (actor, entry) in bindings.get("actors").and_then(Value::as_map).into_iter().flatten() {
+        let policies: BTreeSet<String> = entry.get("policies").and_then(Value::as_list).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+        k.set_agent_observer_policies(actor, policies).unwrap();
+    }
+    for (goal, window) in bindings.get("goals").and_then(Value::as_map).into_iter().flatten() {
+        let tick = |key: &str| window.get(key).and_then(Value::as_int);
+        k.set_goal_temporal(goal, TemporalConstraint { earliest_tick: tick("earliest_tick"), deadline_tick: tick("deadline_tick") });
+    }
+}
+
+/// What the kernel hands its executor for `actor` this tick: (action, requested tick).
+fn sent(k: &mut animus::AnimusKernel, actor: &str) -> Vec<(String, i64)> {
+    k.take_dispatched().into_iter().filter(|i| i.agent_id == actor).map(|i| (i.action_type, i.requested_tick)).collect()
+}
+
+/// SC-01.T1 and T2 for a goal's deadline and execution window and an actor's visibility policies (ANIMUS 10.1 and
+/// 11.1, AN-06: a goal's window binds the action sequence; I-06: an actor reads an event under a policy the host
+/// granted it). Made in the page: a goal to deliver that may start at tick 3 and must be done by tick 10, a slow
+/// cheap delivery (20 ticks) and a fast dear one (4 ticks), a sensor rule for an alarm, and one actor that may read
+/// the barracks' policy. ANIMUS's package has no field for either (the kernel takes both from a host:
+/// `set_goal_temporal`, `set_agent_observer_policies`), so SCRIBE writes them to the export's actor bindings, for the
+/// host. ANIMUS alone loads the package, and a host that applies the bindings with ANIMUS's own calls gets: nothing
+/// sent before tick 3, then the fast delivery (the slow one cannot finish by 10); and an alarm under the barracks'
+/// policy believed by the actor granted it and by nobody else. Without the host's step the actor sends the slow
+/// delivery at once and nobody sees the alarm. SCRIBE's own run applies the bindings too. Edits in the page (a
+/// deadline of 5, the policy moved to the other actor, the window cleared) change what ANIMUS does.
+#[test]
+fn goal_windows_and_visibility_policies_are_made_in_the_page_and_reach_animus_through_the_host() {
+    let (dir, mut studio) = studio_with_names("windows", &["delivered", "alarmed"], &[], &["local:alarm"], &["local:barracks"]);
+    let mut steps = archetype_steps("local:courier", "", &["agent:a", "agent:b"]);
+    steps.extend([
+        add("Goals"),
+        set("id", "local:deliver"),
+        set("g.need", ""),
+        set("g.min_commitment_ticks", "0"),
+        click("g.wants.add"),
+        set("g.wants.0.k", "self.delivered"),
+        set("g.earliest_tick", "3"),
+        set("g.deadline_tick", "10"),
+    ]);
+    for (id, cost, duration) in [("local:deliver_slow", "1", "20"), ("local:deliver_fast", "5", "4")] {
+        steps.extend([add("Actions"), set("id", id), set("a.cost", cost), set("a.dur", duration), click("a.pro.add"), set("a.pro.0.k", "self.delivered")]);
+    }
+    steps.extend([
+        add("Sensor rules"),
+        set("id", "perception:alarm"),
+        set("fm.event_type", "local:alarm"),
+        set("fm.subject.k", "payload"),
+        set("fm.subject.v", "at"),
+        set("fm.predicate.v", "alarmed"),
+        set("fm.value.v", "true"),
+        set("fm.confidence", "1000"),
+        set("fm.recipients.k", "visible"),
+    ]);
+    steps.extend([pick("actor", "agent:a"), set("ac.sees", "local:barracks")]);
+    drive(&mut studio, steps);
+
+    let (pkg, bindings) = validate_and_export(&mut studio);
+    assert_eq!(bindings.get("goals"), Some(&v(r#"{"local:deliver": {"earliest_tick": 3, "deadline_tick": 10}}"#)), "the window, for the host");
+    assert_eq!(bindings.get("actors"), Some(&v(r#"{"agent:a": {"entity": "", "policies": ["local:barracks"]}}"#)), "the policy, for the host");
+    assert_eq!(pkg.goals.iter().find(|g| g.id == "local:deliver").map(|g| g.to_value()).and_then(|g| g.get("deadline_tick").cloned()), None, "ANIMUS's goal has no such key");
+    let saved = Project::load(&dir).unwrap().doc;
+    let goal = list(&saved, "goals").iter().find(|g| text(g, "id") == "local:deliver").cloned().unwrap();
+    assert_eq!((goal.get("earliest_tick"), goal.get("deadline_tick")), (Some(&Value::Int(3)), Some(&Value::Int(10))));
+
+    // ANIMUS alone, with the host's step: nothing before the window opens, then the delivery that meets the deadline.
+    let deliver = |pkg: &AgentPackage, bindings: Option<&Value>, until: i64| {
+        let mut k = pkg.instantiate().unwrap();
+        if let Some(b) = bindings {
+            host_applies(&mut k, b);
+        }
+        let per_tick: Vec<Vec<(String, i64)>> = (1..=until).map(|t| {
+            k.step(t, 100).unwrap();
+            sent(&mut k, "agent:a")
+        }).collect();
+        (k, per_tick)
+    };
+    let (_, per_tick) = deliver(&pkg, Some(&bindings), 3);
+    assert_eq!(per_tick, vec![vec![], vec![], vec![("local:deliver_fast".to_string(), 3)]], "nothing before tick 3; then the fast delivery, as the slow one would end at 23");
+    let (_, per_tick) = deliver(&pkg, None, 1);
+    assert_eq!(per_tick, vec![vec![("local:deliver_slow".to_string(), 1)]], "without the host's step: the cheaper slow delivery, at once");
+
+    // ANIMUS alone, with the host's step: the alarm under the barracks' policy reaches the actor granted it.
+    let alarm = |pkg: &AgentPackage, bindings: Option<&Value>| {
+        let mut k = pkg.instantiate().unwrap();
+        if let Some(b) = bindings {
+            host_applies(&mut k, b);
+        }
+        let world = TestWorld::default();
+        k.register_provider(Box::new(world.clone())).unwrap();
+        world.publish_under(1, "local:alarm", "place:barracks", Value::map([("at", "place:barracks".into())]), "local:barracks");
+        k.step(1, 100).unwrap();
+        k.step(2, 100).unwrap();
+        ["agent:a", "agent:b"].map(|a| belief(&k, a, "place:barracks", "alarmed").map(|(value, _, _)| value))
+    };
+    assert_eq!(alarm(&pkg, Some(&bindings)), [Some(Value::Bool(true)), None], "only the actor that may read the barracks' policy");
+    assert_eq!(alarm(&pkg, None), [None, None], "without the host's step nobody may read it");
+
+    // SCRIBE's own run is a host too: it applies the bindings, so its actor starts the fast delivery at tick 3.
+    let (status, report) = studio.handle("POST", "/api/actors_run", r#"{"run": {"id": "run:window", "until": 3}}"#);
+    assert_eq!(status, 200, "{report:?}");
+    let started: Vec<(i64, String)> = list(&report, "ticks")
+        .iter()
+        .flat_map(|t| {
+            let tick = t.get("tick").and_then(Value::as_int).unwrap();
+            list(t, "actors").iter().filter(|a| text(a, "id") == "agent:a").flat_map(|a| list(a, "events").to_vec()).filter(|e| text(e, "kind") == "started").map(move |e| (tick, text(&e, "action").to_string())).collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(started, vec![(3, "local:deliver_fast".to_string())]);
+
+    // Edits in the page: a deadline of 5, which not even the fast delivery meets from tick 3; the policy moved to agent:b.
+    drive(&mut studio, vec![view(ACTORS), pick("goal", "local:deliver"), set("g.deadline_tick", "5"), pick("actor", "agent:a"), set("ac.sees", ""), pick("actor", "agent:b"), set("ac.sees", "local:barracks")]);
+    let (pkg, bindings) = validate_and_export(&mut studio);
+    assert_eq!(bindings.get("goals"), Some(&v(r#"{"local:deliver": {"earliest_tick": 3, "deadline_tick": 5}}"#)));
+    let (k, per_tick) = deliver(&pkg, Some(&bindings), 5);
+    assert!(per_tick.iter().all(Vec::is_empty), "{per_tick:?}");
+    assert!(!k.plans.contains_key("agent:a"));
+    let rejected: BTreeSet<String> = k.filter_events(Some("agent:a"), Some("plan.rejected")).iter().map(|e| e.reason_code.clone()).collect();
+    assert_eq!(rejected, set_of(&["INFEASIBLE_TEMPORAL"]));
+    assert_eq!(alarm(&pkg, Some(&bindings)), [None, Some(Value::Bool(true))], "the policy is agent:b's now");
+
+    // The window cleared in the page: the host has nothing to set, and the slow delivery goes at once.
+    drive(&mut studio, vec![view(ACTORS), pick("goal", "local:deliver"), set("g.earliest_tick", ""), set("g.deadline_tick", "")]);
+    let (pkg, bindings) = validate_and_export(&mut studio);
+    assert_eq!(bindings.get("goals"), None);
+    let (_, per_tick) = deliver(&pkg, Some(&bindings), 1);
+    assert_eq!(per_tick, vec![vec![("local:deliver_slow".to_string(), 1)]]);
+    let saved = Project::load(&dir).unwrap().doc;
+    let goal = list(&saved, "goals").iter().find(|g| text(g, "id") == "local:deliver").cloned().unwrap();
+    assert_eq!((goal.get("earliest_tick"), goal.get("deadline_tick")), (None, None));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A blank project with `sections` (a JSON object of sections) put in, made through the studio's document path.
 fn studio_with(name: &str, sections: &str) -> (std::path::PathBuf, StudioState) {
     let dir = temp_dir(name);
@@ -974,6 +1120,8 @@ fn invalid_animus_definitions_are_reported_at_the_definition_and_shown_in_its_fo
             click("g.weights.add"),
             set("g.weights.1.k", "belief"),
             set("g.weights.1.name", "nodot"),
+            set("g.earliest_tick", "9"),
+            set("g.deadline_tick", "4"),
             pick("action", "local:act"),
             set("a.retry_after", "-2"),
         ],
@@ -984,6 +1132,7 @@ fn invalid_animus_definitions_are_reported_at_the_definition_and_shown_in_its_fo
             ("goals/local:g/only_if", "error", "editor", "fact \"nodot\" must look like subject.predicate"),
             ("goals/local:g/weights", "warning", "editor", "need \"local:none\" is not defined"),
             ("goals/local:g/weights", "error", "editor", "belief \"nodot\" must look like subject.predicate"),
+            ("goals/local:g/deadline_tick", "error", "editor", "the deadline, tick 4, is before the window opens at tick 9"),
             ("actions/local:act/retry_after", "error", "editor", "0 or more"),
             ("archetypes/local:soldier", "error", "runtime", "names goal local:none, which is not defined"),
             ("archetypes/local:soldier/preferences", "error", "editor", "x must be a whole number"),
@@ -1018,6 +1167,7 @@ fn invalid_animus_definitions_are_reported_at_the_definition_and_shown_in_its_fo
             pick("goal", "local:g"),
             see("fact \"nodot\" must look like subject.predicate"),
             see("belief \"nodot\" must look like subject.predicate"),
+            see("is before the window opens at tick 9"),
             pick("action", "local:act"),
             see("0 or more"),
             pick("archetype", "local:soldier"),
@@ -1072,6 +1222,22 @@ fn invalid_animus_definitions_are_reported_at_the_definition_and_shown_in_its_fo
     reported(&mut studio, &[("goals/local:g", "error", "runtime", "a utility term input is one of need, preference or belief")]);
     drive(&mut studio, vec![view(ACTORS), pick("goal", "local:g"), see("a utility term input is one of need, preference or belief")]);
     let _ = std::fs::remove_dir_all(&dir);
+    // A window written by hand with a negative tick and a word: each field is reported, and neither reaches the host.
+    let (dir, mut studio) = studio_with("invalid-window", &format!("{{{BASE}, {actors}}}"));
+    let mut doc = studio.project.doc.clone();
+    if let Value::Map(m) = &mut doc {
+        if let Some(Value::List(goals)) = m.get_mut("goals") {
+            if let Value::Map(g) = &mut goals[0] {
+                g.insert("earliest_tick".into(), Value::Int(-1));
+                g.insert("deadline_tick".into(), "soon".into());
+            }
+        }
+    }
+    studio.handle("POST", "/api/doc", &json::encode(&Value::map([("doc", doc)])));
+    reported(&mut studio, &[("goals/local:g/earliest_tick", "error", "editor", "a tick is a whole number, 0 or more"), ("goals/local:g/deadline_tick", "error", "editor", "a tick is a whole number, 0 or more")]);
+    assert_eq!(scribe::actors::bindings(&studio.project.doc).get("goals"), None);
+    drive(&mut studio, vec![view(ACTORS), pick("goal", "local:g"), see("a tick is a whole number, 0 or more")]);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `def` with `key` set to `value` (a top-level key).
@@ -1104,7 +1270,7 @@ fn save_and_reload_keep_unedited_fields_and_references() {
             {{"id": "agent:a", "archetype": "local:soldier", "location": "post", "groups": ["watch"], "needs": {{}}, "preferences": {{"vigilance": 300}}, "note": "first", "x_rank": 2}},
             {{"id": "agent:b", "archetype": "local:soldier", "profile": "local:soldier", "x_rank": 1}}
           ],
-          "goals": [{{"id": "local:g", "wants": {{"self.done": true}}, "only_if": {{"self.seen": true}}, "weights": [{{"preference": "vigilance", "weight": 1000, "x_why": "duty"}}], "note": "the goal"}}],
+          "goals": [{{"id": "local:g", "wants": {{"self.done": true}}, "only_if": {{"self.seen": true}}, "weights": [{{"preference": "vigilance", "weight": 1000, "x_why": "duty"}}], "earliest_tick": 2, "deadline_tick": 40, "note": "the goal"}}],
           "actions": [{{"id": "local:act", "produces": {{"self.done": true}}, "retry_after": 3, "x_sound": "clank"}}],
           "perception": [{{"id": "perception:look", "label": "Looking", "note": "eyes", "event_type": "*", "subject": {{"event_subject": true}}, "predicate": {{"value": "seen"}}, "value": {{"value": true}}, "confidence": 700, "x_range": 10}}],
           "inference_rules": [{{"id": "inference:so", "label": "So", "premises": [{{"subject": "self", "predicate": "seen", "value": true, "x_p": 1}}], "output": {{"subject": "self", "predicate": "done", "value": true}}, "confidence_factor": 800, "x_q": "q"}}],
@@ -1170,11 +1336,13 @@ fn save_and_reload_keep_unedited_fields_and_references() {
     }
 
     // Reloaded from disk, the project gives the same actor package; ANIMUS loads it with the edits and the new names.
-    let (pkg, _) = validate_and_export(&mut studio);
+    let (pkg, bindings) = validate_and_export(&mut studio);
     let mut reloaded = StudioState::new(Project::load(&dir).unwrap());
     assert_eq!(reloaded.project.doc, saved);
-    let (again, _) = validate_and_export(&mut reloaded);
+    let (again, bindings_again) = validate_and_export(&mut reloaded);
     assert_eq!(again.package_hash(), pkg.package_hash());
+    assert_eq!(bindings_again, bindings);
+    assert_eq!(bindings.get("goals"), Some(&v(r#"{"local:g": {"earliest_tick": 2, "deadline_tick": 40}}"#)), "the goal's unedited window, for the host");
     assert_eq!(pkg.routines[0].to_value(), v(r#"{"id": "routine:rounds", "actor": "agent:alpha", "activity": "activity:rounds", "interval_ticks": 6}"#));
     assert_eq!(pkg.decision_profiles[0].plan.as_ref().map(|s| s.budget), Some(300));
     assert_eq!(pkg.decision_profiles[0].agent.as_deref(), Some("agent:alpha"));
