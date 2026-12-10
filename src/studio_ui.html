@@ -509,6 +509,8 @@ function select(sel) {
   if (["graph", "beat", "edge", "oblig"].includes(sel.kind)) UI.view = "narrative";
   if (["need", "goal", "action", "archetype", "actor", "life_settings"].includes(sel.kind)) UI.view = "actors";
   if (LIFE[sel.kind] && LIFE[sel.kind].view) UI.view = LIFE[sel.kind].view;
+  if (sel.kind === "society_entry") UI.view = "structure";
+  else if (formKind(sel.kind)) UI.view = formKind(sel.kind).view;
   if (sel.kind === "actor") UI.actor = sel.id;
   render();
 }
@@ -903,10 +905,11 @@ function removeSelected() {
   if (s.kind === "step") { UI.sel = { kind: "package" }; return mutate((doc) => { const sc = doc.scenarios.find((x) => x.id === UI.scenario); sc.steps = sc.steps.filter((x) => x.id !== s.id); }); }
   if (s.kind === "rule" && s.part === "effect") { UI.sel = { kind: "rule", id: s.id }; return mutate((doc) => doc.rules.find((r) => r.id === s.id).effects.splice(s.index, 1)); }
   if (s.kind === "rule" && s.part === "condition") { UI.sel = { kind: "rule", id: s.id }; return mutate((doc) => delete doc.rules.find((r) => r.id === s.id).condition); }
-  const section = sections[s.kind] || (LIFE[s.kind] || {}).section;
+  const section = sections[s.kind] || (LIFE[s.kind] || {}).section || (formKind(s.kind) || {}).section;
   if (!section) return;
   UI.sel = { kind: "package" };
-  mutate((doc) => { doc[section] = doc[section].filter((x) => x.id !== s.id); });
+  // A symbol section may hold a bare name in place of a definition.
+  mutate((doc) => { doc[section] = doc[section].filter((x) => x.id !== s.id && x !== s.id); });
 }
 
 // ---------------------------------------------------------------------------------------------- inspector
@@ -926,22 +929,24 @@ function removeButton(text) { return h("button", { onclick: removeSelected, styl
 
 // Updates one definition found by id; `rename` rewrites references when the id changes.
 function edit(section, id, fn) { return mutate((doc) => { const x = doc[section].find((d) => d.id === id); if (x) fn(x, doc); }); }
-function idField(section, def, kind) {
+// `bare`: a name without a namespace is allowed (a shared name such as a unit or a predicate, a society entry).
+function idField(section, def, kind, bare) {
   return field("Identifier", textIn("id", def.id, (v) => {
     if (!v || v === def.id) return render();
-    if (!/^[a-z0-9_.-]+:\S+$/.test(v)) { toast("An identifier looks like namespace:name, for example " + namespace() + ":widget"); return render(); }
-    if (byId(section, v)) { toast(v + " already exists"); return render(); }
+    if (bare ? !/^\S+$/.test(v) : !/^[a-z0-9_.-]+:\S+$/.test(v)) { toast(bare ? "An identifier has no spaces" : "An identifier looks like namespace:name, for example " + namespace() + ":widget"); return render(); }
+    if (D(section).some((d) => (typeof d === "string" ? d : d.id) === v)) { toast(v + " already exists"); return render(); }
     for (const view of ["structure", "behaviour", "narrative", "actors"]) if (S.layout[view][def.id]) { S.layout[view][v] = S.layout[view][def.id]; delete S.layout[view][def.id]; }
     saveLayout();
     if (UI.typeId === def.id) UI.typeId = v;
     UI.sel = Object.assign({}, UI.sel, { kind, id: v });
-    mutate((doc) => { doc[section].find((d) => d.id === def.id).id = v; renameRefs(doc, def.id, v); });
+    mutate((doc) => { const i = doc[section].findIndex((d) => (typeof d === "string" ? d : d.id) === def.id); doc[section][i] = typeof doc[section][i] === "string" ? { id: v } : Object.assign(doc[section][i], { id: v }); renameRefs(doc, def.id, v); });
   }, { class: "mono" }), "Stable identity other definitions refer to. Renaming updates every reference in the project, in every view.");
 }
 
 function renderInspector() {
   const s = UI.sel, box = $("insp");
-  const view = { package: inspPackage, entity_type: inspType, resource: inspResource, event_type: inspEvent, relationship_kind: inspRelKind, rule: inspRule, step: inspStep, check: inspCheck, graph: inspGraph, beat: inspBeat, edge: inspEdge, oblig: inspOblig, need: inspNeed, goal: inspGoal, action: inspAction, archetype: inspArchetype, actor: inspActor }[s.kind] || LIFE_VIEWS[s.kind];
+  const view = { package: inspPackage, entity_type: inspType, resource: inspResource, event_type: inspEvent, relationship_kind: inspRelKind, rule: inspRule, step: inspStep, check: inspCheck, graph: inspGraph, beat: inspBeat, edge: inspEdge, oblig: inspOblig, need: inspNeed, goal: inspGoal, action: inspAction, archetype: inspArchetype, actor: inspActor }[s.kind] || LIFE_VIEWS[s.kind]
+    || (s.kind === "society_entry" ? inspSociety : formKind(s.kind) ? inspForm : null);
   let kids = view ? view(s) : null;
   if (kids && SHARED[s.kind]) kids = [kids, usedIn(s)];
   fill(box, kids || h("p", { class: "muted" }, "Select something on the canvas to edit it."));
@@ -955,6 +960,7 @@ function inspPackage() {
     h("div", { class: "two" }, field("World identifier", textIn("pk.world", p.world_id, set("world_id"), { class: "mono" })), field("Random seed", intIn("pk.seed", p.seed, (v) => set("seed")(v === null ? 0 : v)))),
     field("Domain profile", selectIn("pk.profile", p.profile, S.catalog.profiles.map((x) => [x.id, x.id.replace(/_/g, " ") + (x.society ? "" : "  (core commands only)")]), set("profile")),
       "Which world engine modules are active. A minimal profile needs no places, individuals or institutions."),
+    uses("world") ? lifeFields("pk", S.doc, S.forms.settings, (key, v) => mutate((doc) => lifeSet(doc, key, v))) : null,
     h("h4", {}, "Modules"),
     h("p", { class: "muted" }, "Each module is authored in its own view and exported as its own package. A project needs only the ones it uses; turning one off hides its view and keeps its content."),
     [["world", "World (EDICT): types, resources, rules, initial state"], ["narrative", "Narrative (OMEN): progressions of beats and obligations"], ["actors", "Actors (ANIMUS): needs, goals, actions and the actors that use them"]].map(([m, text]) =>
@@ -1045,6 +1051,7 @@ function inspResource(s) {
     h("div", { class: "field" }, h("label", {}, h("input", { type: "checkbox", checked: r.allow_debt, onchange: (e) => up((x) => { x.allow_debt = e.target.checked; }) }), " Balances may go below zero"),
       h("div", { class: "help" }, "When off, the engine refuses any operation that would overdraw an account.")),
     field("Limit per account", intIn("cap", r.max_per_account, (v) => up((x) => { x.max_per_account = v && v > 0 ? v : null; }), { min: 1, placeholder: "no limit" }), "The engine refuses an operation that would exceed it."),
+    lifeFields("res", r, S.forms.resource_fields, (key, v) => up((x) => lifeSet(x, key, v))),
     removeButton("Remove resource")];
 }
 const FIELD_KINDS = ["integer", "string", "account", "entity", "resource", "value"];
@@ -1069,9 +1076,11 @@ function inspEvent(s) {
 function inspRelKind(s) {
   const k = byId("relationship_kinds", s.id); if (!k) return null;
   const up = (fn) => edit("relationship_kinds", k.id, fn);
-  const types = D("entity_types").map((t) => [t.id, label(t)]);
-  return [h("h3", {}, "Relationship kind"), h("p", { class: "sub" }, "A directed link that can exist between two entities."), diagList("relationship_kinds/" + k.id),
-    field("Name", textIn("label", k.label, (v) => up((x) => { x.label = v; }))), idField("relationship_kinds", k, "relationship_kind"),
+  // The project's types, and those an engine defines (the world's individual).
+  const types = D("entity_types").map((t) => [t.id, label(t)]).concat(uses("world") ? S.forms.engine_entity_types : []);
+  // A relationship kind may have a bare name: it also names a dimension of the world's relationships (trust).
+  return [h("h3", {}, "Relationship kind"), h("p", { class: "sub" }, "A directed link that can exist between two entities. Its name is also the name of a relationship dimension the world's society defines (trust between two individuals)."), diagList("relationship_kinds/" + k.id),
+    field("Name", textIn("label", k.label, (v) => up((x) => { x.label = v; }))), idField("relationship_kinds", k, "relationship_kind", true),
     h("div", { class: "two" }, field("From", selectIn("from", k.from, types, (v) => up((x) => { x.from = v; }))), field("To", selectIn("to", k.to, types, (v) => up((x) => { x.to = v; })))),
     h("button", { onclick: () => { UI.typeId = k.from; openDrawer("instances"); } }, "Edit relationships"), " ", removeButton("Remove kind")];
 }
@@ -2358,7 +2367,7 @@ function libraryGroups() {
     g("types", "Entity types and instances", types, "Entity type", "Kinds of thing that can exist.");
     g("resources", "Resources", defs("resources", "resource", "resource", (r) => r.unit), "Resource", "Counted quantities held in accounts.");
     g("events", "Event types", defs("event_types", "event_type", "event"), "Event type", "Signals that rules emit and react to.");
-    g("rels", "Relationships", defs("relationship_kinds", "relationship_kind", "type", (k) => D("relationships").filter((r) => r.kind === k.id).length + ""), null, "Drag between two types on the canvas.");
+    g("rels", "Relationships", defs("relationship_kinds", "relationship_kind", "type", (k) => D("relationships").filter((r) => r.kind === k.id).length + ""), addRelKind, "Drag between two types on the canvas, or add one here.");
   } else if (v === "behaviour") {
     g("rules", "Rules", defs("rules", "rule", "rule", (r) => { const i = S.rule_order.indexOf(r.id); return i >= 0 ? "#" + (i + 1) : ""; }), "Rule", "When an event occurs, if a condition holds, apply effects.");
     g("checks", "Checks", defs("checks", "check", "rule"), "Check", "Statements that must stay true after every tick.");
@@ -2396,6 +2405,7 @@ function libraryGroups() {
     shared();
   }
   lifeGroups(v, g);
+  formGroups(v, g);
   return groups;
 }
 function renderLibrary(adders) {
@@ -2416,6 +2426,11 @@ function renderLibrary(adders) {
       closed ? null : items.length ? items.map((i) => i.el()) : h("div", { class: "empty" }, grp.empty)));
   }
   return out;
+}
+// A relationship kind made from the library, between the first type there is (or the world's individual) and itself.
+function addRelKind() {
+  const t = (D("entity_types")[0] || {}).id || (uses("world") && S.forms.engine_entity_types[0] ? S.forms.engine_entity_types[0][0] : "");
+  addDef("relationship_kinds", { id: uniqueId("relationship_kinds", namespace() + ":relation"), label: "New relationship", from: t, to: t }, "relationship_kind");
 }
 function addArchetype() {
   const id = uniqueId("archetypes", namespace() + ":kind_of_actor");
@@ -2621,8 +2636,8 @@ const LIFE_OPTS = {
 };
 // One control for one field. Types: text, mono, int, bool, select, pick (a select that keeps an unknown value),
 // list (comma-separated), ints, value (true, false, a number or text), json, rows.
-function lifeControl(fk, f, v, set) {
-  const opts = f.opts ? LIFE_OPTS[f.opts]() : [];
+function lifeControl(fk, f, v, set, def) {
+  const opts = f.options || (f.opts ? LIFE_OPTS[f.opts]() : []);
   switch (f.type) {
     case "int": return intIn(fk, v === undefined ? (f.blank ? "" : f.def === undefined ? 0 : f.def) : v, (n) => set(n === null ? (f.blank ? undefined : f.def || 0) : n), f.min === undefined ? {} : { min: f.min });
     case "bool": return h("label", { style: "display:block;font-weight:400" }, h("input", { "data-fk": fk, type: "checkbox", checked: v === undefined ? !!f.def : !!v, onchange: (e) => set(e.target.checked) }), " " + (f.text || ""));
@@ -2633,20 +2648,30 @@ function lifeControl(fk, f, v, set) {
     case "value": return textIn(fk, v === undefined ? "" : typeof v === "string" ? v : JSON.stringify(v), (x) => set(x === "" ? undefined : parseValue(x)), { class: "mono" });
     case "json": return jsonIn(fk, v === undefined ? f.def : v, (x) => set(x === null ? undefined : x));
     case "rows": return lifeRows(fk, f, v || [], set);
+    case "expr": return exprControl(fk, f, v, set, def);
+    case "params": return paramsControl(fk, f, v, set, def);
+    case "effects": return effectsControl(fk, f, v || [], set, def);
     default: return textIn(fk, v, (x) => set(x), f.type === "mono" ? { class: "mono" } : {});
   }
 }
 function lifeFields(fk, def, fields, change) {
-  return fields.map((f) => f.type === "rows" ? [h("h4", {}, f.label), f.help ? h("p", { class: "help" }, f.help) : null, lifeControl(fk + "." + f.key, f, lifeGet(def, f.key), (v) => change(f.key, v))]
-    : field(f.type === "bool" ? "" : f.label, lifeControl(fk + "." + f.key, f, lifeGet(def, f.key), (v) => change(f.key, v)), f.help));
+  let group = null;
+  return fields.map((f) => {
+    // Fields of one group (a form's score terms) are shown under its heading.
+    const head = f.group && f.group !== group ? h("h4", {}, f.group) : null;
+    group = f.group || null;
+    const ctl = lifeControl(fk + "." + f.key, f, lifeGet(def, f.key), (v) => change(f.key, v), def);
+    return [head, ["rows", "effects", "params"].includes(f.type) ? [h("h4", {}, f.label), f.help ? h("p", { class: "help" }, f.help) : null, ctl]
+      : field(f.type === "bool" ? "" : f.label, ctl, f.help)];
+  });
 }
 // A list of small records, each shown as its own block.
 function lifeRows(fk, f, rows, set) {
   const put = (i, key, v) => set(rows.map((r, j) => { if (j !== i) return r; const c = clone(r); lifeSet(c, key, v); return c; }));
   return [rows.map((r, i) => h("div", { class: "sect" },
-      h("div", { class: "sh" }, h("span", {}, r.id || f.one + " " + (i + 1)), h("span", { style: "flex:1" }), h("button", { class: "ghost", title: "Remove", onclick: () => set(rows.filter((_, j) => j !== i)) }, "✕")),
+      h("div", { class: "sh" }, h("span", {}, r.id || r.name || f.one + " " + (i + 1)), h("span", { style: "flex:1" }), h("button", { class: "ghost", title: "Remove", "data-fk": fk + "." + i + ".remove", onclick: () => set(rows.filter((_, j) => j !== i)) }, "✕")),
       lifeFields(fk + "." + i, r, f.cols, (key, v) => put(i, key, v)))),
-    h("button", { onclick: () => set(rows.concat([f.make(rows)])) }, "+ " + f.one)];
+    h("button", { "data-fk": fk + ".add", onclick: () => set(rows.concat([typeof f.make === "function" ? f.make(rows) : clone(f.make)])) }, "+ " + f.one)];
 }
 const LIFE = {
   offer: { section: "offers", view: "structure", color: "resource", title: "Work on offer", base: "offer:work",
@@ -2758,6 +2783,157 @@ function inspLife(s) {
     lifeFields("lf", def, d.fields, (key, v) => up((x) => lifeSet(x, key, v))),
     s.kind === "living_run" ? [livingRunPanel(def), inspectorPanel(def)] : s.kind === "calibration" ? calibrationPanel(def) : null,
     h("div", {}, removeButton("Remove " + d.title.toLowerCase()))];
+}
+// ============================================================================================ world view forms (EDICT)
+// The forms of the world definitions with no inspector of their own come from the server's catalogue (S.forms,
+// scribe::forms): world actions, projections, end conditions, the society entries (one form per EDICT command, from
+// EDICT's own signature) and the shared symbol kinds. A form edits a copy of the definition and writes back only the
+// field it changed, so what it does not show stays as it was. EDICT and NEXUS check what it writes.
+Object.assign(LIFE_OPTS, {
+  records: () => (S.doc.society || []).filter((e) => e.params && typeof e.params.id === "string" && e.params.id).map((e) => [e.params.id, (e.params.name || e.params.display_name || e.params.title || e.params.id) + "  ·  " + e.command.replace("core:", "")])
+    .concat(D("entities").map((e) => [e.id, e.id + "  ·  entity"])),
+  individuals: () => societyIds("core:create_individual"),
+  entities: () => D("entities").map((e) => [e.id, e.id]).concat(societyIds("core:create_individual")),
+  accounts: () => holders().map((e) => [accountOf(e.id), e.id]).concat(societyIds("core:create_individual").map(([id]) => [accountOf(id), id])),
+  relationships: () => D("relationships").map((r) => [r.id, r.id]),
+  resources: () => [["", "choose…"]].concat(D("resources").map((r) => [r.id, label(r)])),
+  entityTypes: () => [["", "choose…"]].concat(D("entity_types").map((t) => [t.id, label(t)]), uses("world") ? S.forms.engine_entity_types : []),
+  relKinds: () => [["", "choose…"]].concat(D("relationship_kinds").map((k) => [k.id, label(k)])),
+  predicates: () => formIds("predicates").concat((S.doc.society || []).filter((e) => e.command === "core:define_fact" && e.params).map((e) => [e.params.predicate, e.params.predicate + "  ·  fact definition"])),
+  dimensions: () => (S.doc.society || []).filter((e) => e.command === "core:define_dimension" && e.params).map((e) => [e.params.name, e.params.name]).concat(D("relationship_kinds").map((k) => [k.id, label(k)])),
+  operations: () => [["*", "every operation"]].concat(D("world_actions").map((a) => [a.id, label(a) + "  ·  world action"]), allCommands().map((c) => [c.command, c.command])),
+  authorityScopes: () => formIds("authority_scopes"),
+  units: () => formIds("units"),
+  resultTypes: () => formIds("result_types"),
+  actionCommands: () => allCommands().map((c) => [c.command, c.command.replace("core:", "") + " — " + c.summary]),
+});
+// A symbol section may hold bare names ("each") as well as definitions; both are listed by name.
+const formIds = (section) => D(section).map((x) => (typeof x === "string" ? [x, x] : [x.id, label(x)]));
+const formDef = (section, id) => { const x = D(section).find((d) => (typeof d === "string" ? d : d.id) === id); return typeof x === "string" ? { id: x } : x; };
+// Edits one definition by id. A bare name becomes a definition with that id (its symbol is the same: no fields).
+function editForm(section, id, fn) {
+  return mutate((doc) => {
+    const list = doc[section] || [], i = list.findIndex((d) => (typeof d === "string" ? d : d.id) === id);
+    if (i < 0) return;
+    if (typeof list[i] === "string") list[i] = { id: list[i] };
+    fn(list[i], doc);
+  });
+}
+const formKind = (kind) => S && S.forms ? (kind === "society_entry" ? S.forms.society : S.forms.kinds.find((k) => k.kind === kind)) : null;
+// Every command an effect, a world action or a society entry may name, with its parameters as the effect editor
+// reads them: EDICT's core commands from its catalogue, the society commands from their forms.
+function allCommands() {
+  const seen = new Set(S.catalog.commands.map((c) => c.command));
+  return S.catalog.commands.concat(S.forms.society.commands.filter((c) => !seen.has(c.command)).map((c) => ({ command: c.command, summary: c.summary,
+    params: c.fields.map((f) => ({ name: f.key.slice("params.".length), kind: f.param_kind, required: f.required })) })));
+}
+const commandOf = (c) => allCommands().find((x) => x.command === c);
+// What an expression may read: an intent's parameters and actor_id, or the state only.
+const formCx = (f, def) => (f.cx === "intent" ? { fields: ((def && def.inputs) || []).concat(["actor_id"]), event: true } : { fields: null, event: false });
+function exprControl(fk, f, v, set, def) {
+  if (v === undefined && f.optional) return h("button", { "data-fk": fk + ".add", onclick: () => set(clone(f.def)) }, "+ " + f.label);
+  return [exprEditor(fk, v === undefined ? clone(f.def === undefined ? 0 : f.def) : v, set, formCx(f, def)),
+    f.optional ? h("button", { class: "ghost", "data-fk": fk + ".remove", onclick: () => set(undefined) }, "remove") : null];
+}
+// The parameters a world action gives its command: one expression each, named by the command's signature.
+function paramsControl(fk, f, v, set, def) {
+  const map = v || {}, spec = commandOf(def[f.command_key]), cx = formCx(f, def);
+  const names = (spec ? spec.params.map((p) => p.name) : []).concat(Object.keys(map).filter((k) => !spec || !spec.params.some((p) => p.name === k)));
+  const put = (k, x) => { const m = Object.assign({}, map); if (x === undefined) delete m[k]; else m[k] = x; set(Object.keys(m).length ? m : undefined); };
+  return [names.map((k) => k in map
+      ? field(k, [exprEditor(fk + "." + k, map[k], (x) => put(k, x), Object.assign({}, cx, { hint: ((spec && spec.params.find((p) => p.name === k)) || {}).kind })),
+          h("button", { class: "ghost", "data-fk": fk + "." + k + ".remove", onclick: () => put(k, undefined) }, "remove " + k)])
+      : h("div", { class: "field" }, h("button", { class: "ghost", style: "color:var(--accent)", "data-fk": fk + "." + k + ".add", onclick: () => put(k, "") }, "+ " + k))),
+    spec ? null : h("div", { class: "listrow" }, textIn(fk + ".new", "", (k) => { if (k) put(k, ""); }, { placeholder: "parameter name", class: "mono" }))];
+}
+// A list of effects, each a command and its arguments as expressions (the rule editor's, for any definition).
+function effectsControl(fk, f, list, set, def) {
+  const cx = formCx(f, def), commands = allCommands().map((c) => [c.command, c.command.replace("core:", "") + " — " + c.summary]);
+  const put = (i, x) => set(list.map((e, j) => (j === i ? x : e)));
+  return [list.map((e, i) => {
+      const spec = commandOf(e.type), args = e.args || {};
+      const params = spec ? spec.params.filter((p) => p.kind !== "new_id") : Object.keys(args).map((name) => ({ name, kind: "value", required: false }));
+      const arg = (name, x) => { const a = Object.assign({}, args); if (x === undefined) delete a[name]; else a[name] = x; put(i, Object.assign({}, e, { args: a })); };
+      return h("div", { class: "sect", style: "background:var(--panel)" },
+        h("div", { class: "sh" }, (i + 1) + ".", selectIn(fk + "." + i + ".type", e.type, commands, (t) => put(i, { type: t, args: defaultCommandArgs(t, args) }), { style: "flex:1" }),
+          h("button", { class: "ghost", title: "Remove effect", "data-fk": fk + "." + i + ".remove", onclick: () => set(list.filter((_, j) => j !== i)) }, "✕")),
+        params.map((p) => !(p.name in args) && !p.required
+          ? h("div", { class: "field" }, h("button", { class: "ghost", style: "color:var(--accent)", "data-fk": fk + "." + i + "." + p.name + ".add", onclick: () => arg(p.name, "") }, "+ " + p.name))
+          : field(p.name + (p.required ? "" : "  (optional)"), [exprEditor(fk + "." + i + "." + p.name, p.name in args ? args[p.name] : "", (x) => arg(p.name, x), Object.assign({}, cx, { hint: p.kind })),
+              p.required ? null : h("button", { class: "ghost", onclick: () => arg(p.name, undefined) }, "remove " + p.name)])));
+    }),
+    h("button", { "data-fk": fk + ".add", onclick: () => set(list.concat([{ type: "core:emit", args: { event_type: "" } }])) }, "+ Effect")];
+}
+function defaultCommandArgs(command, old) {
+  const spec = commandOf(command), out = {};
+  for (const p of spec ? spec.params : []) if (p.required) out[p.name] = old && p.name in old ? old[p.name] : p.kind === "quantity" ? 1 : "";
+  return out;
+}
+function addForm(kind) {
+  const k = formKind(kind), ns = namespace();
+  const id = uniqueId(k.section, k.bare_ids ? k.base : ns + ":" + k.base);
+  addDef(k.section, Object.assign({ id }, clone(k.make)), kind);
+}
+function inspForm(s) {
+  const k = formKind(s.kind), def = formDef(k.section, s.id); if (!def) return null;
+  const up = (fn) => editForm(k.section, def.id, fn);
+  return [h("h3", {}, k.title), h("p", { class: "sub" }, k.sub), diagList(k.section + "/" + def.id),
+    field("Name", textIn("fm.label", def.label, (v) => up((x) => { if (v) x.label = v; else delete x.label; }))),
+    idField(k.section, def, s.kind, k.bare_ids),
+    lifeFields("fm", def, k.fields, (key, v) => up((x) => lifeSet(x, key, v))),
+    h("div", {}, removeButton("Remove " + k.title.toLowerCase()))];
+}
+// ---- society entries: a command and its parameters, by EDICT's signature
+const societyForm = (command) => S.forms.society.commands.find((c) => c.command === command);
+function societyParams(command, old) {
+  const form = societyForm(command), out = {};
+  if (!form) return Object.assign({}, old);
+  for (const f of form.fields) {
+    const name = f.key.slice("params.".length);
+    if (old && name in old) { out[name] = old[name]; continue; }
+    // An identifier is filled even where the command does not require one: an entry with one is a record that
+    // other entries can name (a place, an individual), and one without is a command that nothing can refer to.
+    if (!f.required && f.param_kind !== "new_id") continue;
+    // A new record is named after its collection (place:1, fact:1), or its command when it has none.
+    out[name] = f.param_kind === "new_id" ? uniqueRecordId(form.collection ? form.collection.replace(/s$/, "") : command.replace("core:", "")) : f.param_kind === "quantity" ? 1 : f.param_kind === "integer" ? 0
+      : f.param_kind === "bool" ? false : f.param_kind === "value" ? true : f.param_kind === "map" || f.param_kind === "attribute_map" ? {} : /list$/.test(f.param_kind) ? [] : f.param_kind === "expression" ? true
+      : f.type === "pick" || f.type === "select" ? ((LIFE_OPTS[f.opts] ? LIFE_OPTS[f.opts]() : []).find((o) => o[0]) || [""])[0] : "";
+  }
+  return out;
+}
+function uniqueRecordId(prefix) {
+  const taken = new Set((S.doc.society || []).map((e) => e.params && e.params.id));
+  let n = 1; while (taken.has(prefix + ":" + n)) n++;
+  return prefix + ":" + n;
+}
+function addSociety(command) {
+  const form = societyForm(command), base = "setup:" + (form && form.collection ? form.collection : command.replace("core:", ""));
+  const id = uniqueId("society", base);
+  addDef("society", { id, command, params: societyParams(command, {}) }, "society_entry");
+}
+function inspSociety(s) {
+  const k = S.forms.society, e = byId("society", s.id); if (!e) return null;
+  const up = (fn) => edit("society", e.id, fn), form = societyForm(e.command);
+  const commands = k.commands.map((c) => [c.command, c.command.replace("core:", "") + (c.collection ? "  ·  " + c.collection : "  ·  setup") + " — " + c.summary]);
+  return [h("h3", {}, form && form.collection ? (k.groups.find((g) => g.collection === form.collection) || {}).title || k.title : k.setup_title), h("p", { class: "sub" }, k.sub), diagList("society/" + e.id),
+    field("Name", textIn("fm.label", e.label, (v) => up((x) => { if (v) x.label = v; else delete x.label; }))),
+    idField("society", e, "society_entry", true),
+    field("Command", selectIn("fm.command", e.command, commands, (c) => up((x) => { x.command = c; x.params = societyParams(c, x.params); })), form ? form.summary : "EDICT has no signature for this command; its parameters are edited as JSON."),
+    form ? lifeFields("fm", e, form.fields, (key, v) => up((x) => { x.params = x.params || {}; lifeSet(x, key, v); }))
+      : field("Parameters (JSON)", jsonIn("fm.params", e.params || {}, (v) => up((x) => { x.params = v; }))),
+    h("div", {}, removeButton("Remove entry"))];
+}
+// The world view's library groups for these forms.
+function formGroups(v, g) {
+  if (!S.forms || !uses("world")) return;
+  const items = (k) => D(k.section).map((x) => { const id = typeof x === "string" ? x : x.id;
+    return libItem({ kind: k.kind, id }, k.color, typeof x === "string" ? x : label(x), null, { badge: badge(k.section + "/" + id) }); });
+  for (const k of S.forms.kinds.filter((k) => k.view === v)) g("form." + k.kind, k.plural, items(k), () => addForm(k.kind), k.empty);
+  if (v !== "structure") return;
+  const soc = S.forms.society, grouped = new Set(soc.groups.map((x) => x.command));
+  const entry = (e) => libItem({ kind: "society_entry", id: e.id }, "inject", e.label || (e.params && (e.params.name || e.params.display_name || e.params.title || e.params.id || e.params.predicate)) || e.id, e.command.replace("core:", ""), { badge: badge("society/" + e.id) });
+  for (const grp of soc.groups) g("soc." + grp.collection, grp.title, D("society").filter((e) => e.command === grp.command).map(entry), () => addSociety(grp.command), "None at the start.");
+  g("soc.setup", soc.setup_title, D("society").filter((e) => !grouped.has(e.command)).map(entry), () => addSociety("core:set_attr"), "Changes made once the records exist, in document order.");
 }
 // ---- the two runs: asked of the server, shown under the form
 const LIFE_RUN = { living: null, calibration: null };

@@ -9,8 +9,9 @@
 //!
 //! - `kinds`: one form per section of the project document: world actions (EDICT 14.2: command, inputs, precondition,
 //!   parameters, effects and the decision score terms of 14.3), projections and end conditions (EDICT 17 phase 9,
-//!   25), and the shared symbol kinds the world view defines (units, predicates, capabilities, result types, time
-//!   types, authority scopes, observer policies, transitions and host actions: NEXUS 15, guidance section 6).
+//!   25), and the shared symbol kinds the world view defines (attributes of an engine's type, units, predicates,
+//!   capabilities, result types, time types, authority scopes, observer policies, transitions and host actions:
+//!   NEXUS 15, guidance section 6).
 //! - `society`: the `society` section's entries. Their forms are EDICT's own command signatures
 //!   (`edict::schema::SOCIETY_COMMANDS` and `CORE_COMMANDS`), one field per parameter, so a parameter EDICT adds is
 //!   a field here with no change to SCRIBE. An entry whose command writes a record collection
@@ -324,6 +325,23 @@ fn shared_kinds() -> Vec<Value> {
     };
     let label_only = |k: &str, section: &str, title: &str, plural: &str, sub: &str, base: &str| kind(k, section, "structure", title, plural, sub, base, "wire", true, Value::map([("label", s(&format!("New {}", title.to_lowercase())))]), vec![]);
     vec![
+        kind(
+            "attribute",
+            "attributes",
+            "structure",
+            "Attribute",
+            "Attributes",
+            "A named property of an entity, shared by every view. An entity type's own attributes are declared on the type; this declares one of a type an engine defines (an individual's) or one used by several types.",
+            "attribute",
+            "wire",
+            true,
+            Value::map([("label", s("New attribute")), ("type", s("int"))]),
+            vec![
+                done(with(field("type", "Value type", "select", ""), vec![("options", field_types())])),
+                done(with(field("of", "Of entities of type", "pick", "Empty: any. individual is the world's own type of person."), vec![("opts", s("entityTypes"))])),
+                done(with(field("unit", "Unit", "pick", "Empty: none."), vec![("opts", s("units"))])),
+            ],
+        ),
         label_only("unit", "units", "Unit", "Units", "What a quantity is counted in. A resource, an attribute, a predicate or a time type can name it.", "unit"),
         kind(
             "predicate",
@@ -427,12 +445,25 @@ fn settings() -> Value {
     ))])
 }
 
+/// The entity types the world engine defines itself (`individual`), from its built-in vocabulary: a relationship
+/// kind, an attribute or a predicate may name them as it names the project's own types.
+fn engine_entity_types() -> Value {
+    Value::List(
+        edict::builtin_vocabulary()
+            .symbols()
+            .filter(|s| s.kind == nexus::SymbolKind::EntityType)
+            .map(|s| Value::List(vec![s.id.as_str().into(), format!("{}  ·  {}", s.id, s.owner).as_str().into()]))
+            .collect(),
+    )
+}
+
 /// The catalogue the studio page renders the world view's forms from (`GET /api/state`: `forms`).
 pub fn catalog() -> Value {
     let mut kinds = vec![world_action(), projection(), end_condition()];
     kinds.extend(shared_kinds());
     Value::map([
         ("kinds", Value::List(kinds)),
+        ("engine_entity_types", engine_entity_types()),
         ("society", society()),
         ("resource_fields", resource_fields()),
         ("settings", settings()),

@@ -122,6 +122,7 @@ fn the_form_catalogue_covers_every_field_edict_reads() {
     // The shared symbol kinds of the brief, each in its section, with a field for every name NEXUS's symbol
     // definition of that kind refers to (`nexus::vocabulary` DEFINITION_REFS and DEFINITION_FIELD_LISTS).
     for (kind, section, refs) in [
+        ("attribute", "attributes", &["type", "of", "unit"][..]),
         ("unit", "units", &[][..]),
         ("predicate", "predicates", &["type", "subject", "unit"][..]),
         ("capability", "capabilities", &[][..]),
@@ -150,4 +151,510 @@ fn the_form_catalogue_covers_every_field_edict_reads() {
     assert_eq!(state.get("forms"), Some(&catalog));
     let _ = std::fs::remove_dir_all(&dir);
     let _ = json::encode(&catalog);
+}
+
+// ------------------------------------------------------------------------------------------------ the page, driven
+
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("scribe-edict-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+/// A step of the page harness (`tests/page/harness.js`).
+fn step(pairs: &[(&str, &str)]) -> Value {
+    Value::Map(pairs.iter().map(|(k, v)| (k.to_string(), Value::from(*v))).collect())
+}
+fn add(group: &str) -> Value {
+    step(&[("do", "add"), ("group", group)])
+}
+fn set(fk: &str, value: &str) -> Value {
+    step(&[("do", "set"), ("fk", fk), ("value", value)])
+}
+fn click(fk: &str) -> Value {
+    step(&[("do", "click"), ("fk", fk)])
+}
+fn view(label: &str) -> Value {
+    step(&[("do", "view"), ("label", label)])
+}
+fn pick(kind: &str, id: &str) -> Value {
+    Value::map([("do", "pick".into()), ("sel", Value::map([("kind", kind.into()), ("id", id.into())]))])
+}
+fn package() -> Value {
+    step(&[("do", "package")])
+}
+
+/// Runs the studio page's script under Node on the studio's current state, does `steps` on its controls, and posts
+/// the document the page ended with to the studio (`POST /api/doc`, as the page does). Returns the studio's state.
+fn drive(studio: &mut StudioState, steps: Vec<Value>) -> Value {
+    // Tests run at once: each run of the page has a folder of its own.
+    static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let (_, state) = studio.handle("GET", "/api/state", "");
+    let dir = temp_dir(&format!("page-{}", RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (state_path, steps_path, out_path) = (dir.join("state.json"), dir.join("steps.json"), dir.join("out.json"));
+    std::fs::write(&state_path, json::encode(&state)).unwrap();
+    std::fs::write(&steps_path, json::encode(&Value::List(steps))).unwrap();
+    let root = env!("CARGO_MANIFEST_DIR");
+    let out = std::process::Command::new("node")
+        .arg(format!("{root}/tests/page/harness.js"))
+        .arg(format!("{root}/src/studio_ui.html"))
+        .args([&state_path, &steps_path, &out_path])
+        .output()
+        .expect("the page tests run the studio page under Node.js, which must be on the PATH");
+    let result = std::fs::read_to_string(&out_path).ok().and_then(|t| json::parse(&t).ok()).unwrap_or(Value::Null);
+    assert!(out.status.success(), "the page could not do a step: {}\n{}", String::from_utf8_lossy(&out.stderr), json::encode(&result));
+    assert!(list(&result, "toasts").is_empty(), "the page refused something: {:?}", list(&result, "toasts"));
+    let doc = result.get("doc").cloned().expect("the page's document");
+    let (status, state) = studio.handle("POST", "/api/doc", &json::encode(&Value::map([("doc", doc)])));
+    assert_eq!(status, 200, "{state:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+    state
+}
+
+fn diagnostics(state: &Value) -> Vec<(String, String, String)> {
+    list(state, "diagnostics").iter().map(|d| (text(d, "severity").to_string(), text(d, "path").to_string(), text(d, "message").to_string())).collect()
+}
+
+/// `GET /api/state` shows no error, then `POST /api/export`; returns the world package as EDICT alone reads it.
+fn validate_and_export(studio: &mut StudioState) -> edict::WorldPackage {
+    let (_, state) = studio.handle("GET", "/api/state", "");
+    let errors: Vec<_> = diagnostics(&state).into_iter().filter(|(s, _, _)| s == "error").collect();
+    assert!(errors.is_empty(), "{errors:?}
+{}", json::encode(state.get("doc").and_then(|d| d.get("society")).unwrap_or(&Value::Null)));
+    let (status, reply) = studio.handle("POST", "/api/export", "");
+    assert_eq!(status, 200, "{reply:?} {:?}", diagnostics(&state));
+    let path = list(&reply, "files").iter().filter_map(Value::as_str).find(|f| f.ends_with(".edictpack.json")).expect("the world package is written").to_string();
+    // From here on only EDICT reads it.
+    edict::WorldPackage::from_value(&json::parse(&std::fs::read_to_string(path).unwrap()).unwrap()).expect("EDICT loads the exported package")
+}
+
+/// Each tick's events of the given types, as (tick, type, actor), in journal order.
+fn acts(w: &edict::World, types: &[&str]) -> Vec<(i64, String, String)> {
+    w.events().iter().filter(|e| types.contains(&e.event_type.as_str())).map(|e| (e.tick as i64, e.event_type.clone(), e.actor_id.clone().unwrap_or_default())).collect()
+}
+
+/// SC-01.T1 and T2 for world actions (EDICT 14.2, 14.3, 15.2, 15.3): two world actions are added with the page's
+/// "+", given an identifier, a command, a required capability, a precondition built with the expression controls,
+/// an effect and their decision score terms, together with what they need (the society profile, two individuals
+/// with a capability and a goal, the capability and the event type as shared symbols). The project validates,
+/// saves and exports, and EDICT alone loads the package and runs it: each actor with an active goal takes the
+/// permitted action of highest score, the effect commits with it, and once the effect makes the precondition false
+/// the other action is taken. An edit of one score term and of the intent order, made in the page, changes what
+/// the world does: the other action now scores higher, and the order of the two actors' equal intents rotates.
+#[test]
+fn world_actions_are_made_and_edited_in_the_page_and_run_on_edict_alone() {
+    let dir = temp_dir("world-actions");
+    let mut studio = StudioState::new(Project::create(&dir, "blank").unwrap());
+
+    // The shared names and the society the actions need, made in the page.
+    let mut steps = vec![package(), set("pk.profile", "persistent_society"), view("Structure")];
+    steps.extend([add("Capabilities"), set("id", "trade")]);
+    steps.extend([add("Attributes"), set("id", "sold"), set("fm.type", "bool"), set("fm.of", "individual")]);
+    steps.extend([add("Event types"), set("id", "local:sell"), add("Event types"), set("id", "local:haggle")]);
+    for (n, name) in [(1, "Ada"), (2, "Ben")] {
+        steps.extend([add("Individuals"), set("fm.params.display_name", name), set("fm.params.capabilities", "trade")]);
+        // A setup command: the individual's entity has not sold yet (the attribute the precondition reads).
+        steps.extend([add("Setup commands"), set("fm.command", "core:set_attr"), set("fm.params.entity", &format!("individual:{n}")), set("fm.params.key", "sold"), set("fm.params.value", "false")]);
+        steps.extend([add("Goals"), set("fm.params.individual", &format!("individual:{n}")), set("fm.params.name", "earn")]);
+    }
+    // The two world actions.
+    steps.extend([view("Behaviour"), add("World actions"), set("id", "local:sell"), set("fm.label", "Sell"), set("fm.required_capabilities", "trade")]);
+    // Only when the actor's attribute sold is false.
+    steps.extend([
+        click("fm.precondition.add"),
+        set("fm.precondition.a0.k", "attr"),
+        set("fm.precondition.a0.key", "sold"),
+        set("fm.precondition.a0.e.k", "event_field"),
+        set("fm.precondition.a0.e.f", "actor_id"),
+        set("fm.precondition.a1.v", "false"),
+    ]);
+    // Then the actor has sold.
+    steps.extend([
+        click("fm.effects.add"),
+        set("fm.effects.0.type", "core:set_attr"),
+        set("fm.effects.0.entity.k", "event_field"),
+        set("fm.effects.0.entity.f", "actor_id"),
+        set("fm.effects.0.key.v", "sold"),
+        set("fm.effects.0.value.v", "true"),
+    ]);
+    // The command's own parameter: the event it commits. (EDICT's reference decision module submits the chosen
+    // action's command with these parameters; see the run below.)
+    steps.extend([click("fm.parameters.event_type.add"), set("fm.parameters.event_type.v", "local:sell")]);
+    steps.extend([set("fm.goal_contribution", "5"), set("fm.preference", "1")]);
+    steps.extend([add("World actions"), set("id", "local:haggle"), set("fm.label", "Haggle"), set("fm.expected_benefit", "3"), set("fm.time_cost", "1")]);
+    steps.extend([click("fm.parameters.event_type.add"), set("fm.parameters.event_type.v", "local:haggle")]);
+    drive(&mut studio, steps);
+
+    // What the page wrote is what EDICT reads.
+    let pkg = validate_and_export(&mut studio);
+    let sell = pkg.content.actions.iter().find(|a| a.id == "local:sell").expect("sell is in the package");
+    assert_eq!((sell.command.as_str(), sell.required_capabilities.clone(), sell.goal_contribution, sell.preference, sell.score()), ("core:emit", vec!["trade".to_string()], 5, 1, 6));
+    assert_eq!(sell.effects.len(), 1);
+    assert_eq!(sell.effects[0].op_type, "core:set_attr");
+    assert!(sell.precondition.is_some());
+    let haggle = pkg.content.actions.iter().find(|a| a.id == "local:haggle").unwrap();
+    assert_eq!((haggle.expected_benefit, haggle.time_cost, haggle.score()), (3, 1, 2));
+    assert!(!pkg.content.rotating_intent_order);
+
+    // EDICT alone runs it. Its reference decision module takes decisions from tick 1, the tick the initial state is
+    // reached at: each actor with an active goal and the capability takes the permitted action of highest score,
+    // sell (6 > 2), and the decisions resolve in actor order.
+    let mut w = pkg.instantiate(false).unwrap();
+    let at = |w: &edict::World, t: i64| acts(w, &["local:sell", "local:haggle"]).into_iter().filter(|(k, _, _)| *k == t).map(|(_, ty, a)| (ty, a)).collect::<Vec<_>>();
+    let pair = |ty: &str, a: &str| (ty.to_string(), a.to_string());
+    assert_eq!(at(&w, 1), [pair("local:sell", "individual:1"), pair("local:sell", "individual:2")]);
+    // The host submits an intent that names the world action for Ada (EDICT 15.2): the precondition holds, so its
+    // command and its effect commit in one transaction at tick 2, before the decisions; the precondition is then
+    // false for Ada, whose decision that tick is haggle, while Ben still sells.
+    let mut intent = host_command("host:sell:1", "local:sell", Value::Map(Default::default()));
+    intent.actor_ref = Some("individual:1".into());
+    w.submit_command(&intent).unwrap();
+    w.step().unwrap();
+    assert_eq!(w.command_status("host:sell:1").unwrap().status, nexus::Status::Completed);
+    assert_eq!(w.state().entities["individual:1"].attrs.get("sold"), Some(&Value::Bool(true)), "the action's effect committed with its command");
+    assert_eq!(w.state().entities["individual:2"].attrs.get("sold"), Some(&Value::Bool(false)));
+    assert_eq!(at(&w, 2), [pair("local:sell", "individual:1"), pair("local:sell", "individual:2"), pair("local:haggle", "individual:1")], "the host's intent, then the decisions by score");
+    // The same intent again is refused by the precondition, and nothing is committed for it.
+    let events = w.events().len();
+    let mut again = intent.clone();
+    again.operation_id = "host:sell:2".into();
+    w.submit_command(&again).unwrap();
+    w.step().unwrap();
+    let refused = w.command_status("host:sell:2").unwrap();
+    assert_eq!((refused.status, refused.code), (nexus::Status::Failed, Some(nexus::ErrorCode::PreconditionFailed)), "{refused:?}");
+    assert_eq!(at(&w, 3), [pair("local:sell", "individual:2"), pair("local:haggle", "individual:1")], "only the two decisions: {:?}", &w.events()[events..]);
+
+    // An edit in the page: haggle is worth more, and equal intents rotate.
+    let steps = vec![view("Behaviour"), pick("world_action", "local:haggle"), set("fm.expected_benefit", "10"), package(), set("pk.intent_order", "rotating")];
+    drive(&mut studio, steps);
+    let pkg = validate_and_export(&mut studio);
+    assert_eq!(pkg.content.actions.iter().find(|a| a.id == "local:haggle").unwrap().score(), 9);
+    assert!(pkg.content.rotating_intent_order);
+    let mut w = pkg.instantiate(false).unwrap();
+    for _ in 0..12 {
+        w.step().unwrap();
+    }
+    let ticks = acts(&w, &["local:sell", "local:haggle"]);
+    assert!(ticks.iter().all(|(_, ty, _)| ty == "local:haggle"), "the higher score is taken from the first tick: {ticks:?}");
+    let firsts: BTreeSet<&str> = (1..=13).map(|t| ticks.iter().find(|(k, _, _)| *k == t).map(|(_, _, a)| a.as_str()).unwrap()).collect();
+    assert_eq!(firsts, BTreeSet::from(["individual:1", "individual:2"]), "with a rotating order each actor is first on some tick: {ticks:?}");
+
+    // The saved project holds what the page made.
+    let saved = Project::load(&dir).unwrap().doc;
+    assert_eq!(saved.get("intent_order").and_then(Value::as_str), Some("rotating"));
+    assert_eq!(list(&saved, "world_actions").len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn host_command(id: &str, command: &str, params: Value) -> nexus::Intent {
+    nexus::Intent {
+        operation_id: id.into(),
+        issuer_id: "host:test".into(),
+        actor_ref: None,
+        action_type: command.into(),
+        schema_version: 1,
+        effective_tick: None,
+        expected_revisions: Default::default(),
+        execution_epoch: None,
+        parameters: params,
+    }
+}
+
+/// SC-01.T1 and T2 for projections, end conditions, the intent order and a resource's expiry and conservation
+/// (EDICT 17 phase 9 "Evaluate terminal conditions and update projections"; 25; 12.1; 12.2): a projection and a
+/// terminal end condition are added with the page's "+" and built with its expression controls, and the stock
+/// resource is given an expiry, conservation and its conserved total in the resource inspector. EDICT alone runs
+/// the export: the projection holds the derived value each tick, the condition is met and the world ended while
+/// the south store is low, and both follow a transfer the host makes; the conservation check holds. An edit of
+/// the condition's threshold and of its terminal flag in the page changes what the world reports.
+#[test]
+fn projections_end_conditions_and_resource_fields_are_made_in_the_page_and_run_on_edict_alone() {
+    let dir = temp_dir("projections");
+    let mut studio = StudioState::new(Project::create(&dir, "stock").unwrap());
+    let mut steps = vec![view("Structure"), pick("resource", "example:widget"), set("res.expiry_ticks", "30"), set("res.conserved", "true"), set("res.conserved_total", "115")];
+    // The widgets on the shelves: north's balance plus south's.
+    steps.extend([
+        view("Behaviour"),
+        add("Projections"),
+        set("id", "example:shelf_total"),
+        set("fm.expr.k", "op"),
+        set("fm.expr.op", "add"),
+        set("fm.expr.a0.k", "balance"),
+        set("fm.expr.a0.a.v", "account:store:north"),
+        set("fm.expr.a1.k", "balance"),
+        set("fm.expr.a1.a.v", "account:store:south"),
+    ]);
+    // The world has ended while the south store holds fewer than 5.
+    steps.extend([
+        add("End conditions"),
+        set("id", "example:south_low"),
+        set("fm.when.op", "lt"),
+        set("fm.when.a0.k", "balance"),
+        set("fm.when.a0.a.v", "account:store:south"),
+        set("fm.when.a1.v", "5"),
+        set("fm.terminal", "true"),
+    ]);
+    drive(&mut studio, steps);
+
+    let pkg = validate_and_export(&mut studio);
+    let widget = &pkg.content.resource_defs["example:widget"];
+    assert_eq!((widget.expiry_ticks, widget.conserved, widget.conserved_total), (Some(30), true, Some(115)));
+    assert_eq!(pkg.content.projections.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["example:shelf_total"]);
+    let cond = pkg.content.conditions.iter().find(|c| c.id == "example:south_low").expect("the condition is packaged");
+    assert!(cond.terminal);
+
+    // Phase 9 runs at the end of tick 1, the tick the initial state is reached at.
+    let mut w = pkg.instantiate(false).unwrap();
+    assert_eq!(w.projection("example:shelf_total"), Value::Int(15), "12 in the north and 3 in the south");
+    assert_eq!(w.terminal_conditions(), ["example:south_low"]);
+    let met = |w: &edict::World, ty: &str| w.events().iter().filter(|e| e.event_type == ty).map(|e| (e.tick as i64, text(&e.payload, "condition").to_string())).collect::<Vec<_>>();
+    assert_eq!(met(&w, "world.condition_met"), [(1, "example:south_low".to_string())]);
+    w.step().unwrap();
+    assert_eq!(w.terminal_conditions(), ["example:south_low"], "it still holds at tick 2");
+    // The host moves stock to the south store: the derived value and the condition follow.
+    w.submit_command(&host_command("host:refill", "core:transfer", json::parse(r#"{"from": "account:supplier:acme", "to": "account:store:south", "resource": "example:widget", "quantity": 10}"#).unwrap())).unwrap();
+    w.step().unwrap();
+    assert_eq!(w.projection("example:shelf_total"), Value::Int(25));
+    assert!(w.terminal_conditions().is_empty());
+    assert_eq!(met(&w, "world.condition_cleared"), [(3, "example:south_low".to_string())]);
+    w.check_invariants().expect("the widget total is still the declared 115");
+
+    // An edit in the page: low means fewer than 2, and it no longer ends the world.
+    drive(&mut studio, vec![view("Behaviour"), pick("end_condition", "example:south_low"), set("fm.when.a1.v", "2"), set("fm.terminal", "")]);
+    let pkg = validate_and_export(&mut studio);
+    let mut w = pkg.instantiate(false).unwrap();
+    w.step().unwrap();
+    assert!(met(&w, "world.condition_met").is_empty(), "3 is not fewer than 2");
+    assert!(!pkg.content.conditions[0].terminal);
+    let saved = Project::load(&dir).unwrap().doc;
+    assert_eq!(list(&saved, "conditions")[0].get("terminal"), Some(&Value::Bool(false)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SC-01.T1 and T2 for the society section (EDICT 8 to 15, 19; `edict::INITIAL_COLLECTIONS`): one entry of each of
+/// the seventeen record collections the brief lists (places, links between places, individuals, institutions,
+/// memberships, offices, appointments, relationship dimensions and values, fact definitions, facts, beliefs,
+/// goals, commitments, authority grants, channels, external tasks) and two setup commands (a change to a record
+/// after it is created) are added with the page's "+" under their groups and filled through the fields EDICT's
+/// own signatures give, with the shared names they use (a predicate, a resource, an authority scope, an attribute)
+/// made in the page too. The export is written as records, EDICT alone reaches the state they say, and the world
+/// then runs on it: information sent over the channel arrives after the channel's delay, and the external task
+/// expires at the tick it was given.
+#[test]
+fn society_records_and_setup_commands_are_made_in_the_page_and_reached_by_edict_alone() {
+    let dir = temp_dir("society");
+    let mut studio = StudioState::new(Project::create(&dir, "blank").unwrap());
+    let mut steps = vec![package(), set("pk.profile", "persistent_society"), view("Structure")];
+    // Shared names the entries use.
+    steps.extend([add("Predicates"), set("id", "owes"), set("fm.type", "bool")]);
+    steps.extend([add("Resources"), set("id", "local:coin")]);
+    steps.extend([add("Authority scopes"), set("id", "market")]);
+    steps.extend([add("Attributes"), set("id", "mood"), set("fm.type", "string"), set("fm.of", "individual")]);
+    // A relationship dimension is a relationship kind's name: trust, from one individual to another.
+    steps.extend([add("Relationships"), set("id", "trust"), set("from", "individual"), set("to", "individual")]);
+    // The seventeen collections.
+    steps.extend([add("Places"), set("fm.params.name", "Market"), add("Places"), set("fm.params.name", "Yard")]);
+    steps.extend([add("Links between places"), set("fm.params.from", "place:1"), set("fm.params.to", "place:2"), set("fm.params.cost", "3"), set("fm.params.bidirectional", "true")]);
+    steps.extend([add("Individuals"), set("fm.params.display_name", "Ada"), set("fm.params.place", "place:1")]);
+    steps.extend([add("Individuals"), set("fm.params.display_name", "Ben"), set("fm.params.place", "place:2")]);
+    steps.extend([add("Institutions"), set("fm.params.name", "Guild")]);
+    steps.extend([add("Memberships"), set("fm.params.institution", "institution:1"), set("fm.params.individual", "individual:1"), set("fm.params.weight", "2")]);
+    steps.extend([add("Offices"), set("fm.params.institution", "institution:1"), set("fm.params.title", "Warden")]);
+    steps.extend([add("Appointments"), set("fm.params.office", "office:1"), set("fm.params.individual", "individual:1")]);
+    steps.extend([add("Relationship dimensions"), set("fm.params.name", "trust"), set("fm.params.initial", "10"), set("fm.params.min", "-100"), set("fm.params.max", "100")]);
+    steps.extend([add("Relationship values"), set("fm.params.from", "individual:1"), set("fm.params.to", "individual:2"), set("fm.params.dimension", "trust"), set("fm.params.value", "40")]);
+    steps.extend([add("Fact definitions"), set("fm.params.predicate", "owes"), set("fm.params.cardinality", "many")]);
+    steps.extend([add("Facts"), set("fm.params.subject", "individual:2"), set("fm.params.predicate", "owes"), set("fm.params.value", "true")]);
+    steps.extend([add("Beliefs"), set("fm.params.holder", "individual:1"), set("fm.params.fact", "fact:1"), set("fm.params.confidence", "700")]);
+    steps.extend([add("Goals"), set("fm.params.individual", "individual:2"), set("fm.params.name", "rest"), set("fm.params.priority", "50")]);
+    steps.extend([add("Commitments"), set("fm.params.debtor", "individual:2"), set("fm.params.creditor", "individual:1"), set("fm.params.resource", "local:coin"), set("fm.params.quantity", "4")]);
+    steps.extend([
+        add("Authority grants"),
+        set("fm.params.id", "grant:warden"),
+        set("fm.params.subject", "office:1"),
+        set("fm.params.action", "core:transfer"),
+        set("fm.params.effect", "allow"),
+        set("fm.params.scope", "market"),
+    ]);
+    steps.extend([add("Channels"), set("fm.params.delay", "2"), set("fm.params.reliability", "1000")]);
+    steps.extend([add("External tasks"), set("fm.params.kind", "inspect"), set("fm.params.subject", "place:1"), set("fm.params.expires_tick", "3")]);
+    // Setup commands: changes to records after they exist.
+    steps.extend([add("Setup commands"), set("fm.command", "core:set_attr"), set("fm.params.entity", "individual:2"), set("fm.params.key", "mood"), set("fm.params.value", "calm")]);
+    steps.extend([add("Setup commands"), set("fm.command", "core:transition_commitment"), set("fm.params.commitment", "commitment:1"), set("fm.params.to", "accepted")]);
+    drive(&mut studio, steps);
+
+    // The export says what exists as records, one collection each, and keeps the changes as setup commands.
+    let pkg = validate_and_export(&mut studio);
+    let initial = pkg.initial.to_value();
+    for collection in [
+        "places",
+        "place_links",
+        "individuals",
+        "institutions",
+        "memberships",
+        "offices",
+        "appointments",
+        "dimensions",
+        "relationship_dimensions",
+        "fact_definitions",
+        "facts",
+        "beliefs",
+        "goals",
+        "commitments",
+        "authority_grants",
+        "channels",
+        "external_tasks",
+    ] {
+        assert_eq!(list(&initial, collection).len(), if collection == "places" || collection == "individuals" { 2 } else { 1 }, "{collection}: {}", json::encode(&initial));
+    }
+    assert_eq!(pkg.setup.iter().map(|i| i.action_type.as_str()).collect::<Vec<_>>(), ["core:set_attr", "core:transition_commitment"]);
+
+    // EDICT alone reaches the state the records say.
+    let mut w = pkg.instantiate(false).unwrap();
+    let st = w.state();
+    let rec = |c: &str, id: &str| st.rec(c, id).cloned().unwrap_or_else(|| panic!("no {c} {id}: {:?}", st.recs(c).map(|(k, _)| k.clone()).collect::<Vec<_>>()));
+    let field = |v: &Value, k: &str| v.get(k).cloned().unwrap_or(Value::Null);
+    assert_eq!(field(&rec("places", "place:1"), "name"), Value::from("Market"));
+    let link = st.recs("place_links").map(|(_, v)| v.clone()).next().expect("a link");
+    assert_eq!((field(&link, "from"), field(&link, "to"), field(&link, "cost")), (Value::from("place:1"), Value::from("place:2"), Value::Int(3)));
+    assert_eq!((field(&rec("individuals", "individual:1"), "display_name"), field(&rec("individuals", "individual:1"), "place_id")), (Value::from("Ada"), Value::from("place:1")));
+    assert_eq!(field(&rec("institutions", "institution:1"), "name"), Value::from("Guild"));
+    assert_eq!(field(&rec("memberships", "membership:institution:1:individual:1"), "weight"), Value::Int(2));
+    assert_eq!((field(&rec("offices", "office:1"), "title"), field(&rec("offices", "office:1"), "holder")), (Value::from("Warden"), Value::from("individual:1")), "the appointment");
+    assert_eq!(field(&rec("dimensions", "dimension:trust"), "initial"), Value::Int(10));
+    let trust = st.recs("relationship_dimensions").map(|(_, v)| v.clone()).next().expect("a relationship value");
+    assert_eq!((field(&trust, "from"), field(&trust, "to"), field(&trust, "value")), (Value::from("individual:1"), Value::from("individual:2"), Value::Int(40)));
+    let def = st.recs("fact_definitions").map(|(_, v)| v.clone()).next().expect("a fact definition");
+    assert_eq!((field(&def, "predicate"), field(&def, "cardinality")), (Value::from("owes"), Value::from("many")));
+    assert_eq!((field(&rec("facts", "fact:1"), "subject"), field(&rec("facts", "fact:1"), "value")), (Value::from("individual:2"), Value::Bool(true)));
+    assert_eq!(field(&rec("beliefs", "belief:individual:1:fact:1"), "confidence"), Value::Int(700));
+    assert_eq!((field(&rec("goals", "goal:individual:2:rest"), "priority"), field(&rec("goals", "goal:individual:2:rest"), "status")), (Value::Int(50), Value::from("active")));
+    let owed = rec("commitments", "commitment:1");
+    assert_eq!((field(&owed, "quantity"), field(&owed, "status")), (Value::Int(4), Value::from("accepted")), "the setup command moved it on");
+    let grant = rec("authority_grants", "grant:warden");
+    assert_eq!((field(&grant, "subject"), field(&grant, "action"), field(&grant, "effect"), field(&grant, "scope")), (Value::from("office:1"), Value::from("core:transfer"), Value::from("allow"), Value::from("market")));
+    assert_eq!((field(&rec("channels", "channel:1"), "delay"), field(&rec("channels", "channel:1"), "reliability")), (Value::Int(2), Value::Int(1000)));
+    assert_eq!(field(&rec("external_tasks", "external_task:1"), "kind"), Value::from("inspect"));
+    assert_eq!(st.entities["individual:2"].attrs.get("mood"), Some(&Value::from("calm")), "the setup command ran");
+
+    // The world runs on them: Ada tells Ben what she knows over the channel at tick 2; it reaches him two ticks on.
+    let tell = host_command("host:tell", "core:transmit_information", json::parse(r#"{"channel": "channel:1", "sender": "individual:1", "recipient": "individual:2", "fact": "fact:1", "confidence": 600}"#).unwrap());
+    w.submit_command(&tell).unwrap();
+    let mut believed_at = None;
+    let mut expired_at = None;
+    for _ in 0..4 {
+        w.step().unwrap();
+        if believed_at.is_none() && w.state().rec("beliefs", "belief:individual:2:fact:1").is_some() {
+            believed_at = Some(w.tick());
+        }
+        if expired_at.is_none() && w.state().rec("external_tasks", "external_task:1").and_then(|t| t.get("status")) == Some(&Value::from("expired")) {
+            expired_at = Some(w.tick());
+        }
+    }
+    assert_eq!(believed_at, Some(4), "sent at tick 2 over a channel with a delay of 2");
+    assert_eq!(expired_at, Some(3), "the task expires at its tick");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SC-01.T1 and T2 for the shared symbol kinds the world view had no form for (NEXUS 15; guidance section 6:
+/// attributes of an engine's type, units, predicates, capabilities, result types, time types, authority scopes,
+/// observer policies, transitions, host actions): each is added with the page's "+" and filled in its form, with the
+/// fields NEXUS's definition of that kind names. The exported symbol file loads with NEXUS alone and holds each
+/// definition as the page wrote it; composed with the engines' own names it leaves nothing in a definition
+/// unresolved, and EDICT alone resolves its package's uses (a resource's unit, a world action's capability)
+/// against it, and reports them when the definition is missing. An edit of a predicate's type in the page changes
+/// that symbol's definition and hash and no other.
+#[test]
+fn shared_symbol_kinds_are_made_in_the_page_and_resolve_for_nexus_and_edict_alone() {
+    use nexus::{SymbolKind, Vocabulary};
+    let dir = temp_dir("symbols");
+    let mut studio = StudioState::new(Project::create(&dir, "blank").unwrap());
+    let mut steps = vec![view("Structure")];
+    steps.extend([add("Units"), set("id", "crate"), set("fm.label", "Crate")]);
+    steps.extend([add("Attributes"), set("id", "load"), set("fm.type", "int"), set("fm.of", "individual"), set("fm.unit", "crate")]);
+    steps.extend([add("Predicates"), set("id", "stocked"), set("fm.type", "bool"), set("fm.subject", "individual")]);
+    steps.extend([add("Capabilities"), set("id", "haul")]);
+    steps.extend([
+        add("Result types"),
+        set("id", "local:delivery"),
+        click("fm.fields.add"),
+        set("fm.fields.0.name", "count"),
+        set("fm.fields.0.type", "int"),
+        set("fm.fields.0.unit", "crate"),
+        set("fm.codes", "OK, LATE"),
+    ]);
+    steps.extend([add("Time types"), set("id", "local:week"), set("fm.ticks", "7")]);
+    steps.extend([add("Authority scopes"), set("id", "docks")]);
+    steps.extend([add("Observer policies"), set("id", "staff")]);
+    steps.extend([add("Transitions"), set("id", "local:open_to_closed"), set("fm.of", "individual"), set("fm.from", "open"), set("fm.to", "closed")]);
+    steps.extend([
+        add("Host actions"),
+        set("id", "local:unload"),
+        click("fm.parameters.add"),
+        set("fm.parameters.0.name", "crates"),
+        set("fm.parameters.0.type", "int"),
+        set("fm.parameters.0.unit", "crate"),
+        set("fm.actor", "individual"),
+        set("fm.result", "local:delivery"),
+        set("fm.authority", "docks"),
+        set("fm.capabilities", "haul"),
+    ]);
+    // World content that uses two of them: a resource counted in crates, a world action that needs haul.
+    steps.extend([add("Resources"), set("id", "local:grain"), set("unit", "crate")]);
+    steps.extend([add("Event types"), set("id", "local:haul")]);
+    steps.extend([view("Behaviour"), add("World actions"), set("id", "local:haul"), set("fm.required_capabilities", "haul")]);
+    drive(&mut studio, steps);
+
+    let pkg = validate_and_export(&mut studio);
+    let file = json::parse(&std::fs::read_to_string(dir.join("dist").join("world.symbols.json")).unwrap()).unwrap();
+    // NEXUS alone loads the file, and each definition is what the page wrote.
+    let mut v = Vocabulary::new();
+    v.add_file(&file).expect("NEXUS loads the symbol file");
+    let def = |kind: SymbolKind, id: &str| v.get(kind, id).unwrap_or_else(|| panic!("no {} {id}", kind.as_str())).definition.clone();
+    let parse = |t: &str| json::parse(t).unwrap();
+    assert_eq!(v.get(SymbolKind::Unit, "crate").unwrap().label.as_deref(), Some("Crate"));
+    assert_eq!(def(SymbolKind::Attribute, "load"), parse(r#"{"of": "individual", "type": "int", "unit": "crate"}"#));
+    assert_eq!(def(SymbolKind::Predicate, "stocked"), parse(r#"{"subject": "individual", "type": "bool"}"#));
+    assert_eq!(def(SymbolKind::Capability, "haul"), parse("{}"));
+    assert_eq!(def(SymbolKind::ResultType, "local:delivery"), parse(r#"{"codes": ["OK", "LATE"], "fields": [{"name": "count", "type": "int", "unit": "crate"}]}"#));
+    assert_eq!(def(SymbolKind::TimeType, "local:week"), parse(r#"{"ticks": 7}"#));
+    assert!(v.get(SymbolKind::AuthorityScope, "docks").is_some());
+    assert!(v.get(SymbolKind::ObserverPolicy, "staff").is_some());
+    assert_eq!(def(SymbolKind::Transition, "local:open_to_closed"), parse(r#"{"from": "open", "of": "individual", "to": "closed"}"#));
+    assert_eq!(
+        def(SymbolKind::Action, "local:unload"),
+        parse(r#"{"actor": "individual", "authority": "docks", "capabilities": ["haul"], "parameters": [{"name": "crates", "type": "int", "unit": "crate"}], "result": "local:delivery"}"#)
+    );
+    // Composed with the names NEXUS and the world engine define, nothing a definition names is unresolved.
+    let compose = |file_vocab: &Vocabulary| {
+        let mut all = nexus::builtin_vocabulary();
+        for s in edict::builtin_vocabulary().symbols().chain(file_vocab.symbols()) {
+            all.define(s.clone()).unwrap();
+        }
+        all
+    };
+    let all = compose(&v);
+    assert!(all.unresolved_in_definitions().is_empty(), "{:?}", all.unresolved_in_definitions());
+    // EDICT alone resolves its package's uses against it, and reports them when the definitions are not there.
+    pkg.check_vocabulary(&all).expect("EDICT finds every name its package uses");
+    let mut without = Vocabulary::new();
+    for s in v.symbols().filter(|s| !matches!((s.kind, s.id.as_str()), (SymbolKind::Unit, "crate") | (SymbolKind::Capability, "haul"))) {
+        without.define(s.clone()).unwrap();
+    }
+    let err = pkg.check_vocabulary(&compose(&without)).expect_err("a missing unit and capability are reported");
+    let unresolved: BTreeSet<(String, String)> = list(&err.details, "unresolved").iter().map(|u| (text(u, "kind").to_string(), text(u, "id").to_string())).collect();
+    assert_eq!(unresolved, BTreeSet::from([("unit".to_string(), "crate".to_string()), ("capability".to_string(), "haul".to_string())]));
+
+    // An edit in the page changes that one definition.
+    let before: Vec<(SymbolKind, String, String)> = v.symbols().map(|s| (s.kind, s.id.clone(), s.hash.clone())).collect();
+    drive(&mut studio, vec![view("Structure"), pick("predicate", "stocked"), set("fm.type", "int")]);
+    validate_and_export(&mut studio);
+    let file = json::parse(&std::fs::read_to_string(dir.join("dist").join("world.symbols.json")).unwrap()).unwrap();
+    let mut after = Vocabulary::new();
+    after.add_file(&file).unwrap();
+    assert_eq!(after.get(SymbolKind::Predicate, "stocked").unwrap().definition.get("type"), Some(&Value::from("int")));
+    let changed: Vec<&str> = before.iter().filter(|(k, id, h)| after.get(*k, id).map(|s| &s.hash) != Some(h)).map(|(_, id, _)| id.as_str()).collect();
+    assert_eq!(changed, ["stocked"]);
+    let _ = std::fs::remove_dir_all(&dir);
 }
