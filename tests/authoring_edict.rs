@@ -150,7 +150,6 @@ fn the_form_catalogue_covers_every_field_edict_reads() {
     assert_eq!(status, 200);
     assert_eq!(state.get("forms"), Some(&catalog));
     let _ = std::fs::remove_dir_all(&dir);
-    let _ = json::encode(&catalog);
 }
 
 // ------------------------------------------------------------------------------------------------ the page, driven
