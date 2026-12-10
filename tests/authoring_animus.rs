@@ -782,6 +782,215 @@ fn action_reservations_retry_and_planner_settings_are_made_in_the_page_and_run_o
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Hands out what the kernel dispatched, as an executor takes it (spec 11.2 Dispatched -> Running): (intent, action).
+fn taken(k: &mut animus::AnimusKernel) -> Vec<(String, String)> {
+    k.take_dispatched().into_iter().map(|i| (i.intent_id, i.action_type)).collect()
+}
+
+/// Reports an intent's terminal outcome, as its executor does.
+fn ended(k: &mut animus::AnimusKernel, intent_id: &str, status: animus::IntentStatus, tick: i64) {
+    let applied = k
+        .apply_outcome(animus::ActionOutcome { intent_id: intent_id.into(), outcome_id: format!("out:{intent_id}"), status, completion_tick: tick, effects: Value::Map(Default::default()), event_refs: vec![], reason_code: "OK".into() })
+        .unwrap();
+    assert!(applied, "the outcome of {intent_id} is applied");
+}
+
+/// The guard's watch activity: (status, confirmed units, intents under way).
+fn watch_activity(k: &animus::AnimusKernel) -> (String, i64, Vec<String>) {
+    let a = k.activities.values().find(|a| a.subject_id == "agent:g" && a.definition_id == "activity:watch").expect("the routine opened the watch");
+    (a.status.as_str().to_string(), a.confirmed_units, a.active_intent_ids.clone())
+}
+
+/// SC-01.T2 for a goal's and an action's interruption policy (ANIMUS 9.2: "Each goal definition must include ...
+/// interruption policy"; "A critical interruption must cancel or suspend only actions that permit interruption. An
+/// uninterruptible operation must finish or reach a declared safe boundary before the next conflicting action begins";
+/// addendum A4.5 step 1: "Check the interruption policy and the active action's safe boundary"; A6.4: "Give applicable
+/// hard constraints and interruption rules precedence over scores"). A guard keeps the gate (class 1): it takes the
+/// post, then stands watch. A fire makes fleeing eligible, a goal of class 2. All of it is made in the page: the two
+/// goals, keeping the gate not interruptible; the three actions, standing watch not interruptible; the watch activity
+/// in the `post` scope, serving the gate, and a routine that opens it for the guard. ANIMUS alone:
+/// - the goal: told of the fire while the post is taken, the guard keeps the gate (`goal.held`, instead of fleeing),
+///   stands watch, and flees only once it believes the gate guarded (the goal is met);
+/// - the action: urgent work in the `post` scope while the watch is under way asks its executor for no cancellation;
+///   the watch runs to its outcome, which counts, and the activity is suspended only then.
+/// Edited in the page, first the goal and then the action to interruptible, each changes only its own run: the guard
+/// drops the gate for the fire at once, and the watch is asked to stop and counts nothing.
+#[test]
+fn goal_and_action_interruption_are_made_in_the_page_and_run_on_animus_alone() {
+    let (dir, mut studio) = studio_with_names("interruption", &["duty", "post_taken", "guarded", "fire", "safe"], &[], &[], &[]);
+    let mut steps = archetype_steps("local:guard", "", &["agent:g"]);
+    // Each goal's utility is its expected benefit alone, and it is pursued only while its condition is believed.
+    let goal = |id: &str, class: &str, benefit: &str, wants: &str, only_if: &str| {
+        vec![
+            add("Goals"),
+            set("id", id),
+            set("g.need", ""),
+            set("g.urgency", "0"),
+            set("g.expected_benefit", benefit),
+            set("g.min_commitment_ticks", "0"),
+            set("g.priority_class", class),
+            click("g.wants.add"),
+            set("g.wants.0.k", wants),
+            click("g.only_if.add"),
+            set("g.only_if.0.k", only_if),
+        ]
+    };
+    steps.extend(goal("local:keep_gate", "1", "100", "self.guarded", "self.duty"));
+    steps.push(set("g.interruptible", ""));
+    steps.extend(goal("local:flee", "2", "50", "self.safe", "self.fire"));
+    steps.extend([add("Actions"), set("id", "local:take_post"), click("a.pro.add"), set("a.pro.0.k", "self.post_taken")]);
+    steps.extend([
+        add("Actions"),
+        set("id", "local:stand_watch"),
+        click("a.req.add"),
+        set("a.req.0.k", "self.post_taken"),
+        click("a.pro.add"),
+        set("a.pro.0.k", "self.guarded"),
+        set("a.interruptible", ""),
+    ]);
+    steps.extend([add("Actions"), set("id", "local:run_away"), click("a.pro.add"), set("a.pro.0.k", "self.safe")]);
+    steps.extend([
+        add("Activities"),
+        set("id", "activity:watch"),
+        set("fm.goals.local:keep_gate", "on"),
+        set("fm.progress_units", "3"),
+        set("fm.conflict_scope", "post"),
+        set("fm.interruptible", "on"),
+    ]);
+    steps.extend([
+        add("Routines"),
+        set("id", "routine:duty"),
+        set("fm.actor", "agent:g"),
+        set("fm.activity", "activity:watch"),
+        set("fm.interval_ticks", "100"),
+        set("fm.first_tick", "1"),
+        set("fm.max_overlap", "1"),
+    ]);
+    drive(&mut studio, steps);
+
+    let flags = |pkg: &AgentPackage| {
+        let goal = pkg.goals.iter().find(|g| g.id == "local:keep_gate").unwrap().to_value();
+        let action = pkg.actions.iter().find(|a| a.id == "local:stand_watch").unwrap().interruptible;
+        (goal.get("interruptible").cloned(), goal.get("priority_class").cloned(), action)
+    };
+    let (pkg, _) = validate_and_export(&mut studio);
+    assert_eq!(flags(&pkg), (Some(Value::Bool(false)), Some(Value::Int(1)), false));
+    assert_eq!(pkg.goals.iter().find(|g| g.id == "local:flee").unwrap().priority_class, 2);
+    assert!(pkg.actions.iter().find(|a| a.id == "local:take_post").unwrap().interruptible);
+
+    // The goal. Returns what was handed out at each of three ticks, the guard's goal after each, and the holds.
+    type GoalRun = (Vec<Vec<String>>, Vec<Option<String>>, Vec<(String, String, Value)>);
+    let goal_run = |pkg: &AgentPackage| -> GoalRun {
+        let mut k = pkg.instantiate().unwrap();
+        tell(&mut k, "agent:g", "self", "duty", true.into(), 0);
+        let (mut sent, mut goals) = (Vec::new(), Vec::new());
+        for t in 1..=3 {
+            k.step(t, 100).unwrap();
+            let out = taken(&mut k);
+            sent.push(out.iter().map(|(_, a)| a.clone()).collect::<Vec<_>>());
+            goals.push(goal_of(&k, "agent:g"));
+            // What went out is done, and the world tells the guard so; the fire breaks out while the post is taken.
+            for (intent, action) in out {
+                ended(&mut k, &intent, animus::IntentStatus::Committed, t);
+                let done = match action.as_str() {
+                    "local:take_post" => "post_taken",
+                    "local:stand_watch" => "guarded",
+                    _ => "safe",
+                };
+                tell(&mut k, "agent:g", "self", done, true.into(), t);
+            }
+            if t == 1 {
+                tell(&mut k, "agent:g", "self", "fire", true.into(), t);
+            }
+        }
+        let held = k.filter_events(Some("agent:g"), Some("goal.held")).iter().map(|e| (e.correlation_id.clone(), e.reason_code.clone(), e.detail.clone())).collect();
+        (sent, goals, held)
+    };
+    let names = |v: &[&[&str]]| v.iter().map(|s| s.iter().map(|x| x.to_string()).collect::<Vec<_>>()).collect::<Vec<_>>();
+    let some = |v: &[&str]| v.iter().map(|x| Some(x.to_string())).collect::<Vec<_>>();
+    let held_run: GoalRun = (
+        names(&[&["local:take_post"], &["local:stand_watch"], &["local:run_away"]]),
+        some(&["local:keep_gate", "local:keep_gate", "local:flee"]),
+        vec![("local:keep_gate".to_string(), "UNINTERRUPTIBLE".to_string(), v(r#"{"instead_of": "local:flee"}"#))],
+    );
+    let dropped_run: GoalRun = (names(&[&["local:take_post"], &["local:run_away"], &[]]), some(&["local:keep_gate", "local:flee", "local:flee"]), vec![]);
+    assert_eq!(goal_run(&pkg), held_run, "the gate is kept against the emergency until it is guarded, then the guard flees");
+
+    // The action. Urgent work in the watch's scope while the watch is under way; returns the cancellations asked of
+    // the executor, the activity just after the interruption, the deferrals, the activity once the watch ends, and
+    // the actions committed.
+    type ActionRun = (Vec<(String, String)>, (String, i64, Vec<String>), Vec<(String, String)>, (String, i64, Vec<String>), Vec<String>);
+    let action_run = |pkg: &AgentPackage| -> ActionRun {
+        let mut k = pkg.instantiate().unwrap();
+        tell(&mut k, "agent:g", "self", "duty", true.into(), 0);
+        k.step(1, 100).unwrap();
+        let post = taken(&mut k);
+        assert_eq!(post.iter().map(|(_, a)| a.as_str()).collect::<Vec<_>>(), ["local:take_post"]);
+        ended(&mut k, &post[0].0, animus::IntentStatus::Committed, 1);
+        tell(&mut k, "agent:g", "self", "post_taken", true.into(), 1);
+        k.step(2, 100).unwrap();
+        let watch = taken(&mut k);
+        assert_eq!(watch.iter().map(|(_, a)| a.as_str()).collect::<Vec<_>>(), ["local:stand_watch"]);
+        let watch = watch[0].0.clone();
+        assert_eq!(k.intents[&watch].status, animus::IntentStatus::Running, "the executor has it");
+        assert_eq!(watch_activity(&k), ("active".to_string(), 1, vec![watch.clone()]), "the post counts, the watch is under way");
+        let suspended = k.interrupt_for_urgent("agent:g", "post", "FIRE").unwrap();
+        assert_eq!(suspended.len(), 1);
+        let interrupted = watch_activity(&k);
+        let deferred = k.filter_events(Some("agent:g"), Some("interruption.deferred")).iter().map(|e| (e.correlation_id.clone(), e.reason_code.clone())).collect();
+        let cancels = k.take_cancellations();
+        // The executor answers: a watch asked to stop is stopped, one not asked runs to its end.
+        k.step(3, 100).unwrap();
+        assert!(taken(&mut k).is_empty(), "nothing else is sent while the activity is suspending or suspended");
+        let status = if cancels.is_empty() { animus::IntentStatus::Committed } else { animus::IntentStatus::Cancelled };
+        ended(&mut k, &watch, status, 3);
+        let done = k.intents.values().filter(|i| i.status == animus::IntentStatus::Committed).map(|i| i.action_type.clone()).collect();
+        (cancels, interrupted, deferred, watch_activity(&k), done)
+    };
+    let intent_of = |run: &ActionRun| run.1 .2.first().cloned().unwrap_or_default();
+    let ran_to_outcome = |watch: &str| -> ActionRun {
+        (
+            vec![],
+            ("suspending".to_string(), 1, vec![watch.to_string()]),
+            vec![(watch.to_string(), "UNINTERRUPTIBLE".to_string())],
+            ("suspended".to_string(), 2, vec![]),
+            vec!["local:take_post".to_string(), "local:stand_watch".to_string()],
+        )
+    };
+    let stopped = |watch: &str| -> ActionRun {
+        (
+            vec![(watch.to_string(), "SUSPENDED".to_string())],
+            ("suspending".to_string(), 1, vec![watch.to_string()]),
+            vec![],
+            ("suspended".to_string(), 1, vec![]),
+            vec!["local:take_post".to_string()],
+        )
+    };
+    let run = action_run(&pkg);
+    assert_eq!(run, ran_to_outcome(&intent_of(&run)), "no cancellation is asked; the watch runs to its outcome, which counts");
+
+    // Edited in the page: keeping the gate may be interrupted. The goal gives way at once; the action is as it was.
+    drive(&mut studio, vec![view(ACTORS), pick("goal", "local:keep_gate"), set("g.interruptible", "on")]);
+    let (pkg, _) = validate_and_export(&mut studio);
+    assert_eq!(flags(&pkg), (Some(Value::Bool(true)), Some(Value::Int(1)), false));
+    assert_eq!(goal_run(&pkg), dropped_run, "the emergency takes the guard off the gate at once");
+    let run = action_run(&pkg);
+    assert_eq!(run, ran_to_outcome(&intent_of(&run)), "the action's own policy still holds");
+
+    // And standing watch may be interrupted: its executor is asked to stop it, and it counts nothing.
+    drive(&mut studio, vec![view(ACTORS), pick("action", "local:stand_watch"), set("a.interruptible", "on")]);
+    let (pkg, _) = validate_and_export(&mut studio);
+    assert_eq!(flags(&pkg), (Some(Value::Bool(true)), Some(Value::Int(1)), true));
+    let run = action_run(&pkg);
+    assert_eq!(run, stopped(&intent_of(&run)), "the watch is asked to stop and is suspended with the post alone counted");
+    assert_eq!(goal_run(&pkg), dropped_run);
+
+    let saved = Project::load(&dir).unwrap().doc;
+    assert_eq!(find(&saved, "goals", "local:keep_gate").get("interruptible"), Some(&Value::Bool(true)));
+    assert_eq!(find(&saved, "actions", "local:stand_watch").get("interruptible"), Some(&Value::Bool(true)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A host's goal provider: it takes the last candidate it is offered, and keeps who asked and with what budget.
 struct LastChoice(std::rc::Rc<std::cell::RefCell<Vec<(String, u64)>>>);
 
