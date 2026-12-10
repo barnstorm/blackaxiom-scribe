@@ -900,3 +900,238 @@ fn save_and_reload_keep_unedited_fields_and_references() {
     assert_eq!(pkg.content.resource_defs["local:coin"].expiry_ticks, Some(12));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// SC-01.T1 and T2 for the parameter controls of the society forms that the fixture above does not fill (EDICT
+/// `schema` parameter kinds: `entity_type`, `map`, `attribute_map`, `relationship_kind`, `relationship`, `account`,
+/// `event_type`, `string_list`, `action_list`, `expression`, `reservation_list`, `belief_list`): each is set through
+/// the control the page renders for its kind, in a record or in a setup command, on the stock project. EDICT alone
+/// reaches the state they say, and the world then runs on them: the hold refuses the operation it names, the goal's
+/// condition completes it once the host's transfer makes it true, and the external task's reservation is held
+/// until the task expires and is then released.
+#[test]
+fn every_society_parameter_control_writes_what_edict_reads() {
+    let dir = temp_dir("society-controls");
+    let mut studio = StudioState::new(Project::create(&dir, "stock").unwrap());
+    let mut steps = vec![package(), set("pk.profile", "persistent_society"), view("Structure")];
+    steps.extend([add("Attributes"), set("id", "mood"), set("fm.type", "string"), set("fm.of", "individual")]);
+    steps.extend([add("Places"), set("fm.params.name", "Market")]);
+    // An individual: attribute_map, map, string_list.
+    steps.extend([
+        add("Individuals"),
+        set("fm.params.display_name", "Ada"),
+        set("fm.params.capabilities", "ordering"),
+        set("fm.params.attributes", r#"{"mood": "calm"}"#),
+        set("fm.params.dispositions", r#"{"bold": 3}"#),
+        set("fm.params.needs", r#"{"rest": 200}"#),
+        set("fm.params.tags", "trader, local"),
+    ]);
+    steps.extend([add("Fact definitions"), set("fm.params.predicate", "stocked")]);
+    steps.extend([add("Facts"), set("fm.params.subject", "store:north"), set("fm.params.predicate", "stocked"), set("fm.params.value", "true")]);
+    // A goal whose condition (an expression) is that the south store holds at least 20 widgets.
+    steps.extend([
+        add("Goals"),
+        set("fm.params.individual", "individual:1"),
+        set("fm.params.name", "south_full"),
+        set("fm.params.condition.k", "op"),
+        set("fm.params.condition.op", "ge"),
+        set("fm.params.condition.a0.k", "balance"),
+        set("fm.params.condition.a0.a.v", "account:store:south"),
+        set("fm.params.condition.a1.v", "20"),
+    ]);
+    // An external task that holds 2 of the north store's widgets while it is open (reservation_list rows).
+    steps.extend([
+        add("External tasks"),
+        set("fm.params.kind", "audit"),
+        set("fm.params.subject", "store:north"),
+        set("fm.params.expires_tick", "3"),
+        click("fm.params.reservations.add"),
+        set("fm.params.reservations.0.account", "account:store:north"),
+        set("fm.params.reservations.0.resource", "example:widget"),
+        set("fm.params.reservations.0.quantity", "2"),
+    ]);
+    steps.extend([add("Channels"), set("fm.params.senders", "individual:1"), set("fm.params.recipients", "individual:1, store:north")]);
+    // Setup commands, one per remaining kind.
+    steps.extend([
+        add("Setup commands"),
+        set("fm.command", "core:create_entity"),
+        set("fm.params.id", "store:east"),
+        set("fm.params.type", "example:store"),
+        set("fm.params.attrs", r#"{"region": "east", "reorder_point": 4}"#),
+    ]);
+    steps.extend([
+        add("Setup commands"),
+        set("fm.command", "core:relate"),
+        set("fm.params.id", "rel:acme_east"),
+        set("fm.params.kind", "example:supplies"),
+        set("fm.params.from", "supplier:acme"),
+        set("fm.params.to", "store:east"),
+    ]);
+    steps.extend([add("Setup commands"), set("fm.command", "core:unrelate"), set("fm.params.id", "rel:acme_south")]);
+    steps.extend([
+        add("Setup commands"),
+        set("fm.command", "core:transfer"),
+        set("fm.params.from", "account:supplier:acme"),
+        set("fm.params.to", "account:store:south"),
+        set("fm.params.resource", "example:widget"),
+        set("fm.params.quantity", "7"),
+    ]);
+    steps.extend([add("Setup commands"), set("fm.command", "core:emit"), set("fm.params.event_type", "example:restocked"), set("fm.params.subjects", "store:south")]);
+    steps.extend([
+        add("Setup commands"),
+        set("fm.command", "core:place_hold"),
+        set("fm.params.id", "hold:ada"),
+        set("fm.params.entity", "individual:1"),
+        set("fm.params.holder", "local:keeper"),
+        set("fm.params.refuses", "core:relocate_individual"),
+    ]);
+    // Two beliefs in one command (belief_list rows): one of a fact, one of a proposition.
+    steps.extend([
+        add("Setup commands"),
+        set("fm.command", "core:set_beliefs"),
+        set("fm.params.holder", "individual:1"),
+        click("fm.params.beliefs.add"),
+        set("fm.params.beliefs.0.fact", "fact:1"),
+        set("fm.params.beliefs.0.confidence", "800"),
+        click("fm.params.beliefs.add"),
+        set("fm.params.beliefs.1.fact", ""),
+        set("fm.params.beliefs.1.proposition", r#"{"subject": "store:south", "predicate": "stocked", "value": false}"#),
+        set("fm.params.beliefs.1.confidence", "300"),
+        set("fm.params.beliefs.1.source", "rumour"),
+    ]);
+    drive(&mut studio, steps);
+
+    let pkg = validate_and_export(&mut studio);
+    // An entry whose command writes a record goes to the package as that record (an entity, a relationship, a
+    // hold); the others stay setup commands, in document order.
+    assert_eq!(pkg.setup.iter().map(|i| i.action_type.as_str()).collect::<Vec<_>>(), ["core:unrelate", "core:transfer", "core:emit", "core:set_beliefs"]);
+    let initial = pkg.initial.to_value();
+    for (collection, id) in [("entities", "store:east"), ("relationships", "rel:acme_east"), ("holds", "hold:ada")] {
+        assert!(list(&initial, collection).iter().any(|r| r.get("id").and_then(Value::as_str) == Some(id)), "{collection} {id}: {}", json::encode(&initial));
+    }
+    let mut w = pkg.instantiate(false).unwrap();
+    let st = w.state();
+    let rec = |c: &str, id: &str| st.rec(c, id).cloned().unwrap_or_else(|| panic!("no {c} {id}"));
+    let parse = |t: &str| json::parse(t).unwrap();
+    // The individual's maps and lists.
+    let ada = rec("individuals", "individual:1");
+    assert_eq!(ada.get("attributes"), Some(&parse(r#"{"mood": "calm"}"#)));
+    assert_eq!(ada.get("dispositions"), Some(&parse(r#"{"bold": 3}"#)));
+    assert_eq!(ada.get("needs"), Some(&parse(r#"{"rest": 200}"#)));
+    assert_eq!(ada.get("tags"), Some(&parse(r#"["trader", "local"]"#)));
+    assert_eq!(ada.get("capabilities"), Some(&parse(r#"["ordering"]"#)));
+    // The entity of the project's own type, with its attributes; the new relationship and the removed one.
+    let east = &st.entities["store:east"];
+    assert_eq!((east.etype.as_str(), east.attrs.get("region"), east.attrs.get("reorder_point")), ("example:store", Some(&Value::from("east")), Some(&Value::Int(4))));
+    let rel = &st.relationships["rel:acme_east"];
+    assert_eq!((rel.kind.as_str(), rel.from.as_str(), rel.to.as_str()), ("example:supplies", "supplier:acme", "store:east"));
+    assert!(!st.relationships.contains_key("rel:acme_south"), "the unrelate setup command removed it");
+    assert!(st.relationships.contains_key("rel:acme_north"));
+    // The transfer between accounts, and the reservation the task holds.
+    assert_eq!(st.accounts["account:store:south"].balance("example:widget"), 10);
+    assert_eq!(st.accounts["account:supplier:acme"].balance("example:widget"), 93);
+    assert_eq!((st.accounts["account:store:north"].balance("example:widget"), st.accounts["account:store:north"].available("example:widget")), (12, 10));
+    assert_eq!(rec("external_tasks", "external_task:1").get("reservations"), Some(&parse(r#"[{"account": "account:store:north", "resource": "example:widget", "quantity": 2}]"#)));
+    // The event the setup emitted, with its subjects.
+    let restocked: Vec<Vec<String>> = w.events().iter().filter(|e| e.event_type == "example:restocked").map(|e| e.subject_ids.clone()).collect();
+    assert_eq!(restocked, [vec!["store:south".to_string()]]);
+    // The channel's lists, the hold, the goal's condition and the two beliefs.
+    let ch = rec("channels", "channel:1");
+    assert_eq!((ch.get("senders"), ch.get("recipients")), (Some(&parse(r#"["individual:1"]"#)), Some(&parse(r#"["individual:1", "store:north"]"#))));
+    let hold = rec("holds", "hold:ada");
+    assert_eq!((hold.get("entity"), hold.get("refuses"), hold.get("status")), (Some(&Value::from("individual:1")), Some(&parse(r#"["core:relocate_individual"]"#)), Some(&Value::from("active"))));
+    let goal = rec("goals", "goal:individual:1:south_full");
+    assert_eq!(goal.get("condition"), Some(&parse(r#"{"op": "ge", "args": [{"balance": {"account": "account:store:south", "resource": "example:widget"}}, 20]}"#)));
+    assert_eq!(goal.get("status"), Some(&Value::from("active")), "10 is fewer than 20");
+    assert_eq!(rec("beliefs", "belief:individual:1:fact:1").get("confidence"), Some(&Value::Int(800)));
+    let rumour = rec("beliefs", "belief:individual:1:store:south:stocked");
+    assert_eq!((rumour.get("value"), rumour.get("confidence")), (Some(&Value::Bool(false)), Some(&Value::Int(300))));
+
+    // The world runs on them. Tick 2: the hold refuses moving Ada, and the host tops the south store up to 20,
+    // which completes the goal.
+    let mut moved = host_command("host:move", "core:relocate_individual", json::parse(r#"{"individual": "individual:1", "place": "place:1"}"#).unwrap());
+    moved.actor_ref = Some("individual:1".into());
+    w.submit_command(&moved).unwrap();
+    w.submit_command(&host_command("host:top_up", "core:transfer", parse(r#"{"from": "account:supplier:acme", "to": "account:store:south", "resource": "example:widget", "quantity": 10}"#))).unwrap();
+    w.step().unwrap();
+    let refused = w.command_status("host:move").unwrap();
+    assert_eq!((refused.status, refused.code), (nexus::Status::Failed, Some(nexus::ErrorCode::PreconditionFailed)));
+    assert!(refused.message.contains("held by local:keeper") && refused.message.contains("[hold:ada]"), "the hold refuses it: {}", refused.message);
+    assert_eq!(w.state().rec("individuals", "individual:1").and_then(|r| r.get("place_id")).cloned(), Some(Value::Null));
+    assert_eq!(w.command_status("host:top_up").unwrap().status, nexus::Status::Completed);
+    assert_eq!(w.state().rec("goals", "goal:individual:1:south_full").and_then(|g| g.get("status")).cloned(), Some(Value::from("completed")), "its condition now holds");
+    // Tick 3: the task expires and its reservation is released.
+    w.step().unwrap();
+    assert_eq!(w.state().rec("external_tasks", "external_task:1").and_then(|t| t.get("status")).cloned(), Some(Value::from("expired")));
+    assert_eq!(w.state().accounts["account:store:north"].available("example:widget"), 12);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SC-01.T1 and T2 for the rest of a world action's form: its command chosen in the page, the parameters an
+/// intent supplies (`inputs`) read by its precondition, and all six score terms (EDICT 14.3: `goal_contribution +
+/// expected_benefit + preference - resource_cost - expected_risk - time_cost`). EDICT alone runs the export: an
+/// intent that names the action with a parameter its precondition accepts commits the action's event carrying that
+/// parameter, and one it does not accept is refused. Removing the input in the page leaves the precondition reading
+/// a field no intent supplies, which the studio reports at the precondition.
+#[test]
+fn a_world_action_reads_the_inputs_an_intent_supplies_and_every_score_term_counts() {
+    let dir = temp_dir("world-action-inputs");
+    let mut studio = StudioState::new(Project::create(&dir, "blank").unwrap());
+    let mut steps = vec![package(), set("pk.profile", "persistent_society"), view("Structure")];
+    steps.extend([add("Event types"), set("id", "local:audit")]);
+    steps.extend([add("Individuals"), set("fm.params.display_name", "Ada")]);
+    steps.extend([
+        view("Behaviour"),
+        add("World actions"),
+        set("id", "local:audit"),
+        set("fm.command", "core:emit"),
+        set("fm.inputs", "amount"),
+        click("fm.parameters.event_type.add"),
+        set("fm.parameters.event_type.v", "local:audit"),
+        // Only when the intent's amount is more than 2.
+        click("fm.precondition.add"),
+        set("fm.precondition.k", "op"),
+        set("fm.precondition.op", "gt"),
+        set("fm.precondition.a0.k", "event_field"),
+        set("fm.precondition.a0.f", "amount"),
+        set("fm.precondition.a1.v", "2"),
+        set("fm.goal_contribution", "7"),
+        set("fm.expected_benefit", "5"),
+        set("fm.preference", "2"),
+        set("fm.resource_cost", "3"),
+        set("fm.expected_risk", "4"),
+        set("fm.time_cost", "1"),
+    ]);
+    let state = drive(&mut studio, steps);
+    let near: Vec<_> = diagnostics(&state).into_iter().filter(|(_, p, _)| p.starts_with("world_actions/local:audit")).collect();
+    assert!(near.is_empty(), "the inputs are declared and the precondition reads one: {near:?}");
+
+    let pkg = validate_and_export(&mut studio);
+    let a = pkg.content.actions.iter().find(|a| a.id == "local:audit").expect("the action is packaged");
+    assert_eq!(
+        (a.command.as_str(), a.goal_contribution, a.expected_benefit, a.preference, a.resource_cost, a.expected_risk, a.time_cost, a.score()),
+        ("core:emit", 7, 5, 2, 3, 4, 1, 6)
+    );
+    let mut w = pkg.instantiate(false).unwrap();
+    let mut ok = host_command("host:audit:1", "local:audit", parse_v(r#"{"amount": 3}"#));
+    ok.actor_ref = Some("individual:1".into());
+    let mut low = host_command("host:audit:2", "local:audit", parse_v(r#"{"amount": 1}"#));
+    low.actor_ref = Some("individual:1".into());
+    w.submit_command(&ok).unwrap();
+    w.submit_command(&low).unwrap();
+    w.step().unwrap();
+    assert_eq!(w.command_status("host:audit:1").unwrap().status, nexus::Status::Completed);
+    let low_status = w.command_status("host:audit:2").unwrap();
+    assert_eq!((low_status.status, low_status.code), (nexus::Status::Failed, Some(nexus::ErrorCode::PreconditionFailed)));
+    let audits: Vec<Value> = w.events().iter().filter(|e| e.event_type == "local:audit").map(|e| e.payload.get("amount").cloned().unwrap_or(Value::Null)).collect();
+    assert_eq!(audits, [Value::Int(3)], "one event, carrying the intent's amount");
+
+    // An edit in the page: no inputs. The precondition now reads a field no intent supplies.
+    let state = drive(&mut studio, vec![view("Behaviour"), pick("world_action", "local:audit"), set("fm.inputs", "")]);
+    let near: Vec<_> = diagnostics(&state).into_iter().filter(|(_, p, _)| p.starts_with("world_actions/local:audit")).collect();
+    assert!(near.iter().any(|(s, p, m)| s == "warning" && p == "world_actions/local:audit/precondition" && m.contains("\"amount\"")), "{near:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn parse_v(t: &str) -> Value {
+    json::parse(t).unwrap()
+}
