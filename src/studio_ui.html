@@ -507,7 +507,7 @@ function select(sel) {
   if (["entity_type", "resource", "event_type", "relationship_kind"].includes(sel.kind)) UI.view = "structure";
   if (["rule", "step"].includes(sel.kind)) UI.view = "behaviour";
   if (["graph", "beat", "edge", "oblig"].includes(sel.kind)) UI.view = "narrative";
-  if (["need", "goal", "action", "archetype", "actor", "life_settings"].includes(sel.kind)) UI.view = "actors";
+  if (["need", "goal", "action", "archetype", "actor", "life_settings", "actor_settings"].includes(sel.kind)) UI.view = "actors";
   if (LIFE[sel.kind] && LIFE[sel.kind].view) UI.view = LIFE[sel.kind].view;
   if (sel.kind === "society_entry") UI.view = "structure";
   else if (formKind(sel.kind)) UI.view = formKind(sel.kind).view;
@@ -522,6 +522,10 @@ function goTo(path) {
   if (section === "project" || section === "package") return select({ kind: "package" });
   if (LIFE_SECTION[section]) return select({ kind: LIFE_SECTION[section], id });
   if (section === "fidelity" || section === "perception_presets") return select({ kind: "life_settings" });
+  if (section === "actor_settings") return select({ kind: "actor_settings", id: "actor_settings" });
+  // A definition with a form from the catalogue (a world action, a sensor rule, a decision profile...).
+  const formOf = S.forms && S.forms.kinds.find((k) => k.section === section);
+  if (formOf) return select({ kind: formOf.kind, id });
   if (section === "graphs") {
     UI.graph = id;
     const kind = { nodes: "beat", obligations: "oblig", edges: "edge" }[part];
@@ -964,7 +968,7 @@ function inspPackage() {
     h("h4", {}, "Modules"),
     h("p", { class: "muted" }, "Each module is authored in its own view and exported as its own package. A project needs only the ones it uses; turning one off hides its view and keeps its content."),
     [["world", "World (EDICT): types, resources, rules, initial state"], ["narrative", "Narrative (OMEN): progressions of beats and obligations"], ["actors", "Actors (ANIMUS): needs, goals, actions and the actors that use them"]].map(([m, text]) =>
-      h("label", { style: "display:block;margin-bottom:4px" }, h("input", { type: "checkbox", checked: uses(m), onchange: (e) => mutate((doc) => { doc.modules = Object.assign({ world: true, narrative: true, actors: uses("actors") }, doc.modules); doc.modules[m] = e.target.checked; }) }), " " + text)),
+      h("label", { style: "display:block;margin-bottom:4px" }, h("input", { "data-fk": "pk.mod." + m, type: "checkbox", checked: uses(m), onchange: (e) => mutate((doc) => { doc.modules = Object.assign({ world: true, narrative: true, actors: uses("actors") }, doc.modules); doc.modules[m] = e.target.checked; }) }), " " + text)),
     h("h4", {}, "Shared symbols"),
     h("p", { class: "muted" }, S.symbols.defined.length + " definitions are shared by every view. ", h("span", { class: "lnk", onclick: () => openDrawer("symbols") }, "See where each is used"), "."),
     generatePanel()];
@@ -2176,9 +2180,9 @@ function factsEditor(fk, facts, onChange, empty) {
       textIn(fk + "." + i + ".k", k, (nk) => { if (nk && nk !== k) put(entries.map((e, j) => (j === i ? [nk, e[1]] : e))); else render(); }, { class: "mono", list: "facts", title: "A fact, written subject.something" }),
       selectIn(fk + "." + i + ".v", v === true ? "true" : v === false ? "false" : "other", [["true", "is true"], ["false", "is false"], ["other", "equals…"]], (nv) => put(entries.map((e, j) => (j === i ? [k, nv === "other" ? "" : nv === "true"] : e))), { style: "width:92px" }),
       typeof v === "boolean" ? null : textIn(fk + "." + i + ".o", v, (nv) => put(entries.map((e, j) => (j === i ? [k, parseValue(nv)] : e))), { class: "mono", style: "max-width:80px" }),
-      h("button", { class: "ghost", title: "Remove", onclick: () => put(entries.filter((_, j) => j !== i)) }, "✕")))
+      h("button", { class: "ghost", title: "Remove", "data-fk": fk + "." + i + ".remove", onclick: () => put(entries.filter((_, j) => j !== i)) }, "✕")))
     : h("p", { class: "muted", style: "margin:0 0 6px" }, empty),
-    h("button", { onclick: () => { let n = 1, k = "thing.ready"; while (k in facts) k = "thing.ready" + (++n); put(entries.concat([[k, true]])); } }, "+ Fact")];
+    h("button", { "data-fk": fk + ".add", onclick: () => { let n = 1, k = "thing.ready"; while (k in facts) k = "thing.ready" + (++n); put(entries.concat([[k, true]])); } }, "+ Fact")];
 }
 function inspNeed(s) {
   const n = byId("needs", s.id); if (!n) return null;
@@ -2211,6 +2215,8 @@ function inspGoal(s) {
     h("div", { class: "two" }, term("urgency", "Urgency"), term("preference", "Preference")),
     h("div", { class: "two" }, term("obligation", "Obligation"), term("expected_benefit", "Expected benefit")),
     h("div", { class: "two" }, term("estimated_cost", "Estimated cost"), term("risk", "Risk")),
+    h("h4", {}, "Interruption, eligibility and weighted appeal"),
+    lifeFields("g", g, S.forms.actor_fields.goal, (key, v) => up((x) => lifeSet(x, key, v))),
     removeButton("Remove goal")];
 }
 function inspAction(s) {
@@ -2230,6 +2236,8 @@ function inspAction(s) {
       field("Takes (ticks)", intIn("a.dur", a.duration_ticks === undefined ? 1 : a.duration_ticks, (v) => up((x) => { x.duration_ticks = Math.max(0, v || 0); }), { min: 0 }))),
     field("Capabilities needed", textIn("a.caps", (a.capabilities || []).join(", "), (v) => up((x) => { x.capabilities = v.split(",").map((y) => y.trim()).filter(Boolean); })), "Comma-separated. Only actors whose archetype has all of them can plan this."),
     targetsEditor(a, up),
+    h("h4", {}, "Interruption, retry and reservations"),
+    lifeFields("a", a, S.forms.actor_fields.action, (key, v) => up((x) => lifeSet(x, key, v))),
     h("h4", {}, "When it is really carried out"),
     h("p", { class: "help" }, "The kernel only predicts. What actually happens is up to the host; this is what the studio's stand-in host does, and what is exported for a real host."),
     h("div", { class: "two" }, field("Eases this need", selectIn("a.sat", (a.satisfies || {}).need || "", [["", "none"]].concat(D("needs").map((n) => [n.id, label(n)])), (v) => up((x) => { if (v) x.satisfies = { need: v, amount: (x.satisfies || {}).amount || 300 }; else delete x.satisfies; }))),
@@ -2461,9 +2469,11 @@ function inspArchetype(s) {
     h("h4", {}, "Needs start at"),
     D("needs").length ? D("needs").map((n) => field(label(n), intIn("ar.n." + n.id, (t.needs || {})[n.id] || 0, (v) => up((x) => { x.needs = x.needs || {}; x.needs[n.id] = Math.max(0, Math.min(1000, v || 0)); }), { min: 0, max: 1000 }),
       "Grows " + (n.rate_per_tick || 0) + " per tick; pressing from " + (n.threshold || 0) + ".")) : h("p", { class: "muted" }, "No needs are defined yet."),
+    h("h4", {}, "Goals, actions and preferences"),
+    lifeFields("ar", t, S.forms.actor_fields.archetype, (key, v) => up((x) => lifeSet(x, key, v))),
     h("h4", {}, "Actors of this kind"),
     members.length ? members.map((a) => h("div", {}, h("span", { class: "lnk mono", onclick: () => select({ kind: "actor", id: a.id }) }, a.id), a.entity ? h("span", { class: "muted" }, "  · " + a.entity) : null)) : h("p", { class: "muted" }, "None yet."),
-    h("button", { style: "margin-top:6px", onclick: () => addActor(t.id) }, "+ Actor"),
+    h("button", { style: "margin-top:6px", "data-fk": "ar.addActor", onclick: () => addActor(t.id) }, "+ Actor"),
     h("div", {}, removeButton("Remove archetype and its actors"))];
 }
 function inspActor(s) {
@@ -2482,6 +2492,8 @@ function inspActor(s) {
       "Its world commands act as this instance: $account and $actor refer to it.") : null,
     h("h4", {}, "Believes at the start"),
     factsEditor("ac.knows", a.knows, (f) => up((x) => { x.knows = f; }), "Nothing. It cannot plan an action that requires a belief until it is told."),
+    h("h4", {}, "Where it starts, its own drives, groups and profile"),
+    lifeFields("ac", a, S.forms.actor_fields.actor, (key, v) => up((x) => lifeSet(x, key, v))),
     last ? [h("h4", {}, "In the last run"),
       h("p", { class: "muted" }, "Ended wanting: " + (last.goal ? label(byId("goals", last.goal)) || last.goal : "nothing") + ". " + Object.entries(last.needs).map(([n, v]) => (label(byId("needs", n)) || n) + " " + v).join(", ") + "."),
       did.map((d) => h("div", {}, h("span", { class: "mark " + (d.kind === "finished" ? "ok" : "err"), style: "display:inline-block" }, d.kind === "finished" ? "✓" : "✕"), " tick " + d.tick + " · ", h("span", { class: "lnk", onclick: () => select({ kind: "action", id: d.action }) }, label(byId("actions", d.action)) || d.action))),
@@ -2637,7 +2649,9 @@ const LIFE_OPTS = {
   graphs: () => D("graphs").map((g) => [g.id, label(g)]),
 };
 // One control for one field. Types: text, mono, int, bool, select, pick (a select that keeps an unknown value),
-// list (comma-separated), ints, value (true, false, a number or text), json, rows.
+// list (comma-separated), ints, value (true, false, a number or text), json, rows; and for the actors view: source
+// (where a sensor rule reads a part), recipients, group (an optional set of fields), checks (one box per option),
+// facts (subject.predicate = value), terms (weighted inputs) and intmap (name -> whole number).
 function lifeControl(fk, f, v, set, def) {
   const opts = f.options || (f.opts ? LIFE_OPTS[f.opts]() : []);
   switch (f.type) {
@@ -2653,6 +2667,13 @@ function lifeControl(fk, f, v, set, def) {
     case "expr": return exprControl(fk, f, v, set, def);
     case "params": return paramsControl(fk, f, v, set, def);
     case "effects": return effectsControl(fk, f, v || [], set, def);
+    case "source": return sourceControl(fk, v, set);
+    case "recipients": return recipientsControl(fk, v, set);
+    case "group": return groupControl(fk, f, v, set);
+    case "checks": return checksControl(fk, opts, v, set);
+    case "facts": return factsEditor(fk, v, (x) => set(Object.keys(x).length ? x : undefined), "None.");
+    case "terms": return termsControl(fk, v || [], set);
+    case "intmap": return intMapControl(fk, v, set);
     default: return textIn(fk, v, (x) => set(x), f.type === "mono" ? { class: "mono" } : {});
   }
 }
@@ -2663,7 +2684,7 @@ function lifeFields(fk, def, fields, change) {
     const head = f.group && f.group !== group ? h("h4", {}, f.group) : null;
     group = f.group || null;
     const ctl = lifeControl(fk + "." + f.key, f, lifeGet(def, f.key), (v) => change(f.key, v), def);
-    return [head, ["rows", "effects", "params"].includes(f.type) ? [h("h4", {}, f.label), f.help ? h("p", { class: "help" }, f.help) : null, ctl]
+    return [head, ["rows", "effects", "params", "group", "facts", "terms"].includes(f.type) ? [h("h4", {}, f.label), f.help ? h("p", { class: "help" }, f.help) : null, ctl]
       : field(f.type === "bool" ? "" : f.label, ctl, f.help)];
   });
 }
@@ -2674,6 +2695,62 @@ function lifeRows(fk, f, rows, set) {
       h("div", { class: "sh" }, h("span", {}, r.id || r.name || f.one + " " + (i + 1)), h("span", { style: "flex:1" }), h("button", { class: "ghost", title: "Remove", "data-fk": fk + "." + i + ".remove", onclick: () => set(rows.filter((_, j) => j !== i)) }, "✕")),
       lifeFields(fk + "." + i, r, f.cols, (key, v) => put(i, key, v)))),
     h("button", { "data-fk": fk + ".add", onclick: () => set(rows.concat([typeof f.make === "function" ? f.make(rows) : clone(f.make)])) }, "+ " + f.one)];
+}
+// Where a sensor rule reads one part of the observation it makes (ANIMUS's perception source): the event's subject,
+// a field of the event's payload, or a value written here.
+function sourceControl(fk, v, set) {
+  const k = v && typeof v === "object" ? ("payload" in v ? "payload" : "value" in v ? "value" : "event_subject") : "value";
+  const x = k === "payload" ? v.payload : k === "value" && v ? v.value : undefined;
+  return h("div", { class: "listrow" },
+    selectIn(fk + ".k", k, [["event_subject", "the event's subject"], ["payload", "the payload field"], ["value", "this value"]],
+      (nk) => set(nk === "event_subject" ? { event_subject: true } : nk === "payload" ? { payload: "" } : { value: true }), { style: "width:160px" }),
+    k === "event_subject" ? null : textIn(fk + ".v", k === "value" && typeof x !== "string" ? JSON.stringify(x) : x,
+      (nv) => set(k === "payload" ? { payload: nv } : { value: parseValue(nv) }), { class: "mono" }));
+}
+// Who perceives what a sensor rule makes: everyone the event may reach, or those a payload field names.
+function recipientsControl(fk, v, set) {
+  const named = v && typeof v === "object";
+  return h("div", { class: "listrow" },
+    selectIn(fk + ".k", named ? "payload" : "visible", [["visible", "everyone the event may reach"], ["payload", "those named in the payload field"]],
+      (nk) => set(nk === "payload" ? { payload: "witnesses" } : "visible"), { style: "width:230px" }),
+    named ? textIn(fk + ".p", v.payload, (nv) => set({ payload: nv }), { class: "mono" }) : null);
+}
+// A set of fields that is there or not (a decision profile's stage): "+" adds it with its defaults.
+function groupControl(fk, f, v, set) {
+  if (v === undefined || v === null) return h("button", { "data-fk": fk + ".add", onclick: () => set(clone(f.make)) }, "+ " + f.label);
+  return h("div", { class: "sect" }, lifeFields(fk, v, f.fields, (key, x) => { const c = clone(v); lifeSet(c, key, x); set(c); }),
+    h("button", { class: "ghost", "data-fk": fk + ".remove", onclick: () => set(undefined) }, "remove the " + f.label.toLowerCase()));
+}
+// One box per option; the value is the list of those ticked. A name that is not an option is kept and shown.
+function checksControl(fk, opts, v, set) {
+  const on = v || [], known = new Set(opts.map((o) => o[0]));
+  return h("div", {}, opts.length ? null : h("p", { class: "muted", style: "margin:0" }, "None defined yet."),
+    opts.map(([id, text]) => h("label", { style: "display:block;font-weight:400" }, h("input", { "data-fk": fk + "." + id, type: "checkbox", checked: on.includes(id),
+      onchange: (e) => { const l = on.filter((x) => x !== id); if (e.target.checked) l.push(id); set(l.length ? l : undefined); } }), " " + text)),
+    on.filter((x) => !known.has(x)).map((x) => h("div", { class: "muted mono" }, x + "  (not defined)")));
+}
+// Weighted inputs to a goal's appeal: each a need, a preference or a believed number, and its weight.
+function termsControl(fk, rows, set) {
+  const kinds = [["need", "need"], ["preference", "preference"], ["belief", "believed number"]];
+  const kindOf = (r) => (kinds.find(([k]) => k in r) || ["need"])[0];
+  const put = (i, r) => set(rows.map((x, j) => (j === i ? r : x)));
+  return [rows.map((r, i) => {
+      const k = kindOf(r);
+      return h("div", { class: "listrow" },
+        selectIn(fk + "." + i + ".k", k, kinds, (nk) => { const c = Object.assign({}, r); delete c[k]; c[nk] = r[k] || ""; put(i, c); }, { style: "width:140px" }),
+        textIn(fk + "." + i + ".name", r[k], (nv) => put(i, Object.assign({}, r, { [k]: nv })), { class: "mono", placeholder: k === "belief" ? "subject.predicate" : "name" }),
+        intIn(fk + "." + i + ".weight", r.weight === undefined ? 0 : r.weight, (n) => put(i, Object.assign({}, r, { weight: n || 0 })), { style: "max-width:90px", title: "Weight, per thousand" }),
+        h("button", { class: "ghost", title: "Remove", "data-fk": fk + "." + i + ".remove", onclick: () => { const l = rows.filter((_, j) => j !== i); set(l.length ? l : undefined); } }, "✕"));
+    }),
+    h("button", { "data-fk": fk + ".add", onclick: () => set(rows.concat([{ need: (D("needs")[0] || {}).id || "", weight: 1000 }])) }, "+ Term")];
+}
+// Names with a whole number each (an actor's own needs, its preferences): type a name to add it.
+function intMapControl(fk, v, set) {
+  const m = v || {}, put = (k, x) => { const c = Object.assign({}, m); if (x === undefined) delete c[k]; else c[k] = x; set(Object.keys(c).length ? c : undefined); };
+  return h("div", {}, Object.entries(m).map(([k, x]) => h("div", { class: "listrow" }, h("span", { class: "mono", style: "flex:1" }, k),
+      intIn(fk + "." + k, x, (n) => put(k, n === null ? 0 : n), { style: "max-width:110px" }),
+      h("button", { class: "ghost", title: "Remove", "data-fk": fk + "." + k + ".remove", onclick: () => put(k, undefined) }, "✕"))),
+    h("div", { class: "listrow" }, textIn(fk + ".new", "", (k) => { if (k && !(k in m)) put(k, 0); }, { class: "mono", placeholder: "add a name" })));
 }
 const LIFE = {
   offer: { section: "offers", view: "structure", color: "resource", title: "Work on offer", base: "offer:work",
@@ -2809,6 +2886,19 @@ Object.assign(LIFE_OPTS, {
   resultTypes: () => formIds("result_types"),
   actionCommands: () => allCommands().map((c) => [c.command, c.command.replace("core:", "") + " — " + c.summary]),
 });
+// What the actors view's forms pick from (scribe::forms, actor kinds and actor_fields).
+Object.assign(LIFE_OPTS, {
+  goals: () => D("goals").map((g) => [g.id, label(g)]),
+  activities: () => [["", "choose…"]].concat(D("activities").map((a) => [a.id, label(a)])),
+  archetypeOrNone: () => [["", "none"]].concat(LIFE_OPTS.archetypes()),
+  archetypeOrAny: () => [["", "any"]].concat(LIFE_OPTS.archetypes()),
+  actorOrNone: () => [["", "none"]].concat(D("actors").map((a) => [a.id, a.id])),
+  actorOrAny: () => [["", "any"]].concat(D("actors").map((a) => [a.id, a.id])),
+  fidelityOrAny: () => [["", "any"]].concat(LIFE_OPTS.profiles()),
+  providers: () => [["reference", "reference: the kernel's own"]],
+  // An archetype that names goals or actions is a profile another actor can use.
+  actorProfiles: () => [["", "its archetype's"]].concat(D("archetypes").filter((a) => (a.goals || []).length || (a.actions || []).length).map((a) => [a.id, label(a)])),
+});
 // A symbol section may hold bare names ("each") as well as definitions; both are listed by name.
 const formIds = (section) => D(section).map((x) => (typeof x === "string" ? [x, x] : [x.id, label(x)]));
 const formDef = (section, id) => { const x = D(section).find((d) => (typeof d === "string" ? d : d.id) === id); return typeof x === "string" ? { id: x } : x; };
@@ -2927,11 +3017,11 @@ function inspSociety(s) {
 }
 // The world view's library groups for these forms.
 function formGroups(v, g) {
-  if (!S.forms || !uses("world")) return;
+  if (!S.forms) return;
   const items = (k) => D(k.section).map((x) => { const id = typeof x === "string" ? x : x.id;
     return libItem({ kind: k.kind, id }, k.color, typeof x === "string" ? x : label(x), null, { badge: badge(k.section + "/" + id) }); });
-  for (const k of S.forms.kinds.filter((k) => k.view === v)) g("form." + k.kind, k.plural, items(k), () => addForm(k.kind), k.empty);
-  if (v !== "structure") return;
+  for (const k of S.forms.kinds.filter((k) => k.view === v && uses(k.module || "world"))) g("form." + k.kind, k.plural, items(k), () => addForm(k.kind), k.empty);
+  if (v !== "structure" || !uses("world")) return;
   const soc = S.forms.society, grouped = new Set(soc.groups.map((x) => x.command));
   const entry = (e) => libItem({ kind: "society_entry", id: e.id }, "inject", e.label || (e.params && (e.params.name || e.params.display_name || e.params.title || e.params.id || e.params.predicate)) || e.id, e.command.replace("core:", ""), { badge: badge("society/" + e.id) });
   for (const grp of soc.groups) g("soc." + grp.collection, grp.title, D("society").filter((e) => e.command === grp.command).map(entry), () => addSociety(grp.command), "None at the start.");
@@ -3114,7 +3204,14 @@ function inspLifeSettings() {
         { key: "min_demand", label: "When demand is at least", type: "int", min: 0 }, { key: "min_significance", label: "and its goal's class is at least", type: "int" },
         { key: "archetypes", label: "Only these archetypes", type: "list", help: "Comma-separated identifiers. Empty: every archetype." }] }], (key, v) => upF((x) => lifeSet(x, key, v)))];
 }
-const LIFE_VIEWS = Object.assign({ life_settings: inspLifeSettings }, Object.fromEntries(Object.keys(LIFE).map((k) => [k, inspLife])));
+// The kernel settings the actor package carries (ANIMUS 9.2, 10.2, 20), from the catalogue.
+function inspActorSettings() {
+  const st = S.doc.actor_settings || {};
+  return [h("h3", {}, "Deciding"), h("p", { class: "sub" }, "How readily every actor changes its mind, how long it leaves a failed action alone, and how far its planner may search. Each is exported with the actor package; empty keeps the kernel's own."),
+    diagList("actor_settings"),
+    lifeFields("ks", st, S.forms.actor_settings, (key, v) => mutate((doc) => { doc.actor_settings = doc.actor_settings || {}; lifeSet(doc.actor_settings, key, v); if (!Object.keys(doc.actor_settings).length) delete doc.actor_settings; }))];
+}
+const LIFE_VIEWS = Object.assign({ life_settings: inspLifeSettings, actor_settings: inspActorSettings }, Object.fromEntries(Object.keys(LIFE).map((k) => [k, inspLife])));
 function lifeGroups(v, g) {
   const items = (kind) => { const d = LIFE[kind]; return D(d.section).map((x) => libItem({ kind, id: x.id }, d.color, label(x), d.brief ? d.brief(x) : null, { badge: badge(d.section + "/" + x.id) })); };
   const group = (kind, title, empty) => g("life." + kind, title, items(kind), () => addLife(kind), empty);
@@ -3124,7 +3221,8 @@ function lifeGroups(v, g) {
   } else if (v === "behaviour") {
     group("report", "Reports", "How events read as news.");
   } else if (v === "actors") {
-    g("life.settings", "Life", [libItem({ kind: "life_settings" }, "wire", "Perception and detail", (S.doc.fidelity && (S.doc.fidelity.rules || []).length ? S.doc.fidelity.rules.length + (S.doc.fidelity.rules.length === 1 ? " rule" : " rules") : ""), { badge: badge("fidelity") })], null, "");
+    g("life.settings", "Life", [libItem({ kind: "life_settings" }, "wire", "Perception and detail", (S.doc.fidelity && (S.doc.fidelity.rules || []).length ? S.doc.fidelity.rules.length + (S.doc.fidelity.rules.length === 1 ? " rule" : " rules") : ""), { badge: badge("fidelity") }),
+      libItem({ kind: "actor_settings", id: "actor_settings" }, "wire", "Deciding", Object.keys(S.doc.actor_settings || {}).length ? "set" : "", { badge: badge("actor_settings") })], null, "");
     group("belief_decay", "Fading beliefs", "How fast each kind of belief is forgotten.");
     group("collective", "Collectives", "Groups that hand work to their members.");
     group("promotion", "Promotions", "Bystanders who become actors.");

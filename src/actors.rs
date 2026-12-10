@@ -105,7 +105,8 @@ fn package_value(doc: &Value) -> Value {
                 ("cost", int(a, "cost", 1)),
                 ("duration_ticks", int(a, "duration_ticks", 1)),
                 ("required_capabilities", strings(a, "capabilities")),
-                ("required_reservations", Value::List(vec![])),
+                // What the action holds while it is under way, acquired as one bundle (spec 10.1, 11.3).
+                ("required_reservations", strings(a, "reservations")),
                 ("interruptible", a.get("interruptible").cloned().unwrap_or(Value::Bool(true))),
                 // What the action is aimed at, chosen from what the actor believes (spec 10.2).
                 (
@@ -213,6 +214,33 @@ fn package_value(doc: &Value) -> Value {
                 m.insert(section.into(), Value::List(plain(section)));
             }
         }
+        // Who decides each stage for whom, and with what budget (addendum A6.1, A9). A stage left as an empty map is
+        // a stage not set: the kernel's own decides it.
+        if !list(doc, "decision_profiles").is_empty() {
+            let profiles = plain("decision_profiles")
+                .into_iter()
+                .map(|p| match p {
+                    Value::Map(mut m) => {
+                        for stage in ["goal", "plan"] {
+                            if matches!(m.get(stage), Some(Value::Map(s)) if s.is_empty()) {
+                                m.remove(stage);
+                            }
+                        }
+                        Value::Map(m)
+                    }
+                    other => other,
+                })
+                .collect();
+            m.insert("decision_profiles".into(), Value::List(profiles));
+        }
+        // The kernel settings the package carries (spec 9.2, 10.2, 20), written only when the project sets them.
+        if let Some(Value::Map(settings)) = doc.get("actor_settings") {
+            for key in ACTOR_SETTINGS {
+                if let Some(x) = settings.get(key).filter(|x| **x != Value::Null) {
+                    m.insert(key.into(), x.clone());
+                }
+            }
+        }
         if let Some(Value::Map(f)) = doc.get("fidelity") {
             if !list(doc.get("fidelity").unwrap_or(&Value::Null), "rules").is_empty() || f.get("profiles").and_then(Value::as_map).map_or(false, |p| !p.is_empty()) {
                 let mut policy = f.clone();
@@ -224,15 +252,50 @@ fn package_value(doc: &Value) -> Value {
     pkg
 }
 
-/// Where a runtime issue belongs in the project document.
-fn doc_path(runtime_path: &str) -> String {
-    runtime_path
-        .replacen("agents/", "actors/", 1)
-        .replace("/desired_state", "/wants")
-        .replace("/need_trigger", "/need")
-        .replace("/preconditions", "/requires")
-        .replace("/predicted_effects", "/produces")
-        .replace("/required_capabilities", "/capabilities")
+/// The kernel settings an actor package carries, as the project's `actor_settings` names them.
+pub const ACTOR_SETTINGS: [&str; 3] = ["goal_hysteresis", "failure_cooldown_ticks", "max_planning_expansions"];
+
+/// Where a runtime issue belongs in the project document. A package section is the document's section of the same
+/// definitions (`agents` are `actors`, `perception_rules` are `perception`, a profile is its archetype, an override
+/// is its actor's `profile`); a package key is the document's key for it; and an entry the loader names by its place
+/// (`goals/2`) is named by its identifier, so the author is taken to the definition.
+fn doc_path(doc: &Value, runtime_path: &str) -> String {
+    let mut parts: Vec<String> = runtime_path.split('/').map(str::to_string).collect();
+    let section = match parts[0].as_str() {
+        "agents" => "actors",
+        "perception_rules" => "perception",
+        "profiles" => "archetypes",
+        "need_rules" => "needs",
+        other => other,
+    }
+    .to_string();
+    if parts[0] == "profile_overrides" && parts.len() > 1 {
+        return format!("actors/{}/profile", parts[1]);
+    }
+    parts[0] = section.clone();
+    if let Some(i) = parts.get(1).and_then(|p| p.parse::<usize>().ok()) {
+        if let Some(def) = list(doc, &section).get(i) {
+            parts[1] = text(def, "id").to_string();
+        }
+    }
+    let key = |k: &str| -> String { match k {
+        "desired_state" => "wants",
+        "need_trigger" => "need",
+        "preconditions" => "requires",
+        "predicted_effects" => "produces",
+        "eligibility" => "only_if",
+        "terms" => "weights",
+        "memberships" => "groups",
+        "required_reservations" => "reservations",
+        // An action's or an activity's capabilities are what the document calls them on an action.
+        "required_capabilities" if section == "actions" => "capabilities",
+        other => other,
+    }
+    .to_string() };
+    for p in parts.iter_mut().skip(2) {
+        *p = key(p);
+    }
+    parts.join("/")
 }
 
 pub fn compile(doc: &Value) -> ActorsCompiled {
@@ -301,6 +364,87 @@ pub fn compile(doc: &Value) -> ActorsCompiled {
             }
         }
     }
+    // What ANIMUS's loader would drop or clamp without a word: a whole number where it reads one, a fact written
+    // subject.predicate where it reads one, a non-negative retry. The engine judges the rest (`validate`, below).
+    let whole = |v: &Value| v.as_int().is_some();
+    for g in list(doc, "goals") {
+        let path = format!("goals/{}", text(g, "id"));
+        for fact in map_of(g, "only_if").as_map().into_iter().flatten().map(|(k, _)| k) {
+            if split_fact(fact).is_none() {
+                push(Severity::Error, "editor", format!("{path}/only_if"), format!("fact {fact:?} must look like subject.predicate"));
+            }
+        }
+        for w in list(g, "weights") {
+            if let Some(n) = w.get("need").and_then(Value::as_str).filter(|n| !defined("needs", n)) {
+                push(Severity::Warning, "editor", format!("{path}/weights"), format!("need {n:?} is not defined, so the term adds nothing"));
+            }
+            if let Some(b) = w.get("belief").and_then(Value::as_str).filter(|b| split_fact(b).is_none()) {
+                push(Severity::Error, "editor", format!("{path}/weights"), format!("belief {b:?} must look like subject.predicate"));
+            }
+            if w.get("weight").is_some_and(|x| !whole(x)) {
+                push(Severity::Error, "editor", format!("{path}/weights"), "a weight is a whole number".into());
+            }
+        }
+    }
+    for a in list(doc, "actions") {
+        if let Some(r) = a.get("retry_after") {
+            if r.as_int().map_or(true, |t| t < 0) {
+                push(Severity::Error, "editor", format!("actions/{}/retry_after", text(a, "id")), "the retry is a whole number of ticks, 0 or more".into());
+            }
+        }
+    }
+    let int_map_check = |push: &mut dyn FnMut(Severity, &'static str, String, String), def: &Value, key: &str, path: &str| {
+        for (name, x) in map_of(def, key).as_map().into_iter().flatten() {
+            if !whole(x) {
+                push(Severity::Error, "editor", format!("{path}/{key}"), format!("{name} must be a whole number"));
+            }
+        }
+    };
+    for t in list(doc, "archetypes") {
+        let path = format!("archetypes/{}", text(t, "id"));
+        int_map_check(&mut push, t, "needs", &path);
+        int_map_check(&mut push, t, "preferences", &path);
+    }
+    let policies_named = list(doc, "actors").iter().any(|a| !list(a, "sees").is_empty());
+    let vocab = if policies_named { Some(crate::symbols::full_vocabulary(doc).0) } else { None };
+    for actor in list(doc, "actors") {
+        let path = format!("actors/{}", text(actor, "id"));
+        int_map_check(&mut push, actor, "needs", &path);
+        int_map_check(&mut push, actor, "preferences", &path);
+        for need in map_of(actor, "needs").as_map().into_iter().flatten().map(|(k, _)| k) {
+            if !defined("needs", need) {
+                push(Severity::Warning, "editor", format!("{path}/needs"), format!("starting level for {need:?}, which is not a defined need"));
+            }
+        }
+        let place = text(actor, "location");
+        let places = list(doc, "society").iter().any(|e| text(e, "command") == "core:create_place" && e.get("params").map_or(false, |p| text(p, "id") == place));
+        if !place.is_empty() && uses(doc, "world") && !places && !defined("entities", place) {
+            push(Severity::Warning, "editor", format!("{path}/location"), format!("{place:?} is not a place the world's society creates"));
+        }
+        // A visibility policy is a shared name (NEXUS 8, 15): declared in Shared symbols or one of NEXUS's own.
+        for p in list(actor, "sees").iter().filter_map(Value::as_str) {
+            if !vocab.as_ref().is_some_and(|v| v.contains(nexus::SymbolKind::ObserverPolicy, p)) {
+                push(Severity::Warning, "editor", format!("{path}/sees"), format!("{p:?} is not a declared observer policy"));
+            }
+        }
+    }
+    for p in list(doc, "perception") {
+        let ty = text(p, "event_type");
+        if !ty.is_empty() && uses(doc, "world") && !defined("event_types", ty) && edict::schema::event(ty).is_none() {
+            push(Severity::Warning, "editor", format!("perception/{}", text(p, "id")), format!("event type {ty:?} is not declared, so only a host can publish it"));
+        }
+    }
+    if let Some(settings) = doc.get("actor_settings") {
+        for key in ACTOR_SETTINGS {
+            let least = if key == "max_planning_expansions" { 1 } else { 0 };
+            if let Some(x) = settings.get(key).filter(|x| **x != Value::Null) {
+                if x.as_int().map_or(true, |n| n < least) {
+                    push(Severity::Error, "editor", format!("actor_settings/{key}"), format!("must be a whole number, {least} or more"));
+                }
+            }
+        }
+    }
+
     // Rules for who becomes an actor during a run: one definition, the host's (blackaxiom_host::PromotionRule, the
     // data the session answers its promotion question from); SCRIBE validates the references: the roster must have
     // the archetype, the world the event type and the actor engine the needs.
@@ -362,13 +506,13 @@ pub fn compile(doc: &Value) -> ActorsCompiled {
     let package = match AgentPackage::from_value(&package_value(doc)) {
         Ok(p) => {
             for issue in p.validate() {
-                push(if issue.error { Severity::Error } else { Severity::Warning }, "runtime", doc_path(&issue.path), issue.message);
+                push(if issue.error { Severity::Error } else { Severity::Warning }, "runtime", doc_path(doc, &issue.path), issue.message);
             }
             Some(p)
         }
         // A load error names its place when the loader could (`details.path`, `inference_rules/0`): the author is taken there.
         Err(e) => {
-            let path = e.details.get("path").and_then(Value::as_str).map(doc_path).unwrap_or_else(|| "actors".into());
+            let path = e.details.get("path").and_then(Value::as_str).map(|p| doc_path(doc, p)).unwrap_or_else(|| "actors".into());
             push(Severity::Error, "runtime", path, e.message);
             None
         }

@@ -18,6 +18,13 @@
 //!   (`edict::INITIAL_COLLECTIONS`) is grouped under that collection; the rest are setup commands.
 //! - `resource_fields`: the fields of a resource definition (EDICT 12.1) the resource inspector adds to its own.
 //! - `settings`: project-wide world settings (the intent order of EDICT 15.3).
+//! - The actors view (BA-CAR-001 SC-01 batch 2; guidance 4.2): `kinds` with `module: "actors"` for the ANIMUS
+//!   definitions with no inspector of their own (sensor rules, inference rules, activities, routines, decision
+//!   profiles: ANIMUS spec 8, addendum A4.1, A4.4, A6.1); `actor_fields`, the fields the goal, action, actor and
+//!   archetype inspectors add (a goal's interruption, eligibility and weighted terms; an action's interruption, retry
+//!   and reservations; an actor's location, own needs and preferences, groups, profile and visibility policies; an
+//!   archetype's goals, actions and preferences, which make it a profile); and `actor_settings`, the kernel settings
+//!   the actor package carries. ANIMUS's own loader and `AgentPackage::validate` judge what they write.
 //!
 //! Every form edits a copy of the definition and writes back only the field it changed, so a field the form does
 //! not show is kept as it was (SC-01.T3).
@@ -457,15 +464,271 @@ fn engine_entity_types() -> Value {
     )
 }
 
-/// The catalogue the studio page renders the world view's forms from (`GET /api/state`: `forms`).
+// ------------------------------------------------------------------------------------------------ actors (ANIMUS)
+
+/// A kind of the actors view: the same form as a world kind, shown when the project uses the actors module.
+#[allow(clippy::too_many_arguments)]
+fn actor_kind(kind_id: &str, section: &str, title: &str, plural: &str, sub: &str, base: &str, color: &str, make: Value, fields: Vec<Value>) -> Value {
+    let mut k = kind(kind_id, section, "actors", title, plural, sub, base, color, true, make, fields);
+    if let Value::Map(m) = &mut k {
+        m.insert("module".into(), s("actors"));
+    }
+    k
+}
+
+/// Where a sensor rule reads a part of the observation it makes (ANIMUS `PerceptionSource`): the event's subject, a
+/// field of its payload, or a value written here.
+fn source(key: &str, label: &str, help: &str) -> Value {
+    done(field(key, label, "source", help))
+}
+
+/// A sensor rule (ANIMUS spec 8; `animus::content::perception_from_value` reads these keys).
+fn perception() -> Value {
+    actor_kind(
+        "perception_rule",
+        "perception",
+        "Sensor rule",
+        "Sensor rules",
+        "How a world event becomes a belief. When an event of the type reaches an actor who may see it, the actor comes to believe that the subject has the predicate with the value, at the confidence given. The event's visibility always bounds who perceives it.",
+        "perception:sensor",
+        "event",
+        Value::map([
+            ("label", s("New sensor rule")),
+            ("event_type", s("")),
+            ("subject", Value::map([("event_subject", true.into())])),
+            ("predicate", Value::map([("value", s("seen"))])),
+            ("value", Value::map([("value", true.into())])),
+            ("recipients", s("visible")),
+        ]),
+        vec![
+            done(with(field("event_type", "For events of type", "pick", "A world event type, or one a host publishes."), vec![("opts", s("events"))])),
+            source("subject", "The belief is about", "The event's subject, a field of its payload (dots reach into it), or a name written here."),
+            source("predicate", "That it has", "Usually a name written here; a payload field can name it instead."),
+            source("value", "With the value", "A value written here, or a field of the payload."),
+            done(with(field("confidence", "Confidence", "int", "0 to 1000."), vec![("min", 0.into()), ("def", 1000.into())])),
+            done(field("confidence_from", "Or confidence from the payload field", "mono", "Empty: the confidence above.")),
+            done(field("recipients", "Who perceives it", "recipients", "Everyone the event may reach, or only those its payload names (still bounded by what each may see).")),
+            done(with(field("expires_after", "Forgotten after (ticks)", "int", "Empty: the belief does not expire."), vec![("min", 0.into()), ("blank", true.into())])),
+            done(field("evidence_fields", "Kept as evidence", "list", "Comma-separated payload fields recorded with the belief.")),
+        ],
+    )
+}
+
+/// An inference rule (ANIMUS spec 8: "An inference rule must declare its input predicates, output predicate, and
+/// confidence calculation"; `animus::InferenceRule::from_value`).
+fn inference_rule() -> Value {
+    let fact_cols = |what: &str| {
+        Value::List(vec![
+            done(field("subject", "Subject", "mono", &format!("What the {what} is about."))),
+            done(field("predicate", "Predicate", "mono", "")),
+            done(field("value", "Value", "value", "true, false, a number or text.")),
+        ])
+    };
+    actor_kind(
+        "inference_rule",
+        "inference_rules",
+        "Inference rule",
+        "Inference rules",
+        "What an actor concludes from what it believes. When it believes every premise, it comes to believe the conclusion, with the weakest premise's confidence times the factor. A rule never raises its own conclusion's confidence again without new evidence.",
+        "inference:rule",
+        "rule",
+        Value::map([
+            ("label", s("New inference rule")),
+            ("premises", Value::List(vec![])),
+            ("output", Value::map([("subject", s("self")), ("predicate", s("concluded")), ("value", true.into())])),
+            ("confidence_factor", 1000.into()),
+        ]),
+        vec![
+            done(with(
+                field("premises", "When it believes", "rows", "Each premise is a fact the actor must believe with exactly this value."),
+                vec![("one", s("premise")), ("make", Value::map([("subject", s("")), ("predicate", s("")), ("value", true.into())])), ("cols", fact_cols("premise"))],
+            )),
+            done(field("output.subject", "It concludes that", "mono", "The subject of the conclusion.")),
+            done(field("output.predicate", "has", "mono", "")),
+            done(field("output.value", "equal to", "value", "true, false, a number or text.")),
+            done(with(field("confidence_factor", "Confidence factor", "int", "Per thousand of the weakest premise's confidence."), vec![("min", 0.into()), ("def", 1000.into())])),
+        ],
+    )
+}
+
+/// A persistent activity (addendum A4.1; `animus::content::ActivityDefinition`).
+fn activity() -> Value {
+    actor_kind(
+        "activity",
+        "activities",
+        "Activity",
+        "Activities",
+        "A course of behaviour an actor carries on over many ticks: who may carry it out, what it needs, which goals it serves and how much confirmed progress completes it. It commits nothing itself; the outcomes of its actions count toward it.",
+        "activity:work",
+        "resource",
+        Value::map([("label", s("New activity")), ("progress_units", 1.into())]),
+        vec![
+            done(with(field("version", "Version", "int", "Empty: 1."), vec![("min", 1.into()), ("blank", true.into())])),
+            done(with(field("subject_archetypes", "Carried out by archetypes", "checks", "None ticked: any archetype."), vec![("opts", s("archetypes"))])),
+            done(field("required_capabilities", "They need (capabilities)", "list", "Comma-separated shared capability names.")),
+            done(with(field("goals", "Serves goals", "checks", "An instance of it cites them."), vec![("opts", s("goals"))])),
+            done(with(field("progress_units", "Complete after (confirmed units)", "int", ""), vec![("min", 1.into()), ("def", 1.into())])),
+            done(field("conflict_scope", "Conflict scope", "mono", "Urgent work interrupts activities in the same scope. Empty: default.")),
+            done(with(field("interruptible", "", "bool", "An uninterruptible activity refuses to be suspended for urgent work."), vec![("def", true.into()), ("text", s("Can be interrupted"))])),
+        ],
+    )
+}
+
+/// A routine (addendum A4.4; `animus::content::RoutineSpec`).
+fn routine() -> Value {
+    actor_kind(
+        "routine",
+        "routines",
+        "Routine",
+        "Routines",
+        "An activity that recurs: for every actor of one archetype, or for one actor, every so many ticks. Each occurrence has a stable key, so none is created twice, even across a save and a load.",
+        "routine:rounds",
+        "inject",
+        Value::map([("label", s("New routine")), ("interval_ticks", 1.into())]),
+        vec![
+            done(with(field("archetype", "For every actor of archetype", "select", "Name an archetype or an actor, not both."), vec![("opts", s("archetypeOrNone"))])),
+            done(with(field("actor", "Or for the actor", "select", ""), vec![("opts", s("actorOrNone"))])),
+            done(with(field("activity", "Repeats the activity", "select", ""), vec![("opts", s("activities"))])),
+            done(with(field("interval_ticks", "Every (ticks)", "int", ""), vec![("min", 1.into()), ("def", 1.into())])),
+            done(with(field("first_tick", "First due at tick", "int", "Empty: the first tick."), vec![("min", 0.into()), ("blank", true.into())])),
+            done(with(field("required_units", "An occurrence completes after (units)", "int", "Empty: the activity's own."), vec![("min", 1.into()), ("blank", true.into())])),
+            done(with(field("max_overlap", "Occurrences open at once", "int", "Empty: one."), vec![("min", 0.into()), ("blank", true.into())])),
+            done(field("conflict_scope", "Conflict scope", "mono", "Empty: the activity's own.")),
+        ],
+    )
+}
+
+/// One stage of a decision profile: the provider that decides it, its work budget, and the provider version it is
+/// approved for (`animus::content::StageSetting`).
+fn stage(key: &str, label: &str, budget: i64, what: &str) -> Value {
+    done(with(
+        field(key, label, "group", &format!("Without it the kernel's own {what} decides, with its own budget.")),
+        vec![
+            ("make", Value::map([("provider", s(animus::decision::REFERENCE_PROVIDER)), ("budget", budget.into())])),
+            (
+                "fields",
+                Value::List(vec![
+                    done(with(field("provider", "Provider", "pick", "reference is the kernel's own; any other name is a host's, registered with the kernel under that name."), vec![("opts", s("providers"))])),
+                    done(with(field("budget", "Work budget", "int", &format!("At least 1: {what}.")), vec![("min", 1.into()), ("def", budget.into())])),
+                    done(field("version", "Approved provider version", "mono", "Empty: any version. Named, a provider of another version does not decide.")),
+                ]),
+            ),
+        ],
+    ))
+}
+
+/// A decision profile (addendum A6.1, A9; `animus::content::DecisionProfile`).
+fn decision_profile() -> Value {
+    actor_kind(
+        "decision_profile",
+        "decision_profiles",
+        "Decision profile",
+        "Decision profiles",
+        "Who decides for an actor, and how much work each decision may take. It binds by archetype, actor, group and detail profile; every binding it sets must match, and the most specific profile wins (an actor outranks a group or a detail profile, which outrank an archetype). Two that match one actor alike are refused.",
+        "decision:profile",
+        "type",
+        Value::map([("label", s("New decision profile"))]),
+        vec![
+            done(with(field("version", "Version", "int", "Empty: 1. Saved with the actor's decisions."), vec![("min", 1.into()), ("blank", true.into())])),
+            done(with(field("archetype", "For archetype", "select", ""), vec![("opts", s("archetypeOrAny"))])),
+            done(with(field("agent", "For the actor", "select", ""), vec![("opts", s("actorOrAny"))])),
+            done(with(field("group", "For members of group", "pick", "Empty: any."), vec![("opts", s("groups"))])),
+            done(with(field("fidelity", "At detail profile", "select", ""), vec![("opts", s("fidelityOrAny"))])),
+            stage("goal", "Goal stage", 100, "goal selection considers at most this many candidates"),
+            stage("plan", "Plan stage", 2000, "the planner expands at most this many nodes"),
+        ],
+    )
+}
+
+/// The fields the actors view's own inspectors add for what ANIMUS reads and they did not show. Each key is the
+/// project document's; `actors::compile` writes it to the package key named beside it.
+fn actor_fields() -> Value {
+    Value::map([
+        (
+            "goal",
+            Value::List(vec![
+                // `interruptible`
+                done(with(field("interruptible", "", "bool", "The goal's interruption policy (ANIMUS 9.2)."), vec![("def", true.into()), ("text", s("Can be interrupted"))])),
+                // `eligibility`
+                done(field("only_if", "Pursued only while it believes", "facts", "Every fact must be believed with exactly this value. Unknown is not enough.")),
+                // `terms`
+                done(field("weights", "Weighted appeal", "terms", "Each term adds weight × input / 1000 to the goal's utility: a need's level, a preference, or a believed number.")),
+            ]),
+        ),
+        (
+            "action",
+            Value::List(vec![
+                // `interruptible`
+                done(with(field("interruptible", "", "bool", "Whether the action permits interruption (ANIMUS 9.2, 10.1)."), vec![("def", true.into()), ("text", s("Can be interrupted"))])),
+                // `action_failure_cooldowns`
+                done(with(field("retry_after", "After a failure, retry after (ticks)", "int", "On the same targets. Empty: the kernel's failure cooldown. 0: at once."), vec![("min", 0.into()), ("blank", true.into())])),
+                // `required_reservations`
+                done(field("reservations", "Reserves", "list", "Comma-separated resource names held while the action is under way, acquired as one bundle; {name} stands for a target. A world that takes reservations is asked for them.")),
+            ]),
+        ),
+        (
+            "actor",
+            Value::List(vec![
+                done(with(field("location", "Starts at", "pick", "A place. Empty: wherever the world says."), vec![("opts", s("places"))])),
+                done(field("needs", "Its own needs start at", "intmap", "Over its archetype's: need and level, 0 to 1000.")),
+                done(field("preferences", "Its own preferences", "intmap", "Over its archetype's: name and value.")),
+                // `memberships`
+                done(field("groups", "Member of groups", "list", "Comma-separated. A collective's members, a decision profile's group.")),
+                // `profile_overrides`
+                done(with(field("profile", "Uses the goals and actions of", "select", "Empty: its archetype's."), vec![("opts", s("actorProfiles"))])),
+                // the actor's bindings (`policies`): not read by ANIMUS
+                done(field("sees", "May also read (visibility policies)", "list", "Comma-separated observer policies, besides public events and its own beliefs. Exported for the host in the actor bindings.")),
+            ]),
+        ),
+        (
+            "archetype",
+            Value::List(vec![
+                // `profiles`
+                done(with(field("goals", "Its goals", "checks", "None ticked, and no action ticked: every goal and action. Otherwise its actors use only those ticked."), vec![("opts", s("goals"))])),
+                done(with(field("actions", "Its actions", "checks", ""), vec![("opts", s("actions"))])),
+                done(field("preferences", "Preferences", "intmap", "Name and value; its actors start with them.")),
+            ]),
+        ),
+    ])
+}
+
+/// The kernel settings the actor package carries (ANIMUS 9.2: hysteresis and failure cooldowns; 10.2: "limits for
+/// node expansions"; 20: "Expose each value as an adjustable parameter").
+fn actor_settings() -> Value {
+    let defaults = animus::kernel::KernelConfig::new("", 0);
+    Value::List(vec![
+        done(with(
+            field("goal_hysteresis", "Goal hysteresis", "int", &format!("A goal of the same class replaces the current one only when its utility is higher by at least this much. Empty: {}.", defaults.goal_hysteresis)),
+            vec![("min", 0.into()), ("blank", true.into())],
+        )),
+        done(with(
+            field("failure_cooldown_ticks", "After a failure, leave the action out for (ticks)", "int", &format!("For every action without its own retry. Empty: {}.", defaults.failure_cooldown_ticks)),
+            vec![("min", 0.into()), ("blank", true.into())],
+        )),
+        done(with(
+            field("max_planning_expansions", "Planner budget (node expansions)", "int", &format!("A search that reaches it reports BUDGET_EXHAUSTED. Empty: {}.", defaults.max_planning_expansions)),
+            vec![("min", 1.into()), ("blank", true.into())],
+        )),
+    ])
+}
+
+/// The catalogue the studio page renders the world view's and the actors view's forms from (`GET /api/state`: `forms`).
 pub fn catalog() -> Value {
     let mut kinds = vec![world_action(), projection(), end_condition()];
     kinds.extend(shared_kinds());
+    for k in &mut kinds {
+        if let Value::Map(m) = k {
+            m.insert("module".into(), s("world"));
+        }
+    }
+    kinds.extend([perception(), inference_rule(), activity(), routine(), decision_profile()]);
     Value::map([
         ("kinds", Value::List(kinds)),
         ("engine_entity_types", engine_entity_types()),
         ("society", society()),
         ("resource_fields", resource_fields()),
         ("settings", settings()),
+        ("actor_fields", actor_fields()),
+        ("actor_settings", actor_settings()),
     ])
 }
