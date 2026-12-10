@@ -891,3 +891,298 @@ fn actors_profiles_and_decision_profiles_are_made_in_the_page_and_run_on_animus_
     assert_eq!(goal_decisions(&k, "cook:1"), vec![("local:cook_meal".into(), "UTILITY".into(), Some("reference".into()))]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A blank project with `sections` (a JSON object of sections) put in, made through the studio's document path.
+fn studio_with(name: &str, sections: &str) -> (std::path::PathBuf, StudioState) {
+    let dir = temp_dir(name);
+    let mut studio = StudioState::new(Project::create(&dir, "blank").unwrap());
+    let mut doc = studio.project.doc.clone();
+    if let (Value::Map(m), Value::Map(add)) = (&mut doc, json::parse(sections).unwrap()) {
+        m.extend(add);
+    }
+    let (status, reply) = studio.handle("POST", "/api/doc", &json::encode(&Value::map([("doc", doc)])));
+    assert_eq!(status, 200, "{reply:?}");
+    (dir, studio)
+}
+
+/// Asserts each `(path, severity, source, words)` is among the studio's diagnostics, and, when one is an error, that
+/// export is refused.
+fn reported(studio: &mut StudioState, expected: &[(&str, &str, &str, &str)]) {
+    let (_, state) = studio.handle("GET", "/api/state", "");
+    let all: Vec<(String, String, String, String)> = list(&state, "diagnostics").iter().map(|d| (text(d, "path").into(), text(d, "severity").into(), text(d, "source").into(), text(d, "message").into())).collect();
+    for (path, severity, source, words) in expected {
+        assert!(
+            all.iter().any(|(p, s, src, m)| p == path && s == severity && src == source && m.contains(words)),
+            "expected {severity} from {source} at {path} saying {words:?}; got {all:#?}"
+        );
+    }
+    let (status, _) = studio.handle("POST", "/api/export", "");
+    assert_eq!(status, 400, "an export with these problems is refused");
+}
+
+/// The actors of the diagnostics fixtures: an archetype, two actors, a goal and an action that reaches it.
+const BASE: &str = r#""modules": {"world": true, "narrative": false, "actors": true},
+    "predicates": [{"id": "done", "type": "bool"}],
+    "goals": [{"id": "local:g", "wants": {"self.done": true}}],
+    "actions": [{"id": "local:act", "produces": {"self.done": true}}]"#;
+
+/// SC-01.T3, first sentence: an invalid ANIMUS definition of each kind this batch authors produces an actionable
+/// diagnostic: an error or a warning that names the definition and, where one field is wrong, the field
+/// (`decision_profiles/<id>/goal/budget`, `actors/<id>/profile`), says what is wrong in words, and says who objected
+/// (ANIMUS's own loader or `AgentPackage::validate`, or the editor's check of what ANIMUS would drop or clamp without
+/// a word). Export is refused while an error stands, and the page shows each in the definition's own form. ANIMUS's
+/// loader stops at the first entry it cannot read, so each of those is its own project; what `validate` and the
+/// editor find is reported all at once.
+#[test]
+fn invalid_animus_definitions_are_reported_at_the_definition_and_shown_in_its_form() {
+    let (dir, mut studio) = studio_with(
+        "invalid",
+        &format!(
+            r#"{{{BASE},
+          "archetypes": [{{"id": "local:soldier", "goals": ["local:none"], "preferences": {{"x": "high"}}}}],
+          "actors": [
+            {{"id": "agent:a", "archetype": "local:soldier", "needs": {{"local:none": 2000}}, "preferences": {{"x": "high"}}, "profile": "local:nothing",
+             "sees": ["local:secret"], "location": "nowhere"}},
+            {{"id": "agent:b", "archetype": "local:soldier", "groups": ["g1"]}}
+          ],
+          "inference_rules": [{{"id": "inference:wild", "premises": [{{"subject": "self", "predicate": "done", "value": true}}], "output": {{"subject": "self", "predicate": "done", "value": true}}, "confidence_factor": 1500}}],
+          "activities": [{{"id": "activity:bad", "goals": ["local:none"], "subject_archetypes": ["local:nobody"]}}],
+          "routines": [
+            {{"id": "routine:both", "actor": "agent:a", "archetype": "local:soldier", "activity": "activity:bad"}},
+            {{"id": "routine:lost", "actor": "agent:zz", "activity": "activity:none", "interval_ticks": 0}}
+          ],
+          "decision_profiles": [
+            {{"id": "decision:a", "agent": "agent:zz", "fidelity": "sharp", "goal": {{"provider": "", "budget": 0}}}},
+            {{"id": "decision:x", "group": "g1"}},
+            {{"id": "decision:y", "fidelity": "individual"}}
+          ],
+          "perception": [{{"id": "perception:odd", "event_type": "local:unheard", "subject": {{"event_subject": true}}, "predicate": {{"value": "done"}}, "value": {{"value": true}}}}],
+          "actor_settings": {{"max_planning_expansions": 0, "goal_hysteresis": "big"}}
+        }}"#
+        ),
+    );
+    // A goal and an action given invalid values in the page, through their own controls.
+    drive(
+        &mut studio,
+        vec![
+            view(ACTORS),
+            pick("goal", "local:g"),
+            click("g.only_if.add"),
+            set("g.only_if.0.k", "nodot"),
+            click("g.weights.add"),
+            set("g.weights.0.name", "local:none"),
+            click("g.weights.add"),
+            set("g.weights.1.k", "belief"),
+            set("g.weights.1.name", "nodot"),
+            pick("action", "local:act"),
+            set("a.retry_after", "-2"),
+        ],
+    );
+    reported(
+        &mut studio,
+        &[
+            ("goals/local:g/only_if", "error", "editor", "fact \"nodot\" must look like subject.predicate"),
+            ("goals/local:g/weights", "warning", "editor", "need \"local:none\" is not defined"),
+            ("goals/local:g/weights", "error", "editor", "belief \"nodot\" must look like subject.predicate"),
+            ("actions/local:act/retry_after", "error", "editor", "0 or more"),
+            ("archetypes/local:soldier", "error", "runtime", "names goal local:none, which is not defined"),
+            ("archetypes/local:soldier/preferences", "error", "editor", "x must be a whole number"),
+            ("actors/agent:a/needs", "error", "runtime", "local:none must start between 0 and 1000"),
+            ("actors/agent:a/needs", "warning", "editor", "\"local:none\", which is not a defined need"),
+            ("actors/agent:a/preferences", "error", "editor", "x must be a whole number"),
+            ("actors/agent:a/profile", "error", "runtime", "names profile local:nothing, which is not defined"),
+            ("actors/agent:a/sees", "warning", "editor", "\"local:secret\" is not a declared observer policy"),
+            ("actors/agent:a/location", "warning", "editor", "\"nowhere\" is not a place"),
+            ("inference_rules/inference:wild", "error", "runtime", "confidence must be between 0 and 1000"),
+            ("activities/activity:bad/goals", "error", "runtime", "names goal local:none"),
+            ("activities/activity:bad/subject_archetypes", "error", "runtime", "names archetype local:nobody"),
+            ("routines/routine:both", "error", "runtime", "names one of actor or archetype"),
+            ("routines/routine:lost/actor", "error", "runtime", "names actor agent:zz"),
+            ("routines/routine:lost/activity", "error", "runtime", "names activity activity:none"),
+            ("routines/routine:lost/interval_ticks", "error", "runtime", "recurs at least every tick"),
+            ("decision_profiles/decision:a/agent", "error", "runtime", "names agent agent:zz"),
+            ("decision_profiles/decision:a/fidelity", "error", "runtime", "\"sharp\", which is not one of"),
+            ("decision_profiles/decision:a/goal/provider", "error", "runtime", "names no provider"),
+            ("decision_profiles/decision:a/goal/budget", "error", "runtime", "must be at least 1"),
+            ("decision_profiles/decision:x", "error", "runtime", "and decision:y both match agent:b alike"),
+            ("perception/perception:odd", "warning", "editor", "event type \"local:unheard\" is not declared"),
+            ("actor_settings/max_planning_expansions", "error", "editor", "1 or more"),
+            ("actor_settings/goal_hysteresis", "error", "editor", "whole number"),
+        ],
+    );
+    // The page shows each where the author edits it.
+    drive(
+        &mut studio,
+        vec![
+            view(ACTORS),
+            pick("goal", "local:g"),
+            see("fact \"nodot\" must look like subject.predicate"),
+            see("belief \"nodot\" must look like subject.predicate"),
+            pick("action", "local:act"),
+            see("0 or more"),
+            pick("archetype", "local:soldier"),
+            see("names goal local:none"),
+            pick("actor", "agent:a"),
+            see("local:none must start between 0 and 1000"),
+            see("names profile local:nothing"),
+            see("\"local:secret\" is not a declared observer policy"),
+            pick("inference_rule", "inference:wild"),
+            see("confidence must be between 0 and 1000"),
+            pick("activity", "activity:bad"),
+            see("names archetype local:nobody"),
+            pick("routine", "routine:lost"),
+            see("names activity activity:none"),
+            pick("decision_profile", "decision:a"),
+            see("names no provider"),
+            pick("decision_profile", "decision:x"),
+            see("both match agent:b alike"),
+            pick("perception_rule", "perception:odd"),
+            see("is not declared"),
+            pick("actor_settings", "actor_settings"),
+            see("1 or more"),
+        ],
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // What ANIMUS's loader cannot read is reported at the entry, named by its identifier, and shown in its form.
+    let actors = r#""archetypes": [{"id": "local:soldier"}], "actors": [{"id": "agent:a", "archetype": "local:soldier"}]"#;
+    for (name, section, path, words, kind, id) in [
+        ("blind", r#""perception": [{"id": "perception:blind", "event_type": "local:e", "predicate": {"value": "done"}, "value": {"value": true}}]"#, "perception/perception:blind", "a perception rule needs subject", "perception_rule", "perception:blind"),
+        ("neg", r#""decision_profiles": [{"id": "decision:neg", "agent": "agent:a", "plan": {"provider": "reference", "budget": -1}}]"#, "decision_profiles/decision:neg", "plan/budget must not be negative", "decision_profile", "decision:neg"),
+        ("idle", r#""routines": [{"id": "routine:idle", "actor": "agent:a"}]"#, "routines/routine:idle", "activity", "routine", "routine:idle"),
+        ("nothing", r#""inference_rules": [{"id": "inference:nothing", "premises": []}]"#, "inference_rules/inference:nothing", "output", "inference_rule", "inference:nothing"),
+    ] {
+        let (dir, mut studio) = studio_with(&format!("invalid-{name}"), &format!("{{{BASE}, {actors}, {section}}}"));
+        reported(&mut studio, &[(path, "error", "runtime", words)]);
+        drive(&mut studio, vec![view(ACTORS), pick(kind, id), see(words)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    // A weighted term with no input, written by hand in project.json (the page always gives one): the loader's refusal
+    // is reported at the goal.
+    let (dir, mut studio) = studio_with("invalid-term", &format!("{{{BASE}, {actors}}}"));
+    let mut doc = studio.project.doc.clone();
+    if let Value::Map(m) = &mut doc {
+        if let Some(Value::List(goals)) = m.get_mut("goals") {
+            if let Value::Map(g) = &mut goals[0] {
+                g.insert("weights".into(), v(r#"[{"weight": 5}]"#));
+            }
+        }
+    }
+    studio.handle("POST", "/api/doc", &json::encode(&Value::map([("doc", doc)])));
+    reported(&mut studio, &[("goals/local:g", "error", "runtime", "a utility term input is one of need, preference or belief")]);
+    drive(&mut studio, vec![view(ACTORS), pick("goal", "local:g"), see("a utility term input is one of need, preference or belief")]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `def` with `key` set to `value` (a top-level key).
+fn with_key(def: &Value, key: &str, value: Value) -> Value {
+    let mut m = def.as_map().cloned().unwrap();
+    m.insert(key.into(), value);
+    Value::Map(m)
+}
+
+fn find<'a>(doc: &'a Value, section: &str, id: &str) -> &'a Value {
+    list(doc, section).iter().find(|d| text(d, "id") == id).unwrap_or_else(|| panic!("{section}/{id}"))
+}
+
+/// SC-01.T3, second sentence: save and reload preserve unedited fields and references. Every definition this batch
+/// authors carries fields its form does not show (a note, keys of the author's own); one field is edited in the page
+/// in each of ten forms, an activity and an actor are renamed. The saved project.json holds every field nobody
+/// edited as it was and the edited ones as the page set them; every reference to the renamed activity (the routine's)
+/// and actor (the routine's, the decision profile's, the override's) follows the new name; reloading the project from
+/// disk gives the same document and the same actor package, which ANIMUS loads with the edits and the new names.
+#[test]
+fn save_and_reload_keep_unedited_fields_and_references() {
+    let (dir, mut studio) = studio_with(
+        "reload",
+        &format!(
+            r#"{{"modules": {{"world": true, "narrative": false, "actors": true}},
+          "predicates": [{{"id": "done", "type": "bool"}}, {{"id": "seen", "type": "bool"}}],
+          "capabilities": [{{"id": "patrolling"}}],
+          "archetypes": [{{"id": "local:soldier", "capabilities": ["patrolling"], "goals": ["local:g"], "actions": ["local:act"], "preferences": {{"vigilance": 200}}, "note": "kept", "x_colour": "red"}}],
+          "actors": [
+            {{"id": "agent:a", "archetype": "local:soldier", "location": "post", "groups": ["watch"], "needs": {{}}, "preferences": {{"vigilance": 300}}, "note": "first", "x_rank": 2}},
+            {{"id": "agent:b", "archetype": "local:soldier", "profile": "local:soldier", "x_rank": 1}}
+          ],
+          "goals": [{{"id": "local:g", "wants": {{"self.done": true}}, "only_if": {{"self.seen": true}}, "weights": [{{"preference": "vigilance", "weight": 1000, "x_why": "duty"}}], "note": "the goal"}}],
+          "actions": [{{"id": "local:act", "produces": {{"self.done": true}}, "retry_after": 3, "x_sound": "clank"}}],
+          "perception": [{{"id": "perception:look", "label": "Looking", "note": "eyes", "event_type": "*", "subject": {{"event_subject": true}}, "predicate": {{"value": "seen"}}, "value": {{"value": true}}, "confidence": 700, "x_range": 10}}],
+          "inference_rules": [{{"id": "inference:so", "label": "So", "premises": [{{"subject": "self", "predicate": "seen", "value": true, "x_p": 1}}], "output": {{"subject": "self", "predicate": "done", "value": true}}, "confidence_factor": 800, "x_q": "q"}}],
+          "activities": [{{"id": "activity:patrol", "label": "Patrol", "subject_archetypes": ["local:soldier"], "required_capabilities": ["patrolling"], "goals": ["local:g"], "progress_units": 2, "note": "a walk"}}],
+          "routines": [{{"id": "routine:rounds", "actor": "agent:a", "activity": "activity:patrol", "interval_ticks": 4, "note": "nightly", "x_bell": true}}],
+          "decision_profiles": [{{"id": "decision:a", "label": "A's", "agent": "agent:a", "plan": {{"provider": "reference", "budget": 900, "x_hint": "deep"}}, "note": "slow thinker"}}],
+          "actor_settings": {{"goal_hysteresis": 20, "x_tuned": "by hand"}}
+        }}"#
+        ),
+    );
+    let before = studio.project.doc.clone();
+    drive(
+        &mut studio,
+        vec![
+            view(ACTORS),
+            pick("perception_rule", "perception:look"),
+            set("fm.confidence", "650"),
+            pick("inference_rule", "inference:so"),
+            set("fm.confidence_factor", "900"),
+            pick("routine", "routine:rounds"),
+            set("fm.interval_ticks", "6"),
+            pick("decision_profile", "decision:a"),
+            set("fm.plan.budget", "300"),
+            pick("goal", "local:g"),
+            set("g.interruptible", ""),
+            pick("action", "local:act"),
+            set("a.reservations", "bench"),
+            pick("archetype", "local:soldier"),
+            set("ar.preferences.vigilance", "500"),
+            pick("actor", "agent:b"),
+            set("ac.groups", "watch, night"),
+            pick("actor_settings", "actor_settings"),
+            set("ks.max_planning_expansions", "500"),
+            // The renames, last: the activity, and the actor (its routine, its decision profile follow).
+            pick("activity", "activity:patrol"),
+            set("id", "activity:rounds"),
+            pick("actor", "agent:a"),
+            set("ac.id", "agent:alpha"),
+        ],
+    );
+    let saved = Project::load(&dir).unwrap().doc;
+    assert_eq!(saved, studio.project.doc, "what the studio holds is what is on disk");
+    // Each edited definition: as before, but for what the page changed.
+    let mut rule = find(&before, "perception", "perception:look").clone();
+    rule = with_key(&rule, "confidence", 650.into());
+    assert_eq!(find(&saved, "perception", "perception:look"), &rule);
+    assert_eq!(find(&saved, "inference_rules", "inference:so"), &with_key(find(&before, "inference_rules", "inference:so"), "confidence_factor", 900.into()));
+    let routine = with_key(&with_key(&with_key(find(&before, "routines", "routine:rounds"), "interval_ticks", 6.into()), "activity", "activity:rounds".into()), "actor", "agent:alpha".into());
+    assert_eq!(find(&saved, "routines", "routine:rounds"), &routine, "the routine follows both renames and keeps its note and its own key");
+    let profile = find(&before, "decision_profiles", "decision:a");
+    let profile = with_key(&with_key(profile, "plan", v(r#"{"provider": "reference", "budget": 300, "x_hint": "deep"}"#)), "agent", "agent:alpha".into());
+    assert_eq!(find(&saved, "decision_profiles", "decision:a"), &profile);
+    assert_eq!(find(&saved, "goals", "local:g"), &with_key(find(&before, "goals", "local:g"), "interruptible", false.into()), "the weight's own key is kept");
+    assert_eq!(find(&saved, "actions", "local:act"), &with_key(find(&before, "actions", "local:act"), "reservations", v(r#"["bench"]"#)));
+    assert_eq!(find(&saved, "archetypes", "local:soldier"), &with_key(find(&before, "archetypes", "local:soldier"), "preferences", v(r#"{"vigilance": 500}"#)));
+    assert_eq!(find(&saved, "actors", "agent:b"), &with_key(find(&before, "actors", "agent:b"), "groups", v(r#"["watch", "night"]"#)));
+    assert_eq!(find(&saved, "actors", "agent:alpha"), &with_key(find(&before, "actors", "agent:a"), "id", "agent:alpha".into()), "renamed, all else kept");
+    assert_eq!(find(&saved, "activities", "activity:rounds"), &with_key(find(&before, "activities", "activity:patrol"), "id", "activity:rounds".into()));
+    assert_eq!(saved.get("actor_settings"), Some(&v(r#"{"goal_hysteresis": 20, "max_planning_expansions": 500, "x_tuned": "by hand"}"#)));
+    // Nothing else changed.
+    for section in ["needs", "predicates", "capabilities", "collectives", "belief_decay", "fidelity", "promotions"] {
+        assert_eq!(saved.get(section), before.get(section), "{section}");
+    }
+
+    // Reloaded from disk, the project gives the same actor package; ANIMUS loads it with the edits and the new names.
+    let (pkg, _) = validate_and_export(&mut studio);
+    let mut reloaded = StudioState::new(Project::load(&dir).unwrap());
+    assert_eq!(reloaded.project.doc, saved);
+    let (again, _) = validate_and_export(&mut reloaded);
+    assert_eq!(again.package_hash(), pkg.package_hash());
+    assert_eq!(pkg.routines[0].to_value(), v(r#"{"id": "routine:rounds", "actor": "agent:alpha", "activity": "activity:rounds", "interval_ticks": 6}"#));
+    assert_eq!(pkg.decision_profiles[0].plan.as_ref().map(|s| s.budget), Some(300));
+    assert_eq!(pkg.decision_profiles[0].agent.as_deref(), Some("agent:alpha"));
+    assert_eq!(pkg.profile_overrides.get("agent:b").map(String::as_str), Some("local:soldier"));
+    assert_eq!((pkg.goal_hysteresis, pkg.max_planning_expansions), (20, 500));
+    assert_eq!(pkg.perception_rules.iter().find(|r| r.id == "perception:look").map(|r| r.confidence), Some(650));
+    let k = pkg.instantiate().unwrap();
+    assert_eq!(k.routines.keys().cloned().collect::<Vec<_>>(), vec!["routine:rounds:agent:alpha"]);
+    assert_eq!(k.agents["agent:alpha"].location.as_deref(), Some("post"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
