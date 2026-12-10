@@ -196,8 +196,8 @@ fn inspector_filters_history_and_recovers_state_at_recorded_frontier() {
 
     // ---- the recorded sequence: every journal entry and every host call, in the order of the run.
     let all = inspect::history(&record, &Value::Null).unwrap();
-    assert_eq!((int(&all, "total"), int(&all, "matched")), (46, 46));
-    assert_eq!(rows(&all).iter().map(|r| int(r, "seq")).collect::<Vec<_>>(), (1..=46).collect::<Vec<_>>());
+    assert_eq!((int(&all, "total"), int(&all, "matched")), (47, 47));
+    assert_eq!(rows(&all).iter().map(|r| int(r, "seq")).collect::<Vec<_>>(), (1..=47).collect::<Vec<_>>());
     assert!(rows(&all).windows(2).all(|w| int(&w[0], "tick") <= int(&w[1], "tick")), "by tick");
     let keys: BTreeSet<&str> = ["seq", "tick", "component", "id", "type", "actor", "entities", "correlation", "causes", "intent", "occurrence", "payload"].into();
     assert!(rows(&all).iter().all(|r| keys.iter().all(|k| r.get(k).is_some())), "every row has every field");
@@ -212,12 +212,12 @@ fn inspector_filters_history_and_recovers_state_at_recorded_frontier() {
     fn components(v: &Value) -> BTreeSet<String> {
         rows(v).iter().map(|r| text(r, "component").to_string()).collect()
     }
-    for (component, n) in [("world", 15), ("agency", 20), ("narrative", 9), ("host", 2)] {
+    for (component, n) in [("world", 15), ("agency", 20), ("narrative", 10), ("host", 2)] {
         let v = filtered(&format!(r#"{{"component": "{component}"}}"#));
         assert_eq!((components(&v), int(&v, "matched")), ([component.to_string()].into(), n), "{component}");
     }
     let v = filtered(r#"{"component": ["agency", "narrative"]}"#);
-    assert_eq!((components(&v), int(&v, "matched")), (["agency".to_string(), "narrative".to_string()].into(), 29));
+    assert_eq!((components(&v), int(&v, "matched")), (["agency".to_string(), "narrative".to_string()].into(), 30));
     // By event type: one, several, and a family.
     let seize = filtered(r#"{"type": "example:seize"}"#);
     assert_eq!(ids(&seize), ["event:12"]);
@@ -240,18 +240,29 @@ fn inspector_filters_history_and_recovers_state_at_recorded_frontier() {
     // By tick range: both ends, one end.
     let third = filtered(r#"{"from": 3, "to": 3}"#);
     assert!(rows(&third).iter().all(|r| int(r, "tick") == 3));
-    assert_eq!(rows(&third).iter().filter(|r| text(r, "component") != "agency").map(|r| text(r, "id")).collect::<Vec<_>>(), ["event:15", "cng:event:5", "cng:event:6", "cng:event:7", "cng:event:8", "request:6"]);
-    assert_eq!(int(&filtered(r#"{"from": 3}"#), "matched") + int(&filtered(r#"{"to": 2}"#), "matched"), 46);
+    assert_eq!(rows(&third).iter().filter(|r| text(r, "component") != "agency").map(|r| text(r, "id")).collect::<Vec<_>>(), ["event:15", "cng:event:5", "cng:event:6", "cng:event:7", "cng:event:8", "cng:event:9", "request:6"]);
+    assert_eq!(int(&filtered(r#"{"from": 3}"#), "matched") + int(&filtered(r#"{"to": 2}"#), "matched"), 47);
     assert!(rows(&filtered(r#"{"to": 2}"#)).iter().all(|r| int(r, "tick") <= 2));
     // By what a row belongs to.
     assert_eq!(ids(&filtered(r#"{"intent": "intent.1"}"#)), ["event:12", "event:13", "event:14"]);
     assert_eq!(ids(&filtered(r#"{"occurrence": "occurrence:2"}"#)), ["cng:event:2", "cng:event:3", "cng:event:4", "event:15"], "the occurrence's own entries and the world event its request caused");
     assert_eq!(ids(&filtered(r#"{"correlation": "living:step:1"}"#)), ["event:11"]);
+    // The narrative's obligation: opened by the occurrence that raised the alarm, and its disposal journaled by the
+    // occurrence that told the town, at the tick the host answered (OMEN 30.1 invariant 8: every disposal has its
+    // journal record).
+    let obligation = filtered(r#"{"type": "obligation.*"}"#);
+    assert_eq!(
+        rows(&obligation).iter().map(|r| (int(r, "tick"), text(r, "id"), text(r, "type"), text(r, "occurrence"), json::encode(at(r, &["payload"])))).collect::<Vec<_>>(),
+        [
+            (2, "cng:event:3", "obligation.opened", "occurrence:2", r#"{"obligation_id":"obligation:4"}"#.to_string()),
+            (3, "cng:event:8", "obligation.disposed", "occurrence:5", r#"{"disposition":"answered","obligation_id":"obligation:4"}"#.to_string())
+        ]
+    );
     // By graph: the entries about its instance, the world event one of its occurrences asked for, and the host's
     // answer to another's request; a graph the run did not start has no rows.
     let of_graph = filtered(r#"{"graph": "example:response"}"#);
     assert_eq!(rows(&of_graph).iter().filter(|r| text(r, "component") != "narrative").map(|r| (text(r, "component"), text(r, "id"), text(r, "occurrence"))).collect::<Vec<_>>(), [("world", "event:15", "occurrence:2"), ("host", "request:6", "occurrence:5")]);
-    assert_eq!((int(&of_graph, "matched"), rows(&of_graph).iter().filter(|r| text(r, "component") == "narrative").count()), (11, 9));
+    assert_eq!((int(&of_graph, "matched"), rows(&of_graph).iter().filter(|r| text(r, "component") == "narrative").count()), (12, 10));
     assert_eq!(int(&filtered(r#"{"graph": "example:other"}"#), "matched"), 0);
     assert_eq!(ids(&filtered(r#"{"graph": "example:response", "component": "world"}"#)), ["event:15"]);
     // The host's calls: the run's step before its tick, and the answer to the narrative's request after its tick.
@@ -274,7 +285,7 @@ fn inspector_filters_history_and_recovers_state_at_recorded_frontier() {
     // ---- the summary and the saved checkpoints.
     let summary = inspect::summary(&record).unwrap();
     assert_eq!((text(&summary, "id"), text(&summary, "run"), int(&summary, "seed"), at(&summary, &["ticks"])), (text(&record, "id"), "run:inspected", 3, &q(r#"{"from": 1, "to": 8}"#)));
-    assert_eq!(at(&summary, &["events"]), &q(r#"{"agency": 20, "host": 2, "narrative": 9, "world": 15}"#));
+    assert_eq!(at(&summary, &["events"]), &q(r#"{"agency": 20, "host": 2, "narrative": 10, "world": 15}"#));
     assert_eq!(at(&summary, &["types", "host"]), &q(r#"["outcome", "submit"]"#));
     assert_eq!(at(&summary, &["checkpoints"]), &q("[1, 2, 3, 4, 5, 6, 7, 8]"));
     let saved = inspect::checkpoints(&record).unwrap();
@@ -394,9 +405,9 @@ fn inspector_filters_history_and_recovers_state_at_recorded_frontier() {
     assert_eq!((text(at(&chosen, &["event"]), "type"), text(at(&chosen, &["event"]), "actor")), ("goal.selected", "agent:a"));
     assert_eq!(list(&chosen, "world").iter().map(|r| text(r, "id")).collect::<Vec<_>>(), ["event:12", "event:13", "event:14"], "the events of the intent the actor made for that goal");
     let told = inspect::lineage(&record, &q(r#"{"event": "request:6"}"#)).unwrap();
-    assert_eq!((text(at(&told, &["occurrence"]), "node"), list(&told, "narrative").len()), ("example:tell_town", 3), "the host's answer belongs to the occurrence that asked");
+    assert_eq!((text(at(&told, &["occurrence"]), "node"), list(&told, "narrative").iter().map(|r| text(r, "type")).collect::<Vec<_>>()), ("example:tell_town", vec!["node.selected", "disclosure.acknowledged", "obligation.disposed", "node.resolved"]), "the host's answer belongs to the occurrence that asked");
     assert_eq!(refusal_code(inspect::lineage(&record, &q(r#"{"event": "event:99"}"#))), "UNKNOWN_EVENT");
-    assert_eq!(refusal_code(inspect::lineage(&record, &q(r#"{"seq": 47}"#))), "UNKNOWN_EVENT");
+    assert_eq!(refusal_code(inspect::lineage(&record, &q(r#"{"seq": 48}"#))), "UNKNOWN_EVENT");
     assert_eq!(refusal_code(inspect::lineage(&record, &q("{}"))), "UNKNOWN_EVENT");
 
     // ---- an action the host carries out: the claim, the world's command the host submits for the intent, and the
@@ -462,8 +473,8 @@ fn inspector_filters_history_and_recovers_state_at_recorded_frontier() {
     };
     for (args, lines) in [
         (vec![], vec!["of run:inspected (local:inspected), seed 3", "ticks 1 to 8", "world: 15 rows", "checkpoints at ticks 1, 2, 3, 4, 5, 6, 7, 8"]),
-        (vec!["history", "--type", "example:seize"], vec!["tick 2   world     example:seize event:12 by person:a intent intent.1", "1 of 46 rows"]),
-        (vec!["history", "--component", "host"], vec!["host      submit living:step:1", "host      outcome request:6 occurrence occurrence:5", "2 of 46 rows"]),
+        (vec!["history", "--type", "example:seize"], vec!["tick 2   world     example:seize event:12 by person:a intent intent.1", "1 of 47 rows"]),
+        (vec!["history", "--component", "host"], vec!["host      submit living:step:1", "host      outcome request:6 occurrence occurrence:5", "2 of 47 rows"]),
         (vec!["state", "--tick", "2", "--attribute", "store:1=guarded"], vec!["state at tick 2 (from the checkpoint at tick 2, 0 tick(s) stepped again)", "attribute entity store:1, key guarded: true", "from tick 2 entity.attribute_set event:13", "actor agent:a (person:a) pursues goal:hold", "development instance:1 of example:response: running"]),
         (vec!["trend", "--balance", "person:a=example:coin"], vec!["tick 1   0", "tick 2   2", "changed at tick 2: 0 to 2"]),
         (vec!["lineage", "--event", "event:13"], vec!["intent intent.1 of agent:a: action:seize (committed, reported at tick 2), for goal:hold", "decisions behind it:", "agency    goal.selected animus:ev:1 by agent:a", "the world's events of the same operation:"]),
@@ -710,14 +721,14 @@ fn selected_checkpoint_starts_separate_session_without_modifying_original() {
         assert_eq!(unchanged.get(key), record.get(key), "{key}");
     }
     let upto = |r: &Value, tick: i64| list(r, "events").iter().filter(|x| int(x, "tick") <= tick).cloned().collect::<Vec<_>>();
-    assert_eq!((upto(&unchanged, 4), upto(&unchanged, 4).len()), (upto(&record, 4), 37), "its history begins with the original's");
-    assert_eq!(list(&unchanged, "events").len(), 46);
+    assert_eq!((upto(&unchanged, 4), upto(&unchanged, 4).len()), (upto(&record, 4), 38), "its history begins with the original's");
+    assert_eq!(list(&unchanged, "events").len(), 47);
     assert_eq!(list(&unchanged, "checkpoints")[..4], list(&record, "checkpoints")[..4]);
     assert_eq!(list(&unchanged, "checkpoints").iter().map(|c| (int(c, "tick"), at(c, &["hashes"]).clone())).collect::<Vec<_>>(), list(&record, "checkpoints").iter().map(|c| (int(c, "tick"), at(c, &["hashes"]).clone())).collect::<Vec<_>>());
     // From every checkpoint the run has, the first and the last among them.
     for tick in [1, 2, 3, 5, 6, 7, 8] {
         let again = inspect::branch(&record, tick, &Value::Null).unwrap();
-        assert_eq!((frontiers(&again), at(&again, &["report", "expectations"]), list(&again, "events").len(), int(at(&again, &["branched_from"]), "tick")), (frontiers(&record), at(&record, &["report", "expectations"]), 46, tick), "from tick {tick}");
+        assert_eq!((frontiers(&again), at(&again, &["report", "expectations"]), list(&again, "events").len(), int(at(&again, &["branched_from"]), "tick")), (frontiers(&record), at(&record, &["report", "expectations"]), 47, tick), "from tick {tick}");
     }
 
     // ---- the run carried on with another step: it parts from the original where the step is, and only there.
