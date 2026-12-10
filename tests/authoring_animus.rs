@@ -440,3 +440,246 @@ fn sensor_and_inference_rules_are_made_in_the_page_and_run_on_animus_alone() {
     assert_eq!((text(&rule, "label"), rule.get("recipients")), ("Being insulted", Some(&Value::from("visible"))));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The activity instances of one actor, as (definition, required units, conflict scope, goals, interruptible, status).
+fn activities_of(k: &animus::AnimusKernel, actor: &str) -> Vec<(String, i64, String, Vec<String>, bool, String)> {
+    k.activities
+        .values()
+        .filter(|a| a.subject_id == actor)
+        .map(|a| (a.definition_id.clone(), a.required_units, a.conflict_scope.clone(), a.goal_refs.clone(), a.interruptible, a.status.as_str().to_string()))
+        .collect()
+}
+
+/// SC-01.T1 and T2 for activities and routines (addendum A4.1: "Permitted subject types and required capabilities
+/// ... progress units ... conflict scopes ... Applicable goal ... references ... Interruption boundaries"; A4.4: "A
+/// routine must define a recurrence condition, activity template ... maximum overlap"). An activity for guards that
+/// needs a capability, serves a goal, completes after three units in the duty scope and cannot be interrupted, a
+/// routine of it for every guard every four ticks from tick 2, and a second routine for one guard only that
+/// overrides the units and the scope: all made in the page. ANIMUS alone registers one routine per actor named,
+/// opens each occurrence when it falls due with what the definition and the routine say, holds the overlap at one,
+/// refuses to interrupt the activity and refuses it to a clerk. After an edit in the page (interruptible, clerks
+/// permitted, every two ticks) the activity is suspended for urgent work, and the clerk is refused only for the
+/// capability it lacks.
+#[test]
+fn activities_and_routines_are_made_in_the_page_and_run_on_animus_alone() {
+    let (dir, mut studio) = studio_with_names("activities", &[], &["patrolling"], &[], &[]);
+    let mut steps = archetype_steps("local:guard", "patrolling", &["guard:1", "guard:2"]);
+    steps.extend(archetype_steps("local:clerk", "", &["clerk:1"]));
+    steps.extend([add("Goals"), set("id", "local:keep_watch")]);
+    steps.extend([
+        add("Activities"),
+        set("id", "activity:patrol"),
+        set("fm.label", "Patrol"),
+        set("fm.version", "2"),
+        set("fm.subject_archetypes.local:guard", "on"),
+        set("fm.required_capabilities", "patrolling"),
+        set("fm.goals.local:keep_watch", "on"),
+        set("fm.progress_units", "3"),
+        set("fm.conflict_scope", "duty"),
+        set("fm.interruptible", ""),
+    ]);
+    steps.extend([
+        add("Routines"),
+        set("id", "routine:rounds"),
+        set("fm.archetype", "local:guard"),
+        set("fm.activity", "activity:patrol"),
+        set("fm.interval_ticks", "4"),
+        set("fm.first_tick", "2"),
+        set("fm.max_overlap", "1"),
+    ]);
+    steps.extend([
+        add("Routines"),
+        set("id", "routine:extra"),
+        set("fm.actor", "guard:1"),
+        set("fm.activity", "activity:patrol"),
+        set("fm.interval_ticks", "10"),
+        set("fm.first_tick", "3"),
+        set("fm.required_units", "5"),
+        // Overlap is counted per activity, whichever routine opened it: guard:1's patrol of the first routine is open.
+        set("fm.max_overlap", "2"),
+        set("fm.conflict_scope", "extra"),
+    ]);
+    drive(&mut studio, steps);
+
+    let (pkg, _) = validate_and_export(&mut studio);
+    assert_eq!(
+        pkg.activities.iter().map(ActivityDefinition::to_value).collect::<Vec<_>>(),
+        vec![v(r#"{"id": "activity:patrol", "version": 2, "subject_archetypes": ["local:guard"], "required_capabilities": ["patrolling"], "goals": ["local:keep_watch"], "progress_units": 3, "conflict_scope": "duty", "interruptible": false}"#)]
+    );
+    assert_eq!(
+        pkg.routines.iter().map(RoutineSpec::to_value).collect::<Vec<_>>(),
+        vec![
+            v(r#"{"id": "routine:rounds", "archetype": "local:guard", "activity": "activity:patrol", "interval_ticks": 4, "first_tick": 2, "max_overlap": 1}"#),
+            v(r#"{"id": "routine:extra", "actor": "guard:1", "activity": "activity:patrol", "interval_ticks": 10, "first_tick": 3, "required_units": 5, "max_overlap": 2, "conflict_scope": "extra"}"#),
+        ]
+    );
+
+    // ANIMUS alone: one routine per actor named, each occurrence opened when due.
+    let mut k = pkg.instantiate().unwrap();
+    assert_eq!(k.routines.keys().cloned().collect::<BTreeSet<_>>(), set_of(&["routine:extra:guard:1", "routine:rounds:guard:1", "routine:rounds:guard:2"]));
+    k.step(1, 100).unwrap();
+    assert!(k.activities.is_empty(), "nothing is due at tick 1");
+    k.step(2, 100).unwrap();
+    let patrol = |units: i64, scope: &str, interruptible: bool| ("activity:patrol".to_string(), units, scope.to_string(), vec!["local:keep_watch".to_string()], interruptible, "active".to_string());
+    assert_eq!(activities_of(&k, "guard:2"), vec![patrol(3, "duty", false)], "the definition's units, scope, goals and interruption");
+    assert_eq!(activities_of(&k, "clerk:1"), vec![], "the routine is for guards");
+    k.step(3, 100).unwrap();
+    assert_eq!(activities_of(&k, "guard:1"), vec![patrol(3, "duty", false), patrol(5, "extra", false)], "the second routine's own units and scope");
+    for t in 4..=6 {
+        k.step(t, 100).unwrap();
+    }
+    assert_eq!(activities_of(&k, "guard:2").len(), 1, "at tick 6 the next occurrence is due, but one is still open and the overlap is one");
+    // The activity cannot be interrupted, and a clerk may not carry it out.
+    let refused = k.interrupt_for_urgent("guard:2", "duty", "alarm").unwrap_err();
+    assert!(refused.message.contains("uninterruptible"), "{}", refused.message);
+    let clerk = k.start_activity(animus::agency::ActivityInstance::new("activity.clerk", "activity:patrol", "clerk:1", 3, 6)).unwrap_err();
+    assert_eq!(clerk.code, nexus::ErrorCode::NotAuthorised, "{}", clerk.message);
+
+    // An edit in the page: interruptible, clerks too, every two ticks.
+    let steps = vec![
+        view(ACTORS),
+        pick("activity", "activity:patrol"),
+        set("fm.interruptible", "on"),
+        set("fm.subject_archetypes.local:clerk", "on"),
+        pick("routine", "routine:rounds"),
+        set("fm.interval_ticks", "2"),
+        set("fm.max_overlap", "2"),
+    ];
+    drive(&mut studio, steps);
+    let (pkg, _) = validate_and_export(&mut studio);
+    let mut k = pkg.instantiate().unwrap();
+    for t in 1..=4 {
+        k.step(t, 100).unwrap();
+    }
+    assert_eq!(activities_of(&k, "guard:2"), vec![patrol(3, "duty", true), patrol(3, "duty", true)], "due at ticks 2 and 4, two may be open at once");
+    let suspended = k.interrupt_for_urgent("guard:2", "duty", "alarm").unwrap();
+    assert_eq!(suspended.len(), 2);
+    assert!(activities_of(&k, "guard:2").iter().all(|a| a.5 == "suspended"), "{:?}", activities_of(&k, "guard:2"));
+    let clerk = k.start_activity(animus::agency::ActivityInstance::new("activity.clerk", "activity:patrol", "clerk:1", 3, 4)).unwrap_err();
+    assert_eq!(clerk.code, nexus::ErrorCode::PreconditionFailed, "a clerk may now, but lacks the capability: {}", clerk.message);
+    assert!(clerk.message.contains("patrolling"));
+
+    let saved = Project::load(&dir).unwrap().doc;
+    let routine = list(&saved, "routines").iter().find(|r| text(r, "id") == "routine:rounds").cloned().unwrap();
+    assert_eq!(routine.get("interval_ticks"), Some(&Value::Int(2)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Tells `actor` a fact, as a world or a host would (the kernel's observation queue).
+fn tell(k: &mut animus::AnimusKernel, actor: &str, subject: &str, predicate: &str, value: Value, tick: i64) {
+    k.push_observation(animus::Observation { recipient: actor.into(), subject: subject.into(), predicate: predicate.into(), value, tick, source: "test:host".into(), confidence: 1000, expiry_tick: None, evidence: Value::Null })
+        .unwrap();
+}
+
+fn goal_of(k: &animus::AnimusKernel, actor: &str) -> Option<String> {
+    k.agents[actor].current_goal.clone()
+}
+
+/// A goal's utility for an actor, as ANIMUS computes it.
+fn utility(k: &animus::AnimusKernel, actor: &str, goal: &str) -> i64 {
+    k.goals.iter().find(|g| g.id == goal).unwrap().utility(&k.agents[actor], &k.beliefs[actor])
+}
+
+/// SC-01.T1 and T2 for a goal's eligibility, weighted terms and interruption, and the kernel's goal hysteresis (ANIMUS
+/// 9.2: "Each goal definition must include an identifier, eligibility predicate ... utility function ... interruption
+/// policy"; "Define weights and normalization in domain data"; "Use hysteresis"). Two goals and the needs, actions and
+/// actors they need are made in the page: rest, weighted by the fatigue need, and avenge, pursued only while the actor
+/// believes it was insulted, weighted by its aggression and by the threat it believes the other poses, and not
+/// interruptible; the hysteresis is set in the page's Deciding settings. ANIMUS alone: the actor rests (400) until it
+/// is told of the insult and the threat, then avenges (900 + 300 = 1200); the other actor, as fatigued but told
+/// nothing, rests. After edits in the page (the aggression weighs nothing, the hysteresis is 900) the same news
+/// leaves the actor resting: 300 beats 400 by nothing, and a higher hysteresis holds a switch that would otherwise be
+/// taken.
+#[test]
+fn goal_eligibility_terms_and_hysteresis_are_made_in_the_page_and_run_on_animus_alone() {
+    let (dir, mut studio) = studio_with_names("goals", &["rested", "punished", "insulted", "threat"], &[], &[], &[]);
+    // A need that does not change by itself, so the utilities below are exact.
+    let mut steps = vec![view(ACTORS), add("Needs"), set("id", "local:fatigue"), set("n.rate", "0")];
+    steps.extend(archetype_steps("local:soldier", "", &["agent:a", "agent:b"]));
+    for (actor, aggression) in [("agent:a", "900"), ("agent:b", "100")] {
+        steps.extend([
+            pick("actor", actor),
+            set("ac.needs.new", "local:fatigue"),
+            set("ac.needs.local:fatigue", "400"),
+            set("ac.preferences.new", "aggression"),
+            set("ac.preferences.aggression", aggression),
+        ]);
+    }
+    // A new goal starts with the page's defaults (a need trigger, urgency, benefit, commitment); these are cleared so
+    // that a goal's utility is its weighted terms alone.
+    let plain_goal = |id: &str| vec![add("Goals"), set("id", id), set("g.need", ""), set("g.urgency", "0"), set("g.expected_benefit", "0"), set("g.min_commitment_ticks", "0")];
+    steps.extend(plain_goal("local:rest"));
+    steps.extend([click("g.wants.add"), set("g.wants.0.k", "self.rested"), click("g.weights.add")]);
+    steps.extend(plain_goal("local:avenge"));
+    steps.extend([
+        click("g.wants.add"),
+        set("g.wants.0.k", "agent:b.punished"),
+        click("g.only_if.add"),
+        set("g.only_if.0.k", "self.insulted"),
+        click("g.weights.add"),
+        set("g.weights.0.k", "preference"),
+        set("g.weights.0.name", "aggression"),
+        set("g.weights.0.weight", "1000"),
+        click("g.weights.add"),
+        set("g.weights.1.k", "belief"),
+        set("g.weights.1.name", "agent:b.threat"),
+        set("g.weights.1.weight", "500"),
+        set("g.interruptible", ""),
+    ]);
+    steps.extend([add("Actions"), set("id", "local:sleep"), click("a.pro.add"), set("a.pro.0.k", "self.rested")]);
+    steps.extend([add("Actions"), set("id", "local:punish"), click("a.pro.add"), set("a.pro.0.k", "agent:b.punished")]);
+    steps.extend([pick("actor_settings", "actor_settings"), set("ks.goal_hysteresis", "100")]);
+    drive(&mut studio, steps);
+
+    let (pkg, _) = validate_and_export(&mut studio);
+    let avenge = pkg.goals.iter().find(|g| g.id == "local:avenge").unwrap().to_value();
+    assert_eq!(avenge.get("eligibility"), Some(&v(r#"{"self.insulted": true}"#)));
+    assert_eq!(avenge.get("terms"), Some(&v(r#"[{"input": {"preference": "aggression"}, "weight": 1000}, {"input": {"belief": "agent:b.threat"}, "weight": 500}]"#)));
+    assert_eq!(avenge.get("interruptible"), Some(&Value::Bool(false)));
+    let rest = pkg.goals.iter().find(|g| g.id == "local:rest").unwrap().to_value();
+    assert_eq!((rest.get("terms"), rest.get("interruptible")), (Some(&v(r#"[{"input": {"need": "local:fatigue"}, "weight": 1000}]"#)), Some(&Value::Bool(true))));
+    assert_eq!(pkg.goal_hysteresis, 100);
+    let a = pkg.agents.iter().find(|a| a.id == "agent:a").unwrap();
+    assert_eq!((a.needs.get("local:fatigue"), a.preferences.get("aggression")), (Some(&400), Some(&900)));
+
+    // ANIMUS alone.
+    let run = |pkg: &AgentPackage| {
+        let mut k = pkg.instantiate().unwrap();
+        k.step(1, 100).unwrap();
+        let first = (goal_of(&k, "agent:a"), goal_of(&k, "agent:b"));
+        tell(&mut k, "agent:a", "self", "insulted", true.into(), 2);
+        tell(&mut k, "agent:a", "agent:b", "threat", 600.into(), 2);
+        k.step(2, 100).unwrap();
+        k.step(3, 100).unwrap();
+        (first, k)
+    };
+    let (first, k) = run(&pkg);
+    assert_eq!(first, (Some("local:rest".into()), Some("local:rest".into())), "avenge is not eligible before the insult");
+    assert_eq!((utility(&k, "agent:a", "local:rest"), utility(&k, "agent:a", "local:avenge")), (400, 1200), "fatigue 400; aggression 900 + threat 600 x 500 / 1000");
+    assert_eq!(goal_of(&k, "agent:a"), Some("local:avenge".into()), "1200 beats 400 by more than the hysteresis of 100");
+    assert_eq!(goal_of(&k, "agent:b"), Some("local:rest".into()), "agent:b was told nothing");
+    assert!(!k.goals.iter().find(|g| g.id == "local:avenge").unwrap().interruptible, "the interruption policy reaches the kernel");
+
+    // Edits in the page: the aggression weighs nothing.
+    drive(&mut studio, vec![view(ACTORS), pick("goal", "local:avenge"), set("g.weights.0.weight", "0")]);
+    let (pkg, _) = validate_and_export(&mut studio);
+    let (_, k) = run(&pkg);
+    assert_eq!(utility(&k, "agent:a", "local:avenge"), 300);
+    assert_eq!(goal_of(&k, "agent:a"), Some("local:rest".into()), "300 does not beat 400");
+    // The aggression weighs again, and the hysteresis is 900: 1200 does not beat 400 + 900.
+    drive(&mut studio, vec![view(ACTORS), pick("goal", "local:avenge"), set("g.weights.0.weight", "1000"), pick("actor_settings", "actor_settings"), set("ks.goal_hysteresis", "900")]);
+    let (pkg, _) = validate_and_export(&mut studio);
+    assert_eq!(pkg.goal_hysteresis, 900);
+    let (_, k) = run(&pkg);
+    assert_eq!(utility(&k, "agent:a", "local:avenge"), 1200);
+    assert_eq!(goal_of(&k, "agent:a"), Some("local:rest".into()), "held by the hysteresis");
+    // Cleared in the page, the kernel's own hysteresis (50) applies again and the package does not name it.
+    drive(&mut studio, vec![view(ACTORS), pick("actor_settings", "actor_settings"), set("ks.goal_hysteresis", "")]);
+    let saved = Project::load(&dir).unwrap().doc;
+    assert_eq!(saved.get("actor_settings"), None, "an empty settings form leaves no section behind");
+    let (pkg, _) = validate_and_export(&mut studio);
+    assert_eq!(pkg.goal_hysteresis, animus::KernelConfig::new("", 0).goal_hysteresis);
+    let (_, k) = run(&pkg);
+    assert_eq!(goal_of(&k, "agent:a"), Some("local:avenge".into()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
