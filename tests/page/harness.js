@@ -17,7 +17,7 @@
 //   {"do": "click", "fk": "fm.precondition.add"}            click a control in the inspector or the drawer
 //   {"do": "package"}                                       open the project settings (the top bar's project button)
 //   {"do": "see", "text": "..."}                            the inspector shows this text (a problem at the definition)
-// Writes {doc, posts, toasts, selected, log} to out.json; exits 1 with the reason when a step cannot be done.
+// Writes {doc, posts, toasts, selected, life, log} to out.json; exits 1 with the reason when a step cannot be done.
 "use strict";
 const fs = require("fs");
 const vm = require("vm");
@@ -172,5 +172,9 @@ function inInspector(fk) {
     await settle();
     log.push({ step: i, selected: run("JSON.stringify(UI.sel)") });
   }
-  fs.writeFileSync(outPath, JSON.stringify({ doc: run("S.doc"), posts, toasts, selected: JSON.parse(run("JSON.stringify(UI.sel)")), log }));
+  // The forms the page defines itself (LIFE: offers, holds, reports, fading beliefs, collectives, promotions, runs),
+  // as {kind: {section, view, fields: [{key, type, cols}]}}, for the tests that hold them to an engine's own schema.
+  const life = JSON.parse(run("JSON.stringify(Object.fromEntries(Object.entries(LIFE).map(([k, d]) => [k, { section: d.section, view: d.view, "
+    + "fields: d.fields.map((f) => ({ key: f.key, type: f.type, cols: (f.cols || []).map((c) => c.key) })) }])))"));
+  fs.writeFileSync(outPath, JSON.stringify({ doc: run("S.doc"), posts, toasts, selected: JSON.parse(run("JSON.stringify(UI.sel)")), life, log }));
 })().catch((e) => fail("the page threw: " + (e && e.stack || e)));

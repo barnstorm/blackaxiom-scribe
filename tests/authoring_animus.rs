@@ -216,6 +216,11 @@ const ACTORS: &str = "Goals & actions";
 /// Runs the studio page's script under Node on the studio's current state, does `steps` on its controls, and posts
 /// the document the page ended with to the studio (`POST /api/doc`, as the page does). Returns the studio's state.
 fn drive(studio: &mut StudioState, steps: Vec<Value>) -> Value {
+    drive_page(studio, steps).0
+}
+
+/// As `drive`, and also gives back what the harness reports of the page itself (its own forms under `life`).
+fn drive_page(studio: &mut StudioState, steps: Vec<Value>) -> (Value, Value) {
     static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let (_, state) = studio.handle("GET", "/api/state", "");
     let dir = temp_dir(&format!("page-{}", RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
@@ -237,7 +242,7 @@ fn drive(studio: &mut StudioState, steps: Vec<Value>) -> Value {
     let (status, state) = studio.handle("POST", "/api/doc", &json::encode(&Value::map([("doc", doc)])));
     assert_eq!(status, 200, "{state:?}");
     let _ = std::fs::remove_dir_all(&dir);
-    state
+    (state, result)
 }
 
 fn diagnostics(state: &Value) -> Vec<(String, String, String)> {
@@ -1561,5 +1566,323 @@ fn save_and_reload_keep_unedited_fields_and_references() {
     let k = pkg.instantiate().unwrap();
     assert_eq!(k.routines.keys().cloned().collect::<Vec<_>>(), vec!["routine:rounds:agent:alpha"]);
     assert_eq!(k.agents["agent:alpha"].location.as_deref(), Some("post"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------------------------------------------------- collectives, fidelity, decay
+
+/// Selects the "Perception and detail" item of the actors view's library (it has no identifier).
+fn pick_life_settings() -> Value {
+    Value::map([("do", "pick".into()), ("sel", Value::map([("kind", "life_settings".into())]))])
+}
+
+/// SC-01 (inventory of each supported runtime schema) for the forms the page defines itself in the actors view: a
+/// fading-belief rule's form and a collective's form write every key ANIMUS's own writer gives a definition with every
+/// field set (`BeliefDecayRule::to_value`, `CollectiveDef::to_value`), and nothing ANIMUS does not read, with a score
+/// term's parts and the target's parts. The forms are read from the page as it runs (`LIFE`), not from a copy.
+#[test]
+fn the_page_forms_for_fading_beliefs_and_collectives_write_every_field_animus_reads() {
+    let dir = temp_dir("life-forms");
+    let mut studio = StudioState::new(Project::create(&dir, "blank").unwrap());
+    let (_, page) = drive_page(&mut studio, vec![view(ACTORS)]);
+    let life = page.get("life").expect("the harness reports the page's own forms");
+    let form_keys = |kind: &str| -> BTreeSet<String> {
+        let form = life.get(kind).unwrap_or_else(|| panic!("the page has a form for {kind}"));
+        assert_eq!(text(form, "view"), "actors", "{kind} is made in the actors view");
+        let mut keys = field_keys(list(form, "fields"));
+        keys.insert("id".into());
+        keys
+    };
+    let sub_keys = |kind: &str, prefix: &str| -> BTreeSet<String> {
+        list(life.get(kind).unwrap(), "fields").iter().filter_map(|f| text(f, "key").strip_prefix(prefix).map(str::to_string)).collect()
+    };
+    let cols = |kind: &str, key: &str| -> BTreeSet<String> {
+        let f = list(life.get(kind).unwrap(), "fields").iter().find(|f| text(f, "key") == key).unwrap_or_else(|| panic!("{kind}.{key}"));
+        list(f, "cols").iter().filter_map(Value::as_str).map(str::to_string).collect()
+    };
+
+    // Fading beliefs (spec 8: confidence decay), every optional field set.
+    let decay = animus::BeliefDecayRule::from_value(&v(r#"{"id": "d", "predicate": "rumour", "archetype": "x", "per_tick": 5, "forget_at": 100}"#)).unwrap();
+    assert_eq!(form_keys("belief_decay"), keys_of(&decay.to_value()), "fading belief");
+    assert_eq!(text(life.get("belief_decay").unwrap(), "section"), "belief_decay");
+
+    // Collectives (A5), every optional field set.
+    let collective = animus::CollectiveDef::from_value(&v(r#"{"id": "c", "group": "g", "speaks_for": "a", "targets": {"believed": "t", "equals": true},
+        "score": [{"belief": "s", "weight": 2}], "min_score": 1, "per_target": 2, "max_active": 3, "assigns": "o", "capabilities": ["k"],
+        "lease_ticks": 4, "interval": 2, "priority_class": 7, "compulsory": true}"#))
+    .unwrap();
+    let full = collective.to_value();
+    assert_eq!(form_keys("collective"), keys_of(&full), "collective");
+    assert_eq!(sub_keys("collective", "targets."), keys_of(full.get("targets").unwrap()), "a collective's targets");
+    assert_eq!(cols("collective", "score"), keys_of(&list(&full, "score")[0]), "a ranking term");
+    assert_eq!(text(life.get("collective").unwrap(), "section"), "collectives");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The open assignments of a kernel's collectives, as (recipient, target, deadline tick).
+fn orders(k: &animus::AnimusKernel) -> Vec<(String, String, Option<i64>)> {
+    k.assignments_value()
+        .as_list()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|a| text(a, "status") == "active")
+        .map(|a| (text(a, "recipient").to_string(), text(a, "target").to_string(), a.get("deadline_tick").and_then(Value::as_int)))
+        .collect()
+}
+
+fn declined(k: &animus::AnimusKernel) -> Vec<String> {
+    k.assignments_value().as_list().unwrap_or(&[]).iter().filter(|a| text(a, "status") == "declined").map(|a| text(a, "recipient").to_string()).collect()
+}
+
+fn tell_at(k: &mut animus::AnimusKernel, actor: &str, subject: &str, predicate: &str, value: Value) {
+    k.push_observation(animus::beliefs::Observation {
+        recipient: actor.into(),
+        subject: subject.into(),
+        predicate: predicate.into(),
+        value,
+        tick: 0,
+        source: "test".into(),
+        confidence: 1000,
+        expiry_tick: None,
+        evidence: Value::Null,
+    })
+    .unwrap();
+}
+
+/// SC-01.T1 and T2 for collectives (A5; ANIMUS 14.2), fidelity profiles (ANIMUS 12.1; A10) and fading beliefs
+/// (ANIMUS 8: confidence decay). Each is added through the page in the actors view and filled through its controls:
+/// a collective with every field (its group, the actor it speaks for, its targets and their value, a ranking term, the
+/// lowest rank, members per target, the most orders at once, what a member is told, the capability a member needs,
+/// the lease, the interval, the priority class and whether it is compulsory); the detail settings (the default
+/// profile, the residence, the hysteresis, two profiles' settings and a rule with its demand, significance and
+/// archetypes); and a fading rule with its kind, archetype, rate and threshold. The project is saved and exported, and
+/// ANIMUS alone loads the actor package and runs it:
+/// - a captain's company orders its members to the places the captain believes in trouble, best ranked first; a
+///   wounded member, busy with a goal of a higher class, declines, and is ordered when the class is raised above its
+///   goal's or the order is made compulsory (edited in the page); the lease, the lowest rank and the leader each
+///   change what ANIMUS does when edited;
+/// - a scout watched closely moves to the embodied profile, carried out by the host's executor, one at a time as the
+///   profile's room allows; a soldier watched as closely does not, its archetype not being the rule's; more room,
+///   set in the page, takes both scouts;
+/// - a rumour the captain holds fades each tick and is forgotten at the threshold; a soldier's does not fade, the rule
+///   being the captain archetype's; edited for every archetype with a higher threshold, both fade and go sooner.
+#[test]
+fn collectives_fidelity_and_belief_decay_are_made_in_the_page_and_run_on_animus_alone() {
+    let (dir, mut studio) = studio_with_names("life", &["trouble", "size", "ordered_to", "wounded", "mended", "marched", "rumour"], &["local:drill"], &[], &[]);
+    // The company: a captain, and three soldiers in the group "company" who obey orders and mend wounds first.
+    let mut steps = vec![view(ACTORS)];
+    let plain_goal = |id: &str| vec![add("Goals"), set("id", id), set("g.need", "")];
+    steps.extend(plain_goal("local:obey"));
+    steps.extend([click("g.wants.add"), set("g.wants.0.k", "self.marched"), set("g.priority_class", "5")]);
+    steps.extend(plain_goal("local:mend"));
+    steps.extend([click("g.wants.add"), set("g.wants.0.k", "self.mended"), set("g.priority_class", "9"), click("g.only_if.add"), set("g.only_if.0.k", "self.wounded")]);
+    steps.extend([
+        add("Actions"),
+        set("id", "local:march"),
+        click("a.tg.add"),
+        set("a.tg.0.name", "target"),
+        set("a.tg.0.believed", "ordered_to"),
+        set("a.tg.0.equals", "true"),
+        click("a.req.add"),
+        set("a.req.0.k", "{target}.ordered_to"),
+        click("a.pro.add"),
+        set("a.pro.0.k", "self.marched"),
+    ]);
+    steps.extend(archetype_steps("local:captain", "", &["agent:captain"]));
+    steps.extend(archetype_steps("local:soldier", "local:drill", &["agent:s1", "agent:s2", "agent:s3"]));
+    steps.extend([pick("archetype", "local:soldier"), set("ar.goals.local:obey", "on"), set("ar.goals.local:mend", "on"), set("ar.actions.local:march", "on")]);
+    for s in ["agent:s1", "agent:s2", "agent:s3"] {
+        steps.extend([pick("actor", s), set("ac.groups", "company")]);
+    }
+    steps.extend(archetype_steps("local:scout", "", &["scout:1", "scout:2"]));
+    steps.extend([
+        add("Collectives"),
+        set("id", "collective:company"),
+        set("lf.label", "The company"),
+        set("lf.group", "company"),
+        set("lf.speaks_for", "agent:captain"),
+        set("lf.targets.believed", "trouble"),
+        set("lf.targets.equals", "true"),
+        click("lf.score.add"),
+        set("lf.score.0.belief", "size"),
+        set("lf.score.0.weight", "10"),
+        set("lf.min_score", "0"),
+        set("lf.per_target", "1"),
+        set("lf.max_active", "2"),
+        set("lf.assigns", "ordered_to"),
+        set("lf.capabilities", "local:drill"),
+        set("lf.lease_ticks", "6"),
+        set("lf.interval", "1"),
+        set("lf.priority_class", "5"),
+        set("lf.compulsory", ""),
+    ]);
+    steps.extend([
+        pick_life_settings(),
+        set("ls.def", "individual"),
+        set("ls.res", "1"),
+        set("ls.hys", "100"),
+        set("ls.p.embodied", "on"),
+        set("ls.p.embodied.int", "1"),
+        set("ls.p.embodied.max", "1"),
+        set("ls.p.embodied.obs", "all"),
+        set("ls.p.embodied.ex", "executor:host"),
+        set("ls.p.event_based", "on"),
+        set("ls.p.event_based.int", "4"),
+        set("ls.p.event_based.obs", "addressed"),
+        click("ls.rules.add"),
+        set("ls.rules.0.id", "detail:watched"),
+        set("ls.rules.0.label", "Watched closely"),
+        set("ls.rules.0.profile", "embodied"),
+        set("ls.rules.0.min_demand", "700"),
+        set("ls.rules.0.min_significance", "0"),
+        set("ls.rules.0.archetypes", "local:scout"),
+    ]);
+    steps.extend([
+        view(ACTORS),
+        add("Fading beliefs"),
+        set("id", "decay:rumour"),
+        set("lf.label", "Rumours fade"),
+        set("lf.predicate", "rumour"),
+        set("lf.archetype", "local:captain"),
+        set("lf.per_tick", "200"),
+        set("lf.forget_at", "300"),
+    ]);
+    drive(&mut studio, steps);
+
+    // What the page wrote is what ANIMUS reads, field for field: the package holds each definition as authored.
+    let (pkg, _) = validate_and_export(&mut studio);
+    assert_eq!(pkg.collectives.len(), 1);
+    assert_eq!(
+        pkg.collectives[0].to_value(),
+        v(r#"{"id": "collective:company", "group": "company", "speaks_for": "agent:captain", "targets": {"believed": "trouble", "equals": true},
+            "score": [{"belief": "size", "weight": 10}], "min_score": 0, "per_target": 1, "max_active": 2, "assigns": "ordered_to", "capabilities": ["local:drill"],
+            "lease_ticks": 6, "interval": 1, "priority_class": 5, "compulsory": false}"#)
+    );
+    let fidelity = pkg.fidelity.clone().expect("the package carries the detail settings");
+    assert_eq!(
+        fidelity.to_value(),
+        v(r#"{"default": "individual", "hysteresis": 100, "min_residence_ticks": 1,
+            "profiles": {"embodied": {"decision_interval": 1, "observes": "all", "executor": "executor:host", "max_agents": 1},
+                         "event_based": {"decision_interval": 4, "observes": "addressed", "executor": "executor:default", "max_agents": 0}},
+            "rules": [{"id": "detail:watched", "profile": "embodied", "min_demand": 700, "min_significance": 0, "archetypes": ["local:scout"]}]}"#)
+    );
+    assert_eq!(pkg.belief_decay.iter().map(animus::BeliefDecayRule::to_value).collect::<Vec<_>>(), vec![v(r#"{"id": "decay:rumour", "predicate": "rumour", "archetype": "local:captain", "per_tick": 200, "forget_at": 300}"#)]);
+    // Every key the page wrote for the detail settings is one ANIMUS reads, and every key ANIMUS writes was set in
+    // the page (a rule's name is the page's own, for the author).
+    let saved = Project::load(&dir).unwrap().doc;
+    let page_fidelity = saved.get("fidelity").cloned().unwrap();
+    let animus_fidelity = fidelity.to_value();
+    assert_eq!(keys_of(&page_fidelity), keys_of(&animus_fidelity), "the detail settings");
+    for p in ["embodied", "event_based"] {
+        let written = keys_of(page_fidelity.get("profiles").and_then(|x| x.get(p)).unwrap());
+        assert!(written.is_subset(&keys_of(animus_fidelity.get("profiles").and_then(|x| x.get(p)).unwrap())), "{p}: {written:?}");
+    }
+    let mut rule_keys = keys_of(&list(&page_fidelity, "rules")[0]);
+    assert!(rule_keys.remove("label"));
+    assert_eq!(rule_keys, keys_of(&list(&animus_fidelity, "rules")[0]), "a detail rule");
+
+    // ---- the company, on ANIMUS alone: what the captain believes ranks the places in trouble.
+    let company = |pkg: &AgentPackage, s1_wounded: bool| {
+        let mut k = pkg.instantiate().unwrap();
+        for (site, trouble, size) in [("site:a", true, 3), ("site:b", true, 8), ("site:c", false, 9)] {
+            tell_at(&mut k, "agent:captain", site, "trouble", trouble.into());
+            tell_at(&mut k, "agent:captain", site, "size", size.into());
+        }
+        if s1_wounded {
+            tell_at(&mut k, "agent:s1", "self", "wounded", true.into());
+        }
+        k.step(1, 100).unwrap();
+        k
+    };
+    let mut k = company(&pkg, true);
+    // Two orders at once, the bigger trouble first; site:c is quiet as the captain believes it. agent:s1 is busy with
+    // mending (class 9), which outranks the company's orders (class 5), so it declines; the next members take them.
+    assert_eq!(orders(&k), vec![("agent:s2".into(), "site:b".into(), Some(7)), ("agent:s3".into(), "site:a".into(), Some(7))], "each order lapses after its lease of 6 ticks");
+    assert_eq!(declined(&k), vec!["agent:s1".to_string()]);
+    k.step(2, 100).unwrap();
+    // An order is an observation: the member believes it from the next tick and acts on it.
+    assert_eq!(belief(&k, "agent:s2", "site:b", "ordered_to").map(|b| b.0), Some(Value::Bool(true)), "an order reaches its member as a belief");
+    let sent: Vec<(String, String, Option<Value>)> = k.take_dispatched().into_iter().map(|i| (i.agent_id, i.action_type, i.parameters.get("target").cloned())).collect();
+    assert!(sent.contains(&("agent:s2".into(), "local:march".into(), Some("site:b".into()))) && sent.contains(&("agent:s3".into(), "local:march".into(), Some("site:a".into()))), "{sent:?}");
+    assert!(!sent.iter().any(|(a, ..)| a == "agent:s1"), "{sent:?}");
+    // Unwounded, agent:s1 is the first member and takes the first order.
+    let k = company(&pkg, false);
+    assert_eq!(orders(&k)[0], ("agent:s1".into(), "site:b".into(), Some(7)));
+
+    // Edited in the page: the company's orders are of class 10, above mending, so the wounded member does not decline.
+    drive(&mut studio, vec![view(ACTORS), pick("collective", "collective:company"), set("lf.priority_class", "10")]);
+    let (pkg, _) = validate_and_export(&mut studio);
+    let k = company(&pkg, true);
+    assert!(declined(&k).is_empty(), "{:?}", k.assignments_value());
+    assert_eq!(orders(&k)[0].0, "agent:s1");
+
+    // Edited again: class 5, but compulsory; a lease of 3 ticks; and nothing ranked below 50 (site:a is 30).
+    drive(&mut studio, vec![view(ACTORS), pick("collective", "collective:company"), set("lf.priority_class", "5"), set("lf.compulsory", "on"), set("lf.lease_ticks", "3"), set("lf.min_score", "50")]);
+    let (pkg, _) = validate_and_export(&mut studio);
+    let k = company(&pkg, true);
+    assert_eq!(orders(&k), vec![("agent:s1".into(), "site:b".into(), Some(4))], "a compulsory order is not the member's to decline");
+    assert!(declined(&k).is_empty());
+
+    // Speaking for nobody, the collective decides on what is addressed to it alone, and the captain's beliefs are not
+    // its own: nobody is ordered anywhere.
+    drive(&mut studio, vec![view(ACTORS), pick("collective", "collective:company"), set("lf.speaks_for", "")]);
+    let (pkg, _) = validate_and_export(&mut studio);
+    assert_eq!(pkg.collectives[0].speaks_for, None);
+    assert!(orders(&company(&pkg, true)).is_empty());
+
+    // ---- detail, on ANIMUS alone: the host says how closely each actor is watched.
+    let watched = |pkg: &AgentPackage| {
+        let mut k = pkg.instantiate().unwrap();
+        k.set_observation_demand("scout:1", 800).unwrap();
+        k.set_observation_demand("scout:2", 900).unwrap();
+        k.set_observation_demand("agent:s3", 1000).unwrap();
+        for t in 1..=3 {
+            k.step(t, 100).unwrap();
+        }
+        k
+    };
+    let profile = |k: &animus::AnimusKernel, a: &str| k.agents[a].fidelity.as_str().to_string();
+    let mut k = watched(&pkg);
+    assert_eq!((profile(&k, "scout:2"), profile(&k, "scout:1")), ("embodied".into(), "individual".into()), "one place at embodied: the more watched scout takes it");
+    assert_eq!(profile(&k, "agent:s3"), "individual", "the rule is the scouts'; a soldier watched as closely stays");
+    assert_eq!(k.fidelity.leases.current("scout:2").map(|l| l.holder.clone()), Some("executor:host".to_string()), "carried out by the profile's executor");
+    assert!(k.event_log.iter().any(|e| e.event_type == "fidelity.changed" && e.entity == "scout:2" && e.reason_code == "detail:watched"));
+    // Within the hysteresis it stays; well below, it leaves. (The other scout, no longer watched, does not compete.)
+    k.set_observation_demand("scout:1", 100).unwrap();
+    k.set_observation_demand("scout:2", 650).unwrap();
+    k.step(4, 100).unwrap();
+    assert_eq!(profile(&k, "scout:2"), "embodied", "650 is within 100 below 700");
+    k.set_observation_demand("scout:2", 100).unwrap();
+    k.step(6, 100).unwrap();
+    assert_eq!(profile(&k, "scout:2"), "individual");
+    // More room at embodied, set in the page: both scouts.
+    drive(&mut studio, vec![view(ACTORS), pick_life_settings(), set("ls.p.embodied.max", "2")]);
+    let (pkg, _) = validate_and_export(&mut studio);
+    let k = watched(&pkg);
+    assert_eq!((profile(&k, "scout:1"), profile(&k, "scout:2")), ("embodied".into(), "embodied".into()));
+
+    // ---- fading, on ANIMUS alone: a rumour told at full confidence.
+    let rumour = |pkg: &AgentPackage, ticks: i64| {
+        let mut k = pkg.instantiate().unwrap();
+        tell_at(&mut k, "agent:captain", "site:z", "rumour", true.into());
+        tell_at(&mut k, "agent:s1", "site:z", "rumour", true.into());
+        let mut seen = Vec::new();
+        for t in 1..=ticks {
+            k.step(t, 100).unwrap();
+            seen.push((belief(&k, "agent:captain", "site:z", "rumour").map(|b| b.1), belief(&k, "agent:s1", "site:z", "rumour").map(|b| b.1)));
+        }
+        seen
+    };
+    assert_eq!(rumour(&pkg, 4), vec![(Some(800), Some(1000)), (Some(600), Some(1000)), (Some(400), Some(1000)), (None, Some(1000))], "200 a tick, forgotten at or below 300; the soldier's does not fade");
+    // Edited in the page: every archetype, forgotten at or below 500.
+    drive(&mut studio, vec![view(ACTORS), pick("belief_decay", "decay:rumour"), set("lf.archetype", ""), set("lf.forget_at", "500")]);
+    let (pkg, _) = validate_and_export(&mut studio);
+    assert_eq!(rumour(&pkg, 3), vec![(Some(800), Some(800)), (Some(600), Some(600)), (None, None)]);
+
+    // Saved, the project keeps each definition with its name.
+    let saved = Project::load(&dir).unwrap().doc;
+    assert_eq!(text(&list(&saved, "collectives")[0], "label"), "The company");
+    assert_eq!(text(&list(&saved, "belief_decay")[0], "label"), "Rumours fade");
+    assert_eq!(text(&list(saved.get("fidelity").unwrap(), "rules")[0], "label"), "Watched closely");
     let _ = std::fs::remove_dir_all(&dir);
 }
