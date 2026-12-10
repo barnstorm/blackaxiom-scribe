@@ -235,12 +235,17 @@ fn acts(w: &edict::World, types: &[&str]) -> Vec<(i64, String, String)> {
 
 /// SC-01.T1 and T2 for world actions (EDICT 14.2, 14.3, 15.2, 15.3): two world actions are added with the page's
 /// "+", given an identifier, a command, a required capability, a precondition built with the expression controls,
-/// an effect and their decision score terms, together with what they need (the society profile, two individuals
-/// with a capability and a goal, the capability and the event type as shared symbols). The project validates,
-/// saves and exports, and EDICT alone loads the package and runs it: each actor with an active goal takes the
-/// permitted action of highest score, the effect commits with it, and once the effect makes the precondition false
-/// the other action is taken. An edit of one score term and of the intent order, made in the page, changes what
-/// the world does: the other action now scores higher, and the order of the two actors' equal intents rotates.
+/// two effects and their decision score terms, together with what they need (the society profile, two individuals
+/// with a capability and a goal, a buyer, the capability and the event types as shared symbols); neither sets its
+/// event type. The project validates, saves and exports, and EDICT alone loads the package and runs it with no host
+/// intent: each actor with an active goal chooses the permitted action of highest score and EDICT's own procedure
+/// submits that world action; the first commits its authored effects and its default event type, and the second,
+/// whose precondition the first made false, is refused at resolution with nothing committed (BA-CAR-001 SC-01.T2,
+/// the proof of its EDICT finding; EDICT 14.3 step 8: "Submit an intent to the coordinator"; 15.3: "Recheck
+/// preconditions against the latest committed state before each resolution"). The other action is then taken, and a
+/// host intent that names the action is refused as well. An edit of one score term and of the intent order, made in
+/// the page, changes what the world does: the other action now scores higher, and the order of the two actors' equal
+/// intents rotates.
 #[test]
 fn world_actions_are_made_and_edited_in_the_page_and_run_on_edict_alone() {
     let dir = temp_dir("world-actions");
@@ -251,24 +256,27 @@ fn world_actions_are_made_and_edited_in_the_page_and_run_on_edict_alone() {
     steps.extend([add("Capabilities"), set("id", "trade")]);
     steps.extend([add("Attributes"), set("id", "sold"), set("fm.type", "bool"), set("fm.of", "individual")]);
     steps.extend([add("Event types"), set("id", "local:sell"), add("Event types"), set("id", "local:haggle")]);
+    steps.extend([add("Attributes"), set("id", "bought"), set("fm.type", "bool"), set("fm.of", "individual")]);
     for (n, name) in [(1, "Ada"), (2, "Ben")] {
         steps.extend([add("Individuals"), set("fm.params.display_name", name), set("fm.params.capabilities", "trade")]);
-        // A setup command: the individual's entity has not sold yet (the attribute the precondition reads).
+        // A setup command: the individual's entity has not sold yet.
         steps.extend([add("Setup commands"), set("fm.command", "core:set_attr"), set("fm.params.entity", &format!("individual:{n}")), set("fm.params.key", "sold"), set("fm.params.value", "false")]);
         steps.extend([add("Goals"), set("fm.params.individual", &format!("individual:{n}")), set("fm.params.name", "earn")]);
     }
-    // The two world actions.
+    // The one buyer, who has not bought yet (the attribute the precondition reads). Cy trades with nobody.
+    steps.extend([add("Individuals"), set("fm.params.display_name", "Cy")]);
+    steps.extend([add("Setup commands"), set("fm.command", "core:set_attr"), set("fm.params.entity", "individual:3"), set("fm.params.key", "bought"), set("fm.params.value", "false")]);
+    // The two world actions. Neither sets its command's event type: EDICT names the event after the action.
     steps.extend([view("Behaviour"), add("World actions"), set("id", "local:sell"), set("fm.label", "Sell"), set("fm.required_capabilities", "trade")]);
-    // Only when the actor's attribute sold is false.
+    // Only while the buyer has not bought.
     steps.extend([
         click("fm.precondition.add"),
         set("fm.precondition.a0.k", "attr"),
-        set("fm.precondition.a0.key", "sold"),
-        set("fm.precondition.a0.e.k", "event_field"),
-        set("fm.precondition.a0.e.f", "actor_id"),
+        set("fm.precondition.a0.key", "bought"),
+        set("fm.precondition.a0.e.v", "individual:3"),
         set("fm.precondition.a1.v", "false"),
     ]);
-    // Then the actor has sold.
+    // Then the actor has sold and the buyer has bought.
     steps.extend([
         click("fm.effects.add"),
         set("fm.effects.0.type", "core:set_attr"),
@@ -276,13 +284,14 @@ fn world_actions_are_made_and_edited_in_the_page_and_run_on_edict_alone() {
         set("fm.effects.0.entity.f", "actor_id"),
         set("fm.effects.0.key.v", "sold"),
         set("fm.effects.0.value.v", "true"),
+        click("fm.effects.add"),
+        set("fm.effects.1.type", "core:set_attr"),
+        set("fm.effects.1.entity.v", "individual:3"),
+        set("fm.effects.1.key.v", "bought"),
+        set("fm.effects.1.value.v", "true"),
     ]);
-    // The command's own parameter: the event it commits. (EDICT's reference decision module submits the chosen
-    // action's command with these parameters; see the run below.)
-    steps.extend([click("fm.parameters.event_type.add"), set("fm.parameters.event_type.v", "local:sell")]);
     steps.extend([set("fm.goal_contribution", "5"), set("fm.preference", "1")]);
     steps.extend([add("World actions"), set("id", "local:haggle"), set("fm.label", "Haggle"), set("fm.expected_benefit", "3"), set("fm.time_cost", "1")]);
-    steps.extend([click("fm.parameters.event_type.add"), set("fm.parameters.event_type.v", "local:haggle")]);
     // A projection of what an individual the society section makes has done: Ada's sold attribute.
     steps.extend([add("Projections"), set("id", "local:ada_sold"), set("fm.expr.k", "attr"), set("fm.expr.key", "sold"), set("fm.expr.e.v", "individual:1")]);
     drive(&mut studio, steps);
@@ -291,41 +300,49 @@ fn world_actions_are_made_and_edited_in_the_page_and_run_on_edict_alone() {
     let pkg = validate_and_export(&mut studio);
     let sell = pkg.content.actions.iter().find(|a| a.id == "local:sell").expect("sell is in the package");
     assert_eq!((sell.command.as_str(), sell.required_capabilities.clone(), sell.goal_contribution, sell.preference, sell.score()), ("core:emit", vec!["trade".to_string()], 5, 1, 6));
-    assert_eq!(sell.effects.len(), 1);
-    assert_eq!(sell.effects[0].op_type, "core:set_attr");
+    assert_eq!(sell.effects.len(), 2);
+    assert!(sell.effects.iter().all(|e| e.op_type == "core:set_attr"));
     assert!(sell.precondition.is_some());
+    assert_eq!(sell.parameters.get("event_type"), None, "no event type set by hand");
     let haggle = pkg.content.actions.iter().find(|a| a.id == "local:haggle").unwrap();
     assert_eq!((haggle.expected_benefit, haggle.time_cost, haggle.score()), (3, 1, 2));
+    assert_eq!(haggle.parameters.get("event_type"), None);
     assert!(!pkg.content.rotating_intent_order);
 
-    // EDICT alone runs it. Its reference decision module takes decisions from tick 1, the tick the initial state is
-    // reached at: each actor with an active goal and the capability takes the permitted action of highest score,
-    // sell (6 > 2), and the decisions resolve in actor order.
+    // EDICT alone runs it, with no host intent. Its reference decision procedure decides from tick 1, the tick the
+    // initial state is reached at: each actor with an active goal and the capability chooses, from the same state, the
+    // permitted action of highest score, sell (6 > 2), and submits that world action (EDICT 14.3 step 8). The
+    // decisions resolve in actor order, each checked again against the state as it then is (15.3): Ada's sale holds,
+    // commits its two authored effects and its default event type, named after the action; the buyer has then bought,
+    // so Ben's sale is refused at resolution, and nothing of it is committed.
     let mut w = pkg.instantiate(false).unwrap();
+    assert_eq!(w.tick(), 1);
     let at = |w: &edict::World, t: i64| acts(w, &["local:sell", "local:haggle"]).into_iter().filter(|(k, _, _)| *k == t).map(|(_, ty, a)| (ty, a)).collect::<Vec<_>>();
     let pair = |ty: &str, a: &str| (ty.to_string(), a.to_string());
-    assert_eq!(at(&w, 1), [pair("local:sell", "individual:1"), pair("local:sell", "individual:2")]);
-    // The host submits an intent that names the world action for Ada (EDICT 15.2): the precondition holds, so its
-    // command and its effect commit in one transaction at tick 2, before the decisions; the precondition is then
-    // false for Ada, whose decision that tick is haggle, while Ben still sells.
-    let mut intent = host_command("host:sell:1", "local:sell", Value::Map(Default::default()));
-    intent.actor_ref = Some("individual:1".into());
-    w.submit_command(&intent).unwrap();
-    w.step().unwrap();
-    assert_eq!(w.command_status("host:sell:1").unwrap().status, nexus::Status::Completed);
-    assert_eq!(w.state().entities["individual:1"].attrs.get("sold"), Some(&Value::Bool(true)), "the action's effect committed with its command");
-    assert_eq!(w.state().entities["individual:2"].attrs.get("sold"), Some(&Value::Bool(false)));
+    assert_eq!(at(&w, 1), [pair("local:sell", "individual:1")], "one sale, under the action's own name");
+    let ada = w.command_status("auto:1:individual:1:local:sell").unwrap();
+    assert_eq!(ada.status, nexus::Status::Completed, "{ada:?}");
+    assert!(ada.event_refs.len() >= 3, "the command's event and both effects' are the decision's: {:?}", ada.event_refs);
+    let ben = w.command_status("auto:1:individual:2:local:sell").unwrap();
+    assert_eq!((ben.status, ben.code), (nexus::Status::Failed, Some(nexus::ErrorCode::PreconditionFailed)), "{ben:?}");
+    assert_eq!(w.state().entities["individual:1"].attrs.get("sold"), Some(&Value::Bool(true)), "the action's own effect committed with it");
+    assert_eq!(w.state().entities["individual:3"].attrs.get("bought"), Some(&Value::Bool(true)), "its second effect too");
+    assert_eq!(w.state().entities["individual:2"].attrs.get("sold"), Some(&Value::Bool(false)), "nothing of the refused sale");
     assert_eq!(w.projection("local:ada_sold"), Value::Bool(true), "the projection reads the individual's attribute");
-    assert_eq!(at(&w, 2), [pair("local:sell", "individual:1"), pair("local:sell", "individual:2"), pair("local:haggle", "individual:1")], "the host's intent, then the decisions by score");
-    // The same intent again is refused by the precondition, and nothing is committed for it.
+    // The buyer gone, sell is not permitted to anyone: from tick 2 both actors haggle, by its default event type.
+    w.step().unwrap();
+    assert_eq!(at(&w, 2), [pair("local:haggle", "individual:1"), pair("local:haggle", "individual:2")]);
+    // A host intent that names the world action for Ben (EDICT 15.2) is refused by the precondition too, and nothing
+    // is committed for it.
     let events = w.events().len();
-    let mut again = intent.clone();
-    again.operation_id = "host:sell:2".into();
-    w.submit_command(&again).unwrap();
+    let mut intent = host_command("host:sell:2", "local:sell", Value::Map(Default::default()));
+    intent.actor_ref = Some("individual:2".into());
+    w.submit_command(&intent).unwrap();
     w.step().unwrap();
     let refused = w.command_status("host:sell:2").unwrap();
     assert_eq!((refused.status, refused.code), (nexus::Status::Failed, Some(nexus::ErrorCode::PreconditionFailed)), "{refused:?}");
-    assert_eq!(at(&w, 3), [pair("local:sell", "individual:2"), pair("local:haggle", "individual:1")], "only the two decisions: {:?}", &w.events()[events..]);
+    assert_eq!(at(&w, 3), [pair("local:haggle", "individual:1"), pair("local:haggle", "individual:2")], "only the two decisions: {:?}", &w.events()[events..]);
+    assert_eq!(w.state().entities["individual:2"].attrs.get("sold"), Some(&Value::Bool(false)));
 
     // An edit in the page: haggle is worth more, and equal intents rotate.
     let steps = vec![view("Behaviour"), pick("world_action", "local:haggle"), set("fm.expected_benefit", "10"), package(), set("pk.intent_order", "rotating")];
