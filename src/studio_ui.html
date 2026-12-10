@@ -465,7 +465,7 @@ function renderPalette() {
     h("h4", {}, "Add to structure"),
     add("type", "Entity type", () => addDef("entity_types", { id: uniqueId("entity_types", ns + ":thing"), label: "New type", holds_resources: false, attributes: [] }, "entity_type"), "A kind of thing that can exist"),
     add("resource", "Resource", () => addDef("resources", { id: uniqueId("resources", ns + ":resource"), label: "New resource", unit: "unit", precision: 1, allow_debt: false, max_per_account: null }, "resource"), "A counted quantity held in accounts"),
-    add("event", "Event type", () => addDef("event_types", { id: uniqueId("event_types", ns + ":event"), label: "New event", fields: [] }, "event_type"), "A signal your rules emit and react to"),
+    add("event", "Event type", addEventType, "A signal your rules emit and react to"),
     h("p", {}, "Drag from the dot on a type to another type to relate them."),
   ];
   const behaviour = [
@@ -480,6 +480,13 @@ function renderPalette() {
   fill($("palette"), adders, h("div", { id: "library" }, renderLibrary(adders)));
   $("palette").scrollTop = scroll;
 }
+function addEventType() {
+  addDef("event_types", { id: uniqueId("event_types", namespace() + ":event"), label: "New event", fields: [] }, "event_type");
+}
+// In a project without the world module, the shared names (NEXUS's symbol kinds: predicates, capabilities, event
+// types, observer policies and the rest) are defined in the actors and narrative views, in the same sections and
+// with the same forms as the world view's (guidance AA-010, AA-016). A shared definition selected there stays there.
+const sharedHere = (v) => !uses("world") && (v === "actors" || v === "narrative");
 function addDef(section, def, kind) {
   UI.sel = { kind, id: def.id };
   mutate((doc) => { (doc[section] = doc[section] || []).push(def); });
@@ -506,13 +513,13 @@ function addStep() {
 function select(sel) {
   UI.sel = sel;
   if (sel.kind === "entity_type") { UI.typeId = sel.id; }
-  if (["entity_type", "resource", "event_type", "relationship_kind"].includes(sel.kind)) UI.view = "structure";
+  if (["entity_type", "resource", "event_type", "relationship_kind"].includes(sel.kind) && !sharedHere(UI.view)) UI.view = "structure";
   if (["rule", "step"].includes(sel.kind)) UI.view = "behaviour";
   if (["graph", "beat", "edge", "oblig"].includes(sel.kind)) UI.view = "narrative";
   if (["need", "goal", "action", "archetype", "actor", "life_settings", "actor_settings"].includes(sel.kind)) UI.view = "actors";
   if (LIFE[sel.kind] && LIFE[sel.kind].view) UI.view = LIFE[sel.kind].view;
   if (sel.kind === "society_entry") UI.view = "structure";
-  else if (formKind(sel.kind)) UI.view = formKind(sel.kind).view;
+  else if (formKind(sel.kind) && !(formKind(sel.kind).shared && sharedHere(UI.view))) UI.view = formKind(sel.kind).view;
   if (sel.kind === "actor") UI.actor = sel.id;
   render();
 }
@@ -3307,7 +3314,8 @@ function formGroups(v, g) {
   if (!S.forms) return;
   const items = (k) => D(k.section).map((x) => { const id = typeof x === "string" ? x : x.id;
     return libItem({ kind: k.kind, id }, k.color, typeof x === "string" ? x : label(x), null, { badge: badge(k.section + "/" + id) }); });
-  for (const k of S.forms.kinds.filter((k) => k.view === v && uses(k.module || "world"))) g("form." + k.kind, k.plural, items(k), () => addForm(k.kind), k.empty);
+  if (sharedHere(v)) g("form.event_type", "Event types", D("event_types").map((x) => libItem({ kind: "event_type", id: x.id }, "event", label(x), null, { badge: badge("event_types/" + x.id) })), addEventType, "Signals that something happened.");
+  for (const k of S.forms.kinds.filter((k) => (k.view === v && uses(k.module || "world")) || (k.shared && sharedHere(v)))) g("form." + k.kind, k.plural, items(k), () => addForm(k.kind), k.empty);
   if (v !== "structure" || !uses("world")) return;
   const soc = S.forms.society, grouped = new Set(soc.groups.map((x) => x.command));
   const entry = (e) => libItem({ kind: "society_entry", id: e.id }, "inject", e.label || (e.params && (e.params.name || e.params.display_name || e.params.title || e.params.id || e.params.predicate)) || e.id, e.command.replace("core:", ""), { badge: badge("society/" + e.id) });

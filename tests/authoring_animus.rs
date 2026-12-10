@@ -1886,3 +1886,92 @@ fn collectives_fidelity_and_belief_decay_are_made_in_the_page_and_run_on_animus_
     assert_eq!(text(&list(saved.get("fidelity").unwrap(), "rules")[0], "label"), "Watched closely");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ------------------------------------------------------------------------------------------- an actors-only project
+
+/// SC-01.T1 for a project that does not use the world module (guidance AA-010: "Each editor shall support local
+/// definitions for the symbols and schemas needed by its standalone workflow"; AA-016: "Users shall be able to begin
+/// in any editor"). With the world and narrative modules turned off in the page, an actor package that believes,
+/// perceives and requires shared names cannot be exported: they are unresolved. The actors view then has the forms
+/// for them (predicates, capabilities, event types and observer policies, the same sections and forms the world view
+/// uses, so one name has one definition): each is added and one is edited there, the export is a symbol file and an
+/// actor package with no world package, NEXUS alone loads the symbol file and finds each name owned by the project,
+/// and ANIMUS alone loads the package and runs it.
+#[test]
+fn an_actors_only_project_defines_its_shared_names_in_the_actors_view_and_exports_a_symbol_file_nexus_loads_alone() {
+    let dir = temp_dir("actors-only");
+    let mut studio = StudioState::new(Project::create(&dir, "blank").unwrap());
+    let mut steps = vec![package(), set("pk.mod.world", ""), set("pk.mod.narrative", "")];
+    steps.extend(archetype_steps("local:cook", "local:cooking", &["cook:1"]));
+    steps.extend([pick("actor", "cook:1"), set("ac.sees", "local:kitchen")]);
+    steps.extend([add("Goals"), set("id", "local:eat"), set("g.need", ""), click("g.wants.add"), set("g.wants.0.k", "self.fed")]);
+    steps.extend([add("Actions"), set("id", "local:cook_meal"), click("a.pro.add"), set("a.pro.0.k", "self.fed"), set("a.caps", "local:cooking")]);
+    drive(&mut studio, steps);
+    let (_, state) = studio.handle("GET", "/api/state", "");
+    assert_eq!(state.get("doc").and_then(|d| d.get("modules")), Some(&v(r#"{"world": false, "narrative": false, "actors": true}"#)));
+    let (status, reply) = studio.handle("POST", "/api/export", "");
+    assert_eq!(status, 400, "names nobody defines are not exported: {reply:?}");
+    assert!(json::encode(&reply).contains("unresolved"), "{reply:?}");
+
+    // The shared names, in the actors view: the world view has no tab in this project.
+    let steps = vec![
+        view(ACTORS),
+        add("Predicates"),
+        set("id", "fed"),
+        set("fm.type", "bool"),
+        add("Predicates"),
+        set("id", "insulted"),
+        add("Capabilities"),
+        set("id", "local:cooking"),
+        add("Event types"),
+        set("id", "local:insult"),
+        add("Observer policies"),
+        set("id", "local:kitchen"),
+        add("Sensor rules"),
+        set("id", "perception:insult"),
+        set("fm.event_type", "local:insult"),
+        set("fm.predicate.v", "insulted"),
+        set("fm.value.v", "true"),
+    ];
+    let (state, _) = drive_page(&mut studio, steps);
+    assert!(!json::encode(state.get("doc").unwrap()).contains("\"world\":true"), "the world module stays off");
+    // An edit made there: the predicate's label.
+    drive(&mut studio, vec![view(ACTORS), pick("predicate", "fed"), set("fm.label", "Has eaten")]);
+
+    let (_, state) = studio.handle("GET", "/api/state", "");
+    let errors: Vec<_> = diagnostics(&state).into_iter().filter(|(s, _, _)| s == "error").collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let (status, reply) = studio.handle("POST", "/api/export", "");
+    assert_eq!(status, 200, "{reply:?}");
+    let files: Vec<String> = list(&reply, "files").iter().filter_map(Value::as_str).map(str::to_string).collect();
+    assert!(!files.iter().any(|f| f.ends_with(".edictpack.json") || f.ends_with(".cngpack.json")), "no world or narrative package: {files:?}");
+    let read = |end: &str| json::parse(&std::fs::read_to_string(files.iter().find(|f| f.ends_with(end)).unwrap_or_else(|| panic!("{end}: {files:?}"))).unwrap()).unwrap();
+
+    // NEXUS alone: the symbol file loads, and each name is the project's.
+    let mut vocabulary = nexus::Vocabulary::new();
+    vocabulary.add_file(&read(".symbols.json")).expect("NEXUS loads the symbol file alone");
+    for (kind, id) in [
+        (nexus::SymbolKind::Predicate, "fed"),
+        (nexus::SymbolKind::Predicate, "insulted"),
+        (nexus::SymbolKind::Capability, "local:cooking"),
+        (nexus::SymbolKind::Event, "local:insult"),
+        (nexus::SymbolKind::ObserverPolicy, "local:kitchen"),
+    ] {
+        let symbol = vocabulary.get(kind, id).unwrap_or_else(|| panic!("{} {id} is in the symbol file", kind.as_str()));
+        assert_eq!(symbol.owner, "local:project", "{id}");
+    }
+    assert_eq!(vocabulary.get(nexus::SymbolKind::Predicate, "fed").unwrap().label.as_deref(), Some("Has eaten"), "the edit made in the actors view");
+
+    // ANIMUS alone: the package loads and the cook, able to cook, plans its meal; an insult is perceived.
+    let pkg = AgentPackage::from_value(&read(".animuspack.json")).expect("ANIMUS loads the package");
+    let mut k = pkg.instantiate().unwrap();
+    let world = TestWorld::default();
+    k.register_provider(Box::new(world.clone())).unwrap();
+    world.publish(1, "local:insult", "cook:1", Value::Null);
+    k.step(1, 100).unwrap();
+    let sent: Vec<String> = k.take_dispatched().into_iter().filter(|i| i.agent_id == "cook:1").map(|i| i.action_type).collect();
+    assert_eq!(sent, vec!["local:cook_meal".to_string()]);
+    k.step(2, 100).unwrap();
+    assert_eq!(belief(&k, "cook:1", "cook:1", "insulted").map(|b| b.0), Some(Value::Bool(true)));
+    let _ = std::fs::remove_dir_all(&dir);
+}

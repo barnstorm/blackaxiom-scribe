@@ -908,7 +908,15 @@ fn actor_settings() -> Value {
 /// The catalogue the studio page renders the world view's and the actors view's forms from (`GET /api/state`: `forms`).
 pub fn catalog() -> Value {
     let mut kinds = vec![world_action(), projection(), end_condition(), collection(), procedure(), stabilization_rule(), invariant()];
-    kinds.extend(shared_kinds());
+    // The shared symbol kinds are NEXUS's, not the world's: a kind marked `shared` is listed in the world view, and in
+    // a project without the world module in the actors and narrative views, so a project that uses one engine defines
+    // the names its package needs where it works (guidance AA-010, AA-016). One section and one form either way.
+    kinds.extend(shared_kinds().into_iter().map(|mut k| {
+        if let Value::Map(m) = &mut k {
+            m.insert("shared".into(), true.into());
+        }
+        k
+    }));
     for k in &mut kinds {
         if let Value::Map(m) = k {
             m.insert("module".into(), s("world"));
