@@ -15,6 +15,7 @@
 //   {"do": "set", "fk": "fm.preference", "value": "5"}      change a control in the inspector (input, select, checkbox)
 //   {"do": "click", "fk": "fm.precondition.add"}            click a control in the inspector
 //   {"do": "package"}                                       open the project settings (the top bar's project button)
+//   {"do": "see", "text": "..."}                            the inspector shows this text (a problem at the definition)
 // Writes {doc, posts, toasts, selected, log} to out.json; exits 1 with the reason when a step cannot be done.
 "use strict";
 const fs = require("fs");
@@ -160,6 +161,9 @@ function inInspector(fk) {
       } else if (el.getAttribute("type") === "checkbox") el.checked = !!st.value;
       else el.value = st.value;
       el.fire("change");
+    } else if (st.do === "see") {
+      const shown = ids.insp ? ids.insp.textContent : "";
+      if (!shown.includes(st.text)) fail(where + ": the inspector does not show " + JSON.stringify(st.text) + "; it shows " + JSON.stringify(shown.slice(0, 600)));
     } else if (st.do === "click") {
       inInspector(st.fk).click();
     } else fail(where + ": unknown step");

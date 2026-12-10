@@ -658,3 +658,152 @@ fn shared_symbol_kinds_are_made_in_the_page_and_resolve_for_nexus_and_edict_alon
     assert_eq!(changed, ["stocked"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn see(text: &str) -> Value {
+    step(&[("do", "see"), ("text", text)])
+}
+
+/// A blank project with `sections` (a JSON object of sections) put in, made through the studio's document path.
+fn studio_with(name: &str, template: &str, sections: &str) -> (std::path::PathBuf, StudioState) {
+    let dir = temp_dir(name);
+    let mut studio = StudioState::new(Project::create(&dir, template).unwrap());
+    let mut doc = studio.project.doc.clone();
+    if let (Value::Map(m), Value::Map(add)) = (&mut doc, json::parse(sections).unwrap()) {
+        for (k, v) in add {
+            if let (Some(Value::Map(old)), Value::Map(new)) = (m.get_mut(&k), &v) {
+                old.extend(new.clone());
+            } else {
+                m.insert(k, v);
+            }
+        }
+    }
+    let (status, reply) = studio.handle("POST", "/api/doc", &json::encode(&Value::map([("doc", doc)])));
+    assert_eq!(status, 200, "{reply:?}");
+    (dir, studio)
+}
+
+/// Asserts each `(path, severity, source, words)` is among the studio's diagnostics, and that export is refused.
+fn reported(studio: &mut StudioState, expected: &[(&str, &str, &str, &str)]) {
+    let (_, state) = studio.handle("GET", "/api/state", "");
+    let all: Vec<(String, String, String, String)> = list(&state, "diagnostics").iter().map(|d| (text(d, "path").into(), text(d, "severity").into(), text(d, "source").into(), text(d, "message").into())).collect();
+    for (path, severity, source, words) in expected {
+        assert!(
+            all.iter().any(|(p, s, src, m)| p == path && s == severity && src == source && m.contains(words)),
+            "expected {severity} from {source} at {path} saying {words:?}; got {all:#?}"
+        );
+    }
+    let (status, _) = studio.handle("POST", "/api/export", "");
+    assert_eq!(status, 400, "an export with these problems is refused");
+}
+
+/// SC-01.T3, first sentence: an invalid definition of each kind this batch authors produces an actionable
+/// diagnostic: an error or a warning that names the definition and, where one field is wrong, the field
+/// (`world_actions/<id>/goal_contribution`, `projections/<id>/expr`), says what is wrong in words, and says who
+/// objected (EDICT's own parser or world, the editor's reference check, or NEXUS's vocabulary). Export is refused
+/// while any stands, and the page shows each in the definition's own form.
+#[test]
+fn invalid_edict_definitions_are_reported_at_the_definition_and_shown_in_its_form() {
+    // Definitions EDICT or NEXUS refuse, or that would read as unknown or 0 at run time.
+    let (dir, mut studio) = studio_with(
+        "invalid",
+        "blank",
+        r#"{
+          "project": {"profile": "persistent_society"},
+          "resources": [{"id": "local:coin", "label": "Coin"}, {"id": "local:rotting", "label": "Rotting", "expiry_ticks": -3}],
+          "world_actions": [
+            {"id": "local:bad_command", "command": "core:nonsense", "inputs": []},
+            {"id": "local:bad_score", "command": "core:emit", "inputs": [], "goal_contribution": "high"},
+            {"id": "local:bad_caps", "command": "core:emit", "inputs": [], "required_capabilities": "haul"},
+            {"id": "local:bad_effect", "command": "core:emit", "inputs": [],
+             "effects": [{"type": "core:transfer", "args": {"from": "account:a", "to": "account:b", "resource": "local:coin"}}]}
+          ],
+          "projections": [
+            {"id": "local:no_expr"},
+            {"id": "local:event_read", "expr": {"event_field": "quantity"}},
+            {"id": "local:no_resource", "expr": {"balance": {"account": "account:a", "resource": "local:nothing"}}}
+          ],
+          "conditions": [
+            {"id": "local:bad_terminal", "when": {"lit": true}, "terminal": "yes"},
+            {"id": "local:ghost", "when": {"op": "eq", "args": [{"attr": {"entity": "ghost:1", "key": "open"}}, true]}}
+          ],
+          "intent_order": "random",
+          "predicates": [{"id": "odd", "type": "decimal"}],
+          "time_types": [{"id": "local:week", "ticks": 7, "unit": "fortnight"}, {"id": "local:month", "ticks": 30}, {"id": "local:month", "ticks": 31}],
+          "result_types": [{"id": "local:delivery", "fields": [{"name": "count", "type": "int", "unit": "box"}]}],
+          "host_actions": [{"id": "local:unload", "result": "local:nothing", "authority": "nowhere"}],
+          "society": [{"id": "setup:nameless", "command": "core:create_place", "params": {"id": "place:1"}}]
+        }"#,
+    );
+    reported(
+        &mut studio,
+        &[
+            ("world_actions/local:bad_command", "error", "runtime", "unknown action command"),
+            ("world_actions/local:bad_score/goal_contribution", "error", "editor", "whole number"),
+            ("world_actions/local:bad_caps", "error", "runtime", "required_capabilities must be a list"),
+            ("world_actions/local:bad_effect/effects/0", "error", "editor", "core:transfer needs \"quantity\""),
+            ("projections/local:no_expr", "error", "runtime", "a projection needs expr"),
+            ("projections/local:event_read/expr", "error", "editor", "an event field can only be read where an event triggers the evaluation"),
+            ("projections/local:no_resource/expr", "error", "editor", "resource \"local:nothing\" is not defined"),
+            ("conditions/local:bad_terminal", "error", "runtime", "condition terminal must be a boolean"),
+            ("conditions/local:ghost/when", "error", "editor", "entity \"ghost:1\" is not defined"),
+            ("intent_order", "error", "editor", "stable or rotating"),
+            ("resources/local:rotting", "error", "runtime", "expiry_ticks must be a positive integer"),
+            ("predicates/odd", "error", "vocabulary", "unknown field type"),
+            ("time_types/local:week", "warning", "vocabulary", "unresolved unit `fortnight`"),
+            ("time_types/local:month", "error", "vocabulary", "already has a different definition"),
+            ("result_types/local:delivery", "warning", "vocabulary", "unresolved unit `box`"),
+            ("host_actions/local:unload", "warning", "vocabulary", "unresolved result_type `local:nothing`"),
+            ("host_actions/local:unload", "warning", "vocabulary", "unresolved authority_scope `nowhere`"),
+            ("society/setup:nameless", "error", "editor", "name"),
+        ],
+    );
+    // The page shows each where the author edits it.
+    drive(
+        &mut studio,
+        vec![
+            view("Behaviour"),
+            pick("world_action", "local:bad_score"),
+            see("goal_contribution must be a whole number"),
+            pick("projection", "local:event_read"),
+            see("an event field can only be read"),
+            pick("end_condition", "local:ghost"),
+            see("entity \"ghost:1\" is not defined"),
+            view("Structure"),
+            pick("time_type", "local:week"),
+            see("unresolved unit `fortnight`"),
+            pick("host_action", "local:unload"),
+            see("unresolved result_type `local:nothing`"),
+            pick("society_entry", "setup:nameless"),
+            see("name"),
+            pick("resource", "local:rotting"),
+            see("expiry_ticks must be a positive integer"),
+        ],
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // A society entry that is well formed and that the world refuses when it reaches its initial state: the
+    // refusal is reported on the entry, by the world.
+    let (dir, mut studio) = studio_with(
+        "invalid-society",
+        "blank",
+        r#"{"project": {"profile": "persistent_society"},
+            "society": [{"id": "setup:ghost", "command": "core:appoint", "params": {"office": "office:none", "individual": "individual:none"}}]}"#,
+    );
+    reported(&mut studio, &[("society/setup:ghost", "error", "runtime", "office:none")]);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // A declared conserved total the world does not hold is refused by EDICT's invariant check, at the field.
+    let (dir, mut studio) = studio_with("invalid-total", "stock", r#"{}"#);
+    let mut doc = studio.project.doc.clone();
+    if let Value::Map(m) = &mut doc {
+        if let Some(Value::List(res)) = m.get_mut("resources") {
+            if let Value::Map(r) = &mut res[0] {
+                r.insert("conserved_total".into(), 100.into());
+            }
+        }
+    }
+    studio.handle("POST", "/api/doc", &json::encode(&Value::map([("doc", doc)])));
+    reported(&mut studio, &[("resources/example:widget/conserved_total", "error", "runtime", "differs from declared conserved total 100")]);
+    drive(&mut studio, vec![view("Structure"), pick("resource", "example:widget"), see("differs from declared conserved total 100")]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

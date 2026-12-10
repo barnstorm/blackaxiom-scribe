@@ -540,12 +540,52 @@ pub fn full_vocabulary(doc: &Value) -> (Vocabulary, Vec<Diagnostic>) {
             diags.push(Diagnostic {
                 severity: Severity::Error,
                 source: "vocabulary",
-                path: format!("{}/{}", s.kind.as_str(), s.id),
+                path: definition_path(doc, &format!("{}/{}", s.kind.as_str(), s.id)),
                 message: e.message,
             });
         }
     }
     (vocab, diags)
+}
+
+/// The sections of the project document that define symbols of each kind, in the order they are searched.
+fn sections_of(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "entity_type" => &["entity_types"],
+        "attribute" => &["attributes"],
+        "resource" => &["resources"],
+        "unit" => &["units"],
+        "relationship" => &["relationship_kinds"],
+        "predicate" => &["predicates"],
+        "action" => &["world_actions", "actions", "host_actions"],
+        "result_type" => &["result_types"],
+        "event" => &["event_types"],
+        "capability" => &["capabilities"],
+        "authority_scope" => &["authority_scopes"],
+        "time_type" => &["time_types"],
+        "observer_policy" => &["observer_policies"],
+        "transition" => &["transitions"],
+        _ => &[],
+    }
+}
+
+/// The document path of a symbol definition that NEXUS names `<kind>/<id>` (a name a definition uses, or a
+/// definition refused): `<section>/<id>` in the section that defines it, so the studio shows it in that
+/// definition's form. An attribute declared on an entity type is that type's. A name no section defines is
+/// returned as it came.
+pub(crate) fn definition_path(doc: &Value, at: &str) -> String {
+    let Some((kind, id)) = at.split_once('/') else { return at.to_string() };
+    let has = |section: &str| list(doc, section).iter().any(|x| x.as_str() == Some(id) || text(x, "id") == id || (section == "attributes" && text(x, "key") == id));
+    if let Some(section) = sections_of(kind).iter().find(|s| has(s)) {
+        return format!("{section}/{id}");
+    }
+    if kind == "attribute" {
+        let declares = |t: &&Value| list(t, "attributes").iter().any(|a| a.as_str() == Some(id) || text(a, "key") == id);
+        if let Some(t) = list(doc, "entity_types").iter().find(declares) {
+            return format!("entity_types/{}", text(t, "id"));
+        }
+    }
+    at.to_string()
 }
 
 /// Extracts `unresolved` references from an engine's `check_vocabulary` error.

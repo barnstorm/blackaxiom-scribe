@@ -114,7 +114,8 @@ pub fn build_in(dir: Option<&Path>, local: &Value) -> Build {
         }
     };
 
-    record_unresolved("vocabulary", full_vocab.unresolved_in_definitions());
+    // NEXUS places a name a definition uses at `<kind>/<id>`; the studio shows it at the definition's own path.
+    record_unresolved("vocabulary", full_vocab.unresolved_in_definitions().into_iter().map(|r| nexus::Reference::new(r.kind, &r.id, &symbols::definition_path(doc, &r.at))).collect());
     if let Some(pkg) = world.as_ref().and_then(|w| w.package.as_ref()) {
         if let Err(e) = pkg.check_vocabulary(&full_vocab) {
             record_unresolved("world", symbols::unresolved_from_error(&e));

@@ -433,15 +433,28 @@ pub fn compile(doc: &Value) -> Compiled {
             Some("rotating") => p.content.rotating_intent_order = true,
             Some(other) => d.error("intent_order", format!("intent_order is stable or rotating, not {other:?}")),
         }
-        // Derived values and end-of-week conditions, evaluated by the world in phase 9, in this order.
+        // Derived values and end-of-week conditions, evaluated by the world in phase 9, in this order. They read
+        // the committed state and no event, so what they name must resolve, as a check's must: the world would read
+        // an unknown entity as unknown and an undefined resource's balance as 0.
+        let state_only = ExprCtx { fields: None, in_event: false, strict: true };
         for x in list(doc, "projections") {
-            if let Err(e) = p.content.add_projection(&without(x, &["label", "note"])) {
-                d.runtime(&format!("projections/{}", text(x, "id")), e.message);
+            let path = format!("projections/{}", text(x, "id"));
+            match p.content.add_projection(&without(x, &["label", "note"])) {
+                Err(e) => d.runtime(&path, e.message),
+                Ok(()) => {
+                    let expr = &p.content.projections.last().expect("projection just added").expr;
+                    check_expr(expr, &state_only, &ix, &format!("{path}/expr"), &mut d);
+                }
             }
         }
         for x in list(doc, "conditions") {
-            if let Err(e) = p.content.add_condition(&without(x, &["label", "note"])) {
-                d.runtime(&format!("conditions/{}", text(x, "id")), e.message);
+            let path = format!("conditions/{}", text(x, "id"));
+            match p.content.add_condition(&without(x, &["label", "note"])) {
+                Err(e) => d.runtime(&path, e.message),
+                Ok(()) => {
+                    let when = &p.content.conditions.last().expect("condition just added").when;
+                    check_expr(when, &state_only, &ix, &format!("{path}/when"), &mut d);
+                }
             }
         }
         // Events only those present may read: an event type marked `witnessed`, or an engine event type listed
@@ -494,7 +507,7 @@ pub fn compile(doc: &Value) -> Compiled {
             match p.instantiate(false) {
                 Ok(w) => match w.check_invariants() {
                     Ok(()) => out_package = Some(p),
-                    Err(e) => d.runtime("entities", format!("initial state violates an engine invariant: {}", e.message)),
+                    Err(e) => d.runtime(&invariant_path(&e.message, &resources), format!("initial state violates an engine invariant: {}", e.message)),
                 },
                 Err(e) => {
                     let op = e.details.get("operation_id").and_then(Value::as_str).unwrap_or("");
@@ -504,6 +517,18 @@ pub fn compile(doc: &Value) -> Compiled {
         }
     }
     Compiled { diagnostics: d.0, package: out_package, rule_order }
+}
+
+/// Where an invariant the initial state breaks was declared: a resource's conservation (EDICT 12.2: "conservation
+/// violated for <resource>: account total .. differs from ..") is its `conserved_total` or `conserved` field; any
+/// other invariant is the initial state's (`entities`).
+fn invariant_path(message: &str, resources: &BTreeMap<&str, &Value>) -> String {
+    let Some(rest) = message.strip_prefix("conservation violated for ") else { return "entities".into() };
+    let Some((res, why)) = rest.split_once(": account total") else { return "entities".into() };
+    if !resources.contains_key(res) {
+        return "entities".into();
+    }
+    format!("resources/{res}/{}", if why.contains("declared conserved total") { "conserved_total" } else { "conserved" })
 }
 
 fn field_names(v: &Value, list_key: &str, name_key: &str, path: &str, d: &mut Diags) {
@@ -674,6 +699,12 @@ fn check_world_action(a: &edict::ActionDef, doc: &Value, ix: &Index, path: &str,
     });
     if fields.is_none() {
         d.warn(&format!("{path}/inputs"), "list the parameters an intent supplies, so their use can be checked");
+    }
+    // EDICT reads a score term that is not a whole number as 0 (EDICT 14.3's score), so it is caught here.
+    for (term, _, _) in crate::forms::SCORE_TERMS {
+        if let Some(v) = doc.get(term).filter(|v| !matches!(v, Value::Int(_) | Value::Null)) {
+            d.error(&format!("{path}/{term}"), format!("{term} must be a whole number, not {}; the world would read it as 0", json::encode(v)));
+        }
     }
     let cx = ExprCtx { fields, in_event: true, strict: false };
     if let Some(c) = &a.precondition {
