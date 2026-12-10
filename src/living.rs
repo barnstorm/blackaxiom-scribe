@@ -67,6 +67,21 @@
 //!
 //! The report lists each tick's events (with the world's id of each), intents (with their basis), outcomes and
 //! narrative requests, then each expectation with pass or fail.
+//!
+//! A run can be recorded ('record'): the run is the same, and the record ('scribe.run_record') keeps beside its
+//! report what an inspector reads ('crate::inspect'):
+//! - 'export': the exported packages the run opened, so a checkpoint loads without the project;
+//! - 'events': the history. Every entry of the world's, the agency's and the narrative's journals and every call
+//!   the stand-in host made, each {seq, tick, component, id, type, actor, entities, correlation, causes, intent,
+//!   occurrence, payload}: the actor's intent and the narrative's occurrence it belongs to are named on it. A host
+//!   row says 'when' it was made: before the tick's step (a step of the run) or after it (an answer);
+//! - 'frontiers': where the run stood at its start and after every tick, {tick, world, hashes}: the world's
+//!   frontier and each component's canonical state hash;
+//! - 'checkpoints': the session's save at the start, after every 'checkpoint_every' ticks (1 unless stated) and at
+//!   the end, {tick, hashes, block, stand}; 'stand' is what the stand-in host itself was in the middle of;
+//! - 'recording': the session's own recording ('Session::export_recording'), which two runs are compared by.
+//! A recorded run can be carried on from one of its checkpoints in a session of its own ('resume'); the record it
+//! was carried on from is only read.
 
 use crate::workspace::{list, text, uses};
 use crate::Build;
@@ -76,6 +91,14 @@ use nexus::json;
 use nexus::{ErrorCode, NexusError, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The fields of a value that is an object, to change them.
+fn map_mut(v: &mut Value) -> Option<&mut BTreeMap<String, Value>> {
+    match v {
+        Value::Map(m) => Some(m),
+        _ => None,
+    }
+}
 
 fn count_ok(e: &Value, n: i64) -> bool {
     e.get("min").and_then(Value::as_int).map_or(true, |m| n >= m) && e.get("max").and_then(Value::as_int).map_or(true, |m| n <= m)
@@ -98,6 +121,28 @@ struct Awaiting {
     ok: bool,
     code: String,
     measures: Value,
+}
+
+impl Awaiting {
+    fn to_value(&self) -> Value {
+        Value::map([
+            ("intent", self.intent.as_str().into()),
+            ("commands", Value::List(self.commands.iter().map(|c| c.as_str().into()).collect())),
+            ("ok", self.ok.into()),
+            ("code", self.code.as_str().into()),
+            ("measures", self.measures.clone()),
+        ])
+    }
+
+    fn from_value(v: &Value) -> Awaiting {
+        Awaiting {
+            intent: text(v, "intent").to_string(),
+            commands: list(v, "commands").iter().filter_map(Value::as_str).map(str::to_string).collect(),
+            ok: v.get("ok").and_then(Value::as_bool).unwrap_or(false),
+            code: text(v, "code").to_string(),
+            measures: v.get("measures").cloned().unwrap_or(Value::Null),
+        }
+    }
 }
 
 /// A value with "$actor" and "{name}" filled in from an intent.
@@ -177,7 +222,7 @@ fn release(s: &mut Session, actor: &str, report: &Value) -> Result<(), NexusErro
 }
 
 /// A temporary export folder (what scribe export writes, for the run's graphs), removed when the run ends.
-struct Export(std::path::PathBuf);
+pub(crate) struct Export(pub(crate) std::path::PathBuf);
 
 impl Drop for Export {
     fn drop(&mut self) {
@@ -187,8 +232,355 @@ impl Drop for Export {
 
 static RUNS: AtomicU64 = AtomicU64::new(0);
 
+/// A living run made ready: the project exported as a host loads it, in a folder of its own, and what the report
+/// says ran.
+struct Prepared {
+    export: Export,
+    world_id: String,
+    graphs: Vec<String>,
+    seed: u64,
+    until: i64,
+    packages: Value,
+}
+
+impl Prepared {
+    fn folder(&self) -> Result<&str, String> {
+        self.export.0.to_str().ok_or_else(|| "the temporary export folder is not a valid path".to_string())
+    }
+}
+
 /// As run, with the project's seed replaced (calibration runs the same run over many seeds).
 pub fn run_seeded(build: &Build, doc: &Value, spec: &Value, seed: Option<u64>) -> Result<Value, String> {
+    let p = prepare(build, doc, spec, seed)?;
+    run_session(doc, spec, p.folder()?, &p.world_id, p.graphs.clone(), p.seed, p.until, p.packages.clone(), Plan::default()).map(|(report, _)| report)
+}
+
+/// The format of a recorded living run.
+pub const RECORD_FORMAT: &str = "scribe.run_record";
+pub const RECORD_FORMAT_VERSION: i64 = 1;
+
+/// Runs one living run as `run` does and returns the record of it (the module's header gives its parts): the report
+/// is the one `run` gives. `options`: `seed` (the project's unless stated) and `checkpoint_every` (a checkpoint
+/// after every so many ticks; 1 unless stated).
+pub fn record(build: &Build, doc: &Value, spec: &Value, options: &Value) -> Result<Value, String> {
+    let seed = options.get("seed").and_then(Value::as_int).map(|s| s.max(0) as u64);
+    let every = match options.get("checkpoint_every") {
+        None | Some(Value::Null) => 1,
+        Some(Value::Int(n)) if *n >= 1 => *n,
+        Some(other) => return Err(format!("checkpoint_every is a number of ticks, 1 or more, not {}", json::encode(other))),
+    };
+    let p = prepare(build, doc, spec, seed)?;
+    let files = Value::Map(crate::imports::export_documents(build, doc)?.into_iter().collect());
+    let (report, kept) = run_session(doc, spec, p.folder()?, &p.world_id, p.graphs.clone(), p.seed, p.until, p.packages.clone(), Plan { keep: Some(every), ..Plan::default() })?;
+    // What the stand-in host answers from: the project's declarations of who becomes an actor.
+    let host = Value::map([("promotions", Value::List(list(doc, "promotions").to_vec()))]);
+    Ok(record_value(&p.world_id, &p.graphs, spec, host, files, report, kept.ok_or("the run kept no record")?, Value::Null))
+}
+
+/// A record as data. Its `id` names the course of the run: what ran, the run as stated, and every frontier it
+/// stood at.
+pub(crate) fn record_value(world_id: &str, graphs: &[String], spec: &Value, host: Value, files: Value, report: Value, kept: Kept, branched_from: Value) -> Value {
+    let manifest = report.get("manifest").cloned().unwrap_or(Value::Null);
+    let frontiers = Value::List(kept.frontiers);
+    let id = json::hash(&Value::map([("manifest", manifest.clone()), ("spec", spec.clone()), ("frontiers", frontiers.clone()), ("branched_from", branched_from.clone())]));
+    Value::map([
+        ("format", RECORD_FORMAT.into()),
+        ("format_version", RECORD_FORMAT_VERSION.into()),
+        ("id", id.into()),
+        ("manifest", manifest),
+        ("world_id", world_id.into()),
+        ("graphs", Value::List(graphs.iter().map(|g| g.as_str().into()).collect())),
+        ("spec", spec.clone()),
+        ("host", host),
+        ("export", Value::map([("files", files)])),
+        ("report", report),
+        ("events", Value::List(kept.events)),
+        ("frontiers", frontiers),
+        ("checkpoint_every", kept.every.into()),
+        ("checkpoints", Value::List(kept.checkpoints)),
+        ("recording", kept.recording),
+        ("branched_from", branched_from),
+    ])
+}
+
+/// What a recorded run keeps beside its report.
+pub(crate) struct Kept {
+    /// A checkpoint was made after every so many ticks.
+    pub every: i64,
+    pub events: Vec<Value>,
+    pub frontiers: Vec<Value>,
+    pub checkpoints: Vec<Value>,
+    /// The session's own recording (`Session::export_recording`).
+    pub recording: Value,
+}
+
+/// How the session of a living run starts and what is kept of it.
+#[derive(Default)]
+pub(crate) struct Plan<'a> {
+    /// Record the run, with a checkpoint after every so many ticks.
+    pub keep: Option<i64>,
+    /// Start from a checkpoint of a recorded run, not from the export's beginning.
+    pub from: Option<From>,
+    /// Given the session when the run has stopped: the state at that frontier is read through it.
+    pub read: Option<&'a mut dyn FnMut(&Session)>,
+}
+
+/// A checkpoint of a recorded run to carry on from, with what the record holds of the run up to it.
+pub(crate) struct From {
+    /// The tick the recorded run started at.
+    start: i64,
+    tick: i64,
+    block: Value,
+    /// The component hashes the record holds for that frontier: the loaded session must stand there.
+    hashes: Value,
+    stand: Value,
+    /// The report's ticks and the history's agency, narrative and host rows up to the checkpoint.
+    ticks: Vec<Value>,
+    agency: Vec<Value>,
+    narrative: Vec<Value>,
+    host: Vec<Value>,
+    frontiers: Vec<Value>,
+    checkpoints: Vec<Value>,
+}
+
+static RESUMES: AtomicU64 = AtomicU64::new(0);
+
+/// The record's own export, written to a folder of its own (removed when the value is dropped): what a session of
+/// that run opens.
+pub(crate) fn materialise(record: &Value) -> Result<Export, String> {
+    let files = record.get("export").and_then(|e| e.get("files")).and_then(Value::as_map).filter(|m| !m.is_empty()).ok_or("the record holds no exported packages")?;
+    let dir = std::env::temp_dir().join(format!("scribe-record-{}-{}", std::process::id(), RESUMES.fetch_add(1, Ordering::Relaxed)));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let export = Export(dir);
+    for (name, value) in files {
+        if name.contains(['/', '\\']) || name.contains("..") {
+            return Err(format!("the record's exported file {name:?} is not a file name"));
+        }
+        std::fs::write(export.0.join(name), json::encode(value)).map_err(|e| format!("{name}: {e}"))?;
+    }
+    Ok(export)
+}
+
+/// Carries a recorded run on from `checkpoint` (one of the record's own) in a session of its own, as `spec` says
+/// (the record's run, or that run changed after the checkpoint): the record's export is written to `folder`'s
+/// place by `materialise`, the checkpoint's save is loaded into a fresh session there, and the stand-in host goes on
+/// from what it was in the middle of. The loaded session must stand where the record says that frontier stood
+/// (`CHECKPOINT_INVALID` otherwise, and nothing runs). The record is only read. With `keep`, the run from the
+/// checkpoint on is recorded: its history, frontiers and checkpoints begin with the record's own up to the
+/// checkpoint, and its session recording starts at the checkpoint.
+pub(crate) fn resume(record: &Value, folder: &str, checkpoint: &Value, spec: &Value, keep: Option<i64>, read: Option<&mut dyn FnMut(&Session)>) -> Result<(Value, Option<Kept>), String> {
+    let tick = checkpoint.get("tick").and_then(Value::as_int).ok_or("the checkpoint names no tick")?;
+    let start = list(record, "frontiers").first().and_then(|f| f.get("tick")).and_then(Value::as_int).ok_or("the record holds no frontier")?;
+    let stand = checkpoint.get("stand").cloned().unwrap_or(Value::Null);
+    let upto = |key: &str| -> Vec<Value> { list(record, key).iter().filter(|x| x.get("tick").and_then(Value::as_int).map_or(false, |t| t <= tick)).cloned().collect() };
+    // The history rows of one component that were there when the checkpoint was made.
+    let rows = |component: &str| -> Vec<Value> {
+        let n = stand.get("journal").and_then(|j| j.get(component)).and_then(Value::as_int).unwrap_or(0).max(0) as usize;
+        list(record, "events").iter().filter(|r| text(r, "component") == component).take(n).cloned().collect()
+    };
+    // The report's ticks up to the checkpoint. What became of an intent the host carried out is the carried-on
+    // run's to say: the record's report says what became of it by the record's own end.
+    let mut ticks: Vec<Value> = record.get("report").map(|r| list(r, "ticks").iter().filter(|t| t.get("tick").and_then(Value::as_int).map_or(false, |n| n <= tick)).cloned().collect()).unwrap_or_default();
+    for t in ticks.iter_mut() {
+        if let Some(Value::List(intents)) = map_mut(t).and_then(|m| m.get_mut("intents")) {
+            for i in intents.iter_mut().filter(|i| text(i, "route") == "host") {
+                if let Some(m) = map_mut(i) {
+                    m.insert("status".into(), "host".into());
+                }
+            }
+        }
+    }
+    let from = From {
+        start,
+        tick,
+        block: checkpoint.get("block").cloned().unwrap_or(Value::Null),
+        hashes: checkpoint.get("hashes").cloned().unwrap_or(Value::Null),
+        ticks,
+        agency: rows("agency"),
+        narrative: rows("narrative"),
+        host: rows("host"),
+        frontiers: upto("frontiers"),
+        checkpoints: upto("checkpoints"),
+        stand,
+    };
+    let manifest = record.get("manifest").cloned().unwrap_or(Value::Null);
+    let seed = manifest.get("seed").and_then(Value::as_int).unwrap_or(1).max(0) as u64;
+    let graphs: Vec<String> = list(record, "graphs").iter().filter_map(|g| g.as_str().map(str::to_string)).collect();
+    // A run carried on may stop where it starts: the state at the checkpoint itself is read that way.
+    let until = spec.get("until").and_then(Value::as_int).unwrap_or(1).max(0);
+    let host = record.get("host").cloned().unwrap_or(Value::Null);
+    run_session(&host, spec, folder, text(record, "world_id"), graphs, seed, until, manifest, Plan { keep, from: Some(from), read })
+}
+
+/// One slot's journal over the whole run, as history rows. A loaded session's journal may start afresh (the
+/// agency's is not in its checkpoint), so what was read before a load is kept, and a loaded session's journal is
+/// read from where it stood at the load.
+#[derive(Default)]
+struct Log {
+    rows: Vec<Value>,
+    cursor: u64,
+}
+
+impl Log {
+    /// The entries the slot's journal gained since it was last read, through the contract as a host reads them.
+    fn gained(&mut self, s: &Session, slot: &str) -> Vec<Value> {
+        let mut out = Vec::new();
+        while let Ok(page) = s.provider_events(slot, self.cursor, 4096) {
+            let events = list(&page, "events");
+            let next = page.get("next_cursor").and_then(Value::as_int).unwrap_or(0).max(0) as u64;
+            out.extend(events.iter().cloned());
+            if events.is_empty() || next <= self.cursor {
+                break;
+            }
+            self.cursor = next;
+        }
+        out
+    }
+
+    fn read(&mut self, s: &Session, slot: &str) {
+        let gained = self.gained(s, slot);
+        self.rows.extend(gained.iter().map(|e| journal_row(slot, e)));
+    }
+
+    /// After a load: what the loaded session's journal holds is in the rows already.
+    fn skip(&mut self, s: &Session, slot: &str) {
+        self.cursor = 0;
+        let _ = self.gained(s, slot);
+    }
+}
+
+/// A journal entry as a row of the history.
+fn journal_row(component: &str, e: &Value) -> Value {
+    let field = |k: &str| e.get(k).cloned().unwrap_or(Value::Null);
+    let ids = |k: &str| e.get(k).filter(|v| v.as_list().is_some()).cloned().unwrap_or(Value::List(Vec::new()));
+    Value::map([
+        ("component", component.into()),
+        ("tick", field("tick")),
+        ("id", field("event_id")),
+        ("type", field("type")),
+        ("actor", field("actor_id")),
+        ("entities", ids("subject_ids")),
+        ("correlation", field("correlation_id")),
+        ("causes", ids("cause_event_ids")),
+        ("intent", Value::Null),
+        ("occurrence", Value::Null),
+        ("payload", field("payload")),
+    ])
+}
+
+/// A call the stand-in host made, as a row of the history: `when` is "before" the tick's step (a step of the run)
+/// or "after" it (an answer to what the tick asked of the host).
+fn host_row(tick: i64, when: &str, call: &str, id: &str, actor: &str, intent: Option<&str>, payload: Value) -> Value {
+    let s = |x: &str| if x.is_empty() { Value::Null } else { x.into() };
+    Value::map([
+        ("component", "host".into()),
+        ("tick", tick.into()),
+        ("when", when.into()),
+        ("id", s(id)),
+        ("type", call.into()),
+        ("actor", s(actor)),
+        ("entities", Value::List(Vec::new())),
+        ("correlation", Value::Null),
+        ("causes", Value::List(Vec::new())),
+        ("intent", intent.map_or(Value::Null, Value::from)),
+        ("occurrence", Value::Null),
+        ("payload", payload),
+    ])
+}
+
+/// Where a session stands: {tick, world, hashes}: the world's frontier and each component's canonical state hash.
+fn frontier_row(s: &Session) -> Result<Value, String> {
+    Ok(Value::map([("tick", s.tick().into()), ("world", s.world_frontier().map_err(|e| e.message)?.to_value()), ("hashes", s.state_hashes())]))
+}
+
+/// One value of a world's authoritative state, asked through the contract as a host asks.
+fn world_value(s: &Session, q: nexus::SharedQuery) -> Option<Value> {
+    s.query("world", &q.to_value()).ok().and_then(|p| list(&p, "items").first().and_then(|i| i.get("value")).cloned())
+}
+
+/// The accounts an entity holds (or the one account named).
+fn accounts_of<'a>(world: &'a edict::World, who: &str) -> Vec<&'a edict::state::Account> {
+    world.state().accounts.values().filter(|a| a.id == who || a.owner == who).collect()
+}
+
+/// The goal each actor pursues, as the agency answers its state query.
+fn goals_of(s: &Session) -> BTreeMap<String, Value> {
+    s.query("agency", &Value::map([])).ok().map(|p| list(&p, "items").iter().map(|a| (text(a, "agent_id").to_string(), a.get("current_goal").cloned().unwrap_or(Value::Null))).collect()).unwrap_or_default()
+}
+
+/// A plan an actor holds, as the report shows it.
+fn plan_value(p: &animus::motivation::ActivePlan) -> Value {
+    Value::map([("goal", p.goal_id.as_str().into()), ("steps", Value::List(p.steps.iter().map(|x| x.as_str().into()).collect())), ("next_step", (p.next_step as i64).into()), ("valid", p.valid.into())])
+}
+
+/// One value of a session's state, asked as an expectation names it: `attribute` (`entity`, `key`), `fact`
+/// (`subject`, `predicate`), `balance` (`entity` or `account`, `resource`), `goal` (`actor`), `plan` (`actor`),
+/// `belief` (`actor`, `fact`) and `development` (the instances of `graph`, or of every graph). Null where the state
+/// holds none.
+pub(crate) fn read_state(s: &Session, q: &Value) -> Result<Value, String> {
+    let need = |k: &str| -> Result<&str, String> { Some(text(q, k)).filter(|v| !v.is_empty()).ok_or_else(|| format!("UNSUPPORTED_QUERY: a {} query names its {k}", text(q, "kind"))) };
+    Ok(match text(q, "kind") {
+        "attribute" => world_value(s, nexus::SharedQuery::EntityAttr { entity_id: need("entity")?.into(), key: need("key")?.into() }).unwrap_or(Value::Null),
+        "fact" => world_value(s, nexus::SharedQuery::WorldFact { predicate: need("predicate")?.into(), subject: Some(need("subject")?.into()) }).unwrap_or(Value::Null),
+        "balance" => {
+            let who = if text(q, "account").is_empty() { need("entity")? } else { text(q, "account") };
+            let world = s.edict_world().ok_or("the session has no EDICT world to read a balance from")?;
+            accounts_of(world, who).iter().map(|a| a.balance(need("resource").unwrap_or(""))).sum::<i64>().into()
+        }
+        "goal" => goals_of(s).remove(need("actor")?).unwrap_or(Value::Null),
+        "plan" => s.animus_kernel().and_then(|k| k.plans.get(need("actor").unwrap_or(""))).map_or(Value::Null, plan_value),
+        "belief" => {
+            let actor = need("actor")?;
+            let split = animus::content::split_fact(need("fact")?);
+            split.and_then(|(subject, predicate)| s.animus_kernel().and_then(|k| k.beliefs.get(actor)).and_then(|b| b.beliefs.get(&(subject.to_string(), predicate.to_string())))).map_or(Value::Null, |b| b.value.clone())
+        }
+        "development" => Value::List(developments(s).0.into_iter().filter(|i| text(q, "graph").is_empty() || text(i, "graph") == text(q, "graph")).collect()),
+        other => return Err(format!("UNSUPPORTED_QUERY: {other:?} is not a state query (attribute, fact, balance, goal, plan, belief, development)")),
+    })
+}
+
+/// The world's own causal lineage of a value it holds (EDICT 20): the events about what an `attribute`, `fact` or
+/// `balance` query names, as the world's historical query gives them at the session's frontier. Empty for a query
+/// of another kind.
+pub(crate) fn world_lineage(s: &Session, q: &Value) -> Vec<Value> {
+    // The world's own query for what the value is held in: the entity, the fact records of the subject and
+    // predicate, the accounts of the holder.
+    let query = match text(q, "kind") {
+        "attribute" => Value::map([("kind", "entity".into()), ("id", text(q, "entity").into())]),
+        "fact" => Value::map([("kind", "records".into()), ("collection", "facts".into()), ("field", "subject".into()), ("equals", text(q, "subject").into())]),
+        "balance" if text(q, "account").is_empty() => Value::map([("kind", "accounts".into()), ("owner", text(q, "entity").into())]),
+        "balance" => Value::map([("kind", "account".into()), ("id", text(q, "account").into())]),
+        _ => return Vec::new(),
+    };
+    let Some(world) = s.edict_world() else { return Vec::new() };
+    let Ok(mut found) = world.query_at_frontier(s.tick(), &query, &nexus::Observer::unrestricted(HOST_ISSUER)) else { return Vec::new() };
+    if text(q, "kind") == "fact" {
+        // Of the subject's fact records, those of the predicate asked about.
+        found.page.items.retain(|f| text(f, "predicate") == text(q, "predicate"));
+        let ids: BTreeSet<&str> = found.page.items.iter().map(|f| text(f, "id")).filter(|i| !i.is_empty()).collect();
+        found.lineage.retain(|l| world.events().iter().any(|e| e.event_id == l.event_id && e.subject_ids.iter().any(|x| ids.contains(x.as_str()))));
+    }
+    // The world names the events about what the query found; a query that found nothing names none.
+    if query.get("id").is_none() && !found.page.items.iter().any(|i| !text(i, "id").is_empty()) {
+        return Vec::new();
+    }
+    found.lineage.iter().map(|l| Value::map([("event", l.event_id.as_str().into()), ("tick", l.tick.into()), ("type", l.event_type.as_str().into()), ("correlation", l.correlation_id.as_deref().map_or(Value::Null, Value::from))])).collect()
+}
+
+/// The actors of a session with the goal each pursues: {actor, entity, goal}.
+pub(crate) fn actors_state(s: &Session) -> Value {
+    let goals = goals_of(s);
+    Value::List(s.actors().as_list().unwrap_or(&[]).iter().map(|a| Value::map([("actor", a.get("actor").cloned().unwrap_or(Value::Null)), ("entity", a.get("entity").cloned().unwrap_or(Value::Null)), ("goal", goals.get(text(a, "actor")).cloned().unwrap_or(Value::Null))])).collect())
+}
+
+/// The developments of a session as the report shows them.
+pub(crate) fn developments_state(s: &Session) -> Value {
+    Value::List(developments(s).0)
+}
+
+/// The project as a host loads it, exported to a folder of its own for the length of a run.
+fn prepare(build: &Build, doc: &Value, spec: &Value, seed: Option<u64>) -> Result<Prepared, String> {
     if !uses(doc, "world") {
         return Err("a living run needs the world module".into());
     }
@@ -204,7 +596,6 @@ pub fn run_seeded(build: &Build, doc: &Value, spec: &Value, seed: Option<u64>) -
     let _ = std::fs::remove_dir_all(&dir);
     crate::write_export(build, doc, &dir)?;
     let export = Export(dir);
-    let folder = export.0.to_str().ok_or("the temporary export folder is not a valid path")?;
     // What ran, for the report: the hashes the export's own manifest and lock carry (SCRIBE 20, 25).
     let content = crate::imports::manifest(build, doc)?;
     let lock = build.imports.lock(&content.pack_id);
@@ -218,7 +609,7 @@ pub fn run_seeded(build: &Build, doc: &Value, spec: &Value, seed: Option<u64>) -
         ("content_hash", content.content_hash.as_str().into()),
         ("lock_hash", lock.get("lockfile_hash").cloned().unwrap_or(Value::Null)),
     ]);
-    run_session(doc, spec, folder, &world_id, graphs, seed, until, packages)
+    Ok(Prepared { export, world_id, graphs, seed, until, packages })
 }
 
 /// The bounds a counting expectation states, as data and in words.
@@ -270,22 +661,6 @@ fn holds(e: &Value, held: Option<&Value>) -> bool {
         (false, Some(v)) => e.get("equals").map_or(true, |w| w == v),
         (false, None) => false,
     }
-}
-
-/// A slot's whole journal, read through the contract as a host reads it; empty when the session has no such slot.
-fn journal(s: &Session, slot: &str) -> Vec<Value> {
-    let mut out = Vec::new();
-    let mut after = 0;
-    while let Ok(page) = s.provider_events(slot, after, 4096) {
-        let events = list(&page, "events");
-        let next = page.get("next_cursor").and_then(Value::as_int).unwrap_or(0).max(0) as u64;
-        out.extend(events.iter().cloned());
-        if events.is_empty() || next <= after {
-            break;
-        }
-        after = next;
-    }
-    out
 }
 
 /// The state of the conditional developments as the narrative holds it, read through the contract: each instance
@@ -458,7 +833,7 @@ fn intent_row(s: &Session, id: &str, route: &str, status: &str) -> Value {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: Vec<String>, seed: u64, until: i64, packages: Value) -> Result<Value, String> {
+fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: Vec<String>, seed: u64, until: i64, packages: Value, mut plan: Plan) -> Result<(Value, Option<Kept>), String> {
     let rules: Vec<Value> = list(doc, "promotions").to_vec();
     // What the stand-in host does as the game's host does: an actor's action reaches the world as its definition
     // says (performs), and who becomes an actor is answered from the project's declarations (the session's
@@ -471,13 +846,6 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
         }
         Ok(())
     };
-    let mut s = Session::open(folder, world_id, seed, None, &graphs).map_err(|e| e.message)?;
-    attach(&mut s)?;
-    // The actors see the world's setup (who is where, what is offered) when the project says so. Only here: a
-    // loaded session keeps the cursor it saved.
-    if doc.get("perceive_setup") == Some(&Value::Bool(true)) {
-        s.perceive_setup().map_err(|e| e.message)?;
-    }
     let save_load_at = spec.get("save_load_at").and_then(Value::as_int);
     let mut awaiting: Vec<Awaiting> = Vec::new();
     let mut settled: BTreeMap<String, bool> = BTreeMap::new();
@@ -486,22 +854,104 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
     // The world operation each narrative request was routed as: the world's events for it carry that operation.
     let mut routed: BTreeMap<String, String> = BTreeMap::new();
     let mut reloaded_at = Value::Null;
+    let mut intent_log: Vec<Value> = Vec::new();
+    let mut ticks = Vec::new();
+    let mut step_no = 0usize;
+    // The agency's and the narrative's journals over the whole run, the calls the stand-in host made, and (a recorded
+    // run) where the run stood after each tick and the checkpoints made.
+    let (mut agency_log, mut narrative_log) = (Log::default(), Log::default());
+    let mut host_rows: Vec<Value> = Vec::new();
+    let (mut frontiers, mut checkpoints): (Vec<Value>, Vec<Value>) = (Vec::new(), Vec::new());
+    let from = plan.from.take();
+    let resumed_at = from.as_ref().map(|f| f.tick);
+    let (mut s, start) = match from {
+        None => {
+            let mut s = Session::open(folder, world_id, seed, None, &graphs).map_err(|e| e.message)?;
+            attach(&mut s)?;
+            // The actors see the world's setup (who is where, what is offered) when the project says so. Only here: a
+            // loaded session keeps the cursor it saved.
+            if doc.get("perceive_setup") == Some(&Value::Bool(true)) {
+                s.perceive_setup().map_err(|e| e.message)?;
+            }
+            let start = s.tick();
+            (s, start)
+        }
+        Some(from) => {
+            // A session of its own, from the checkpoint's save: it must stand where the record says that frontier
+            // stood, or nothing runs.
+            let (mut s, _) = Session::load(folder, world_id, &from.block, None, false).map_err(|e| format!("CHECKPOINT_INVALID: the checkpoint at tick {} does not load: {}", from.tick, e.message))?;
+            if s.tick() != from.tick || s.state_hashes() != from.hashes {
+                return Err(format!("CHECKPOINT_INVALID: the checkpoint at tick {} loads to another state than the record holds for that frontier", from.tick));
+            }
+            // A save carries the action route; who becomes an actor is the host's to say again.
+            if !rules.is_empty() {
+                s.set_promotion_rules(&rules).map_err(|e| e.message)?;
+            }
+            // What the stand-in host was in the middle of, and what the record holds of the run so far.
+            awaiting = list(&from.stand, "awaiting").iter().map(Awaiting::from_value).collect();
+            settled = from.stand.get("settled").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_bool()?))).collect()).unwrap_or_default();
+            host_commands = from.stand.get("host_commands").and_then(Value::as_map).map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_list().unwrap_or(&[]).iter().filter_map(Value::as_str).map(str::to_string).collect())).collect()).unwrap_or_default();
+            routed = from.stand.get("routed").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default();
+            step_no = from.stand.get("step_no").and_then(Value::as_int).unwrap_or(0).max(0) as usize;
+            intent_log = from.ticks.iter().flat_map(|t| list(t, "intents").iter().cloned()).collect();
+            ticks = from.ticks;
+            agency_log.rows = from.agency;
+            narrative_log.rows = from.narrative;
+            agency_log.skip(&s, "agency");
+            narrative_log.skip(&s, "narrative");
+            host_rows = from.host;
+            frontiers = from.frontiers;
+            checkpoints = from.checkpoints;
+            (s, from.start)
+        }
+    };
+    // What the stand-in host is in the middle of, as a checkpoint keeps it.
+    fn stand(awaiting: &[Awaiting], settled: &BTreeMap<String, bool>, host_commands: &BTreeMap<String, Vec<String>>, routed: &BTreeMap<String, String>, step_no: usize, journal: (usize, usize, usize)) -> Value {
+        Value::map([
+            ("awaiting", Value::List(awaiting.iter().map(Awaiting::to_value).collect())),
+            ("settled", Value::Map(settled.iter().map(|(k, v)| (k.clone(), (*v).into())).collect())),
+            ("host_commands", Value::Map(host_commands.iter().map(|(k, l)| (k.clone(), Value::List(l.iter().map(|c| c.as_str().into()).collect()))).collect())),
+            ("routed", Value::Map(routed.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect())),
+            ("step_no", (step_no as i64).into()),
+            ("journal", Value::map([("agency", (journal.0 as i64).into()), ("narrative", (journal.1 as i64).into()), ("host", (journal.2 as i64).into())])),
+        ])
+    }
+    // The session's save as a checkpoint of the record. The record keeps the session's recording once: a checkpoint
+    // is the save without its copy of the record so far.
+    fn checkpoint(s: &Session, stand: Value) -> Result<Value, String> {
+        let mut block = s.save().map_err(|e| format!("saving the checkpoint at tick {}: {}", s.tick(), e.message))?;
+        if let Some(m) = map_mut(&mut block) {
+            m.insert("recording".into(), Value::Null);
+        }
+        Ok(Value::map([("tick", s.tick().into()), ("hashes", s.state_hashes()), ("block", block), ("stand", stand)]))
+    }
+    if plan.keep.is_some() {
+        // The recording starts where this session starts: at the export's beginning, or at the checkpoint.
+        s.start_recording().map_err(|e| e.message)?;
+        if resumed_at.is_none() {
+            agency_log.read(&s, "agency");
+            narrative_log.read(&s, "narrative");
+            frontiers.push(frontier_row(&s)?);
+            checkpoints.push(checkpoint(&s, stand(&awaiting, &settled, &host_commands, &routed, step_no, (agency_log.rows.len(), narrative_log.rows.len(), host_rows.len())))?);
+        }
+    }
+    let last = start + until;
+    if s.tick() > last {
+        return Err(format!("the run stops at tick {last}, before the checkpoint at tick {}", s.tick()));
+    }
 
     let host = spec.get("host").cloned().unwrap_or(Value::Null);
     let intents_ok = text(&host, "intents") != "fail";
     let requests_ok = matches!(text(&host, "requests"), "" | "completed" | "complete");
-    let mut intent_log: Vec<Value> = Vec::new();
-    let mut ticks = Vec::new();
-    let mut step_no = 0usize;
     // The world has run its setup by now; a step before the first tick the run steps would never happen.
-    let first = s.tick() + 1;
+    let first = start + 1;
     if let Some(early) = list(spec, "steps").iter().find(|x| x.get("tick").and_then(Value::as_int).map_or(true, |t| t < first)) {
         return Err(format!("a step at tick {} is before the run's first tick, {first} (the world's setup runs at tick 1)", early.get("tick").and_then(Value::as_int).unwrap_or(0)));
     }
     // The kernel events the tick reports have covered so far (a lease change is reported once).
     let mut seen_events = s.animus_kernel().map_or(0, |k| k.event_log.len());
     let mut start_events = seen_events;
-    for _ in 0..until {
+    while s.tick() < last {
         let tick = s.tick() + 1;
         for st in list(spec, "steps").iter().filter(|x| x.get("tick").and_then(Value::as_int) == Some(tick)) {
             step_no += 1;
@@ -509,16 +959,19 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
             match text(st, "kind") {
                 "claim" => {
                     s.claim(text(st, "actor"), text(st, "executor")).map_err(at)?;
+                    host_rows.push(host_row(tick, "before", "claim", "", text(st, "actor"), None, Value::map([("executor", text(st, "executor").into())])));
                     continue;
                 }
                 "release" => {
                     release(&mut s, text(st, "actor"), st.get("report").unwrap_or(&Value::Null)).map_err(at)?;
+                    host_rows.push(host_row(tick, "before", "release", "", text(st, "actor"), None, Value::map([("report", st.get("report").cloned().unwrap_or(Value::Null))])));
                     continue;
                 }
                 "demand" => {
                     // How closely an actor is watched is the actor engine's observation demand (ANIMUS 12), set
                     // through the session as a game's host sets it.
                     s.set_observation_demand(text(st, "actor"), st.get("demand").and_then(Value::as_int).unwrap_or(0)).map_err(at)?;
+                    host_rows.push(host_row(tick, "before", "demand", "", text(st, "actor"), None, Value::map([("demand", st.get("demand").cloned().unwrap_or(Value::Int(0)))])));
                     continue;
                 }
                 "" | "command" => {}
@@ -533,6 +986,7 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
             if text(&r, "status") == "rejected" {
                 return Err(format!("step at tick {tick} ({}) was rejected: {}", text(st, "command"), text(&r, "message")));
             }
+            host_rows.push(host_row(tick, "before", "submit", text(&cmd, "id"), "", None, Value::map([("command", text(st, "command").into()), ("params", cmd.get("params").cloned().unwrap_or(Value::Null))])));
         }
         let first_event = s.edict_world().map_or(0, |w| w.events().len());
         let report = s.step_tick(tick, DEFAULT_BUDGET as usize).map_err(|e| e.message)?;
@@ -554,6 +1008,8 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
             s.report_outcome_measured(&w.intent, ok, &code, w.measures.clone()).map_err(|e| e.message)?;
             settled.insert(w.intent.clone(), ok);
             host_done.push(Value::from(w.intent.as_str()));
+            let actor = s.explain(&w.intent).ok().and_then(|v| v.get("actor").and_then(Value::as_str).map(str::to_string)).unwrap_or_default();
+            host_rows.push(host_row(tick, "after", "outcome", &w.intent, &actor, Some(&w.intent), Value::map([("ok", ok.into()), ("code", code.as_str().into()), ("measures", w.measures.clone())])));
         }
         for i in s.host_intents().as_list().unwrap_or(&[]).to_vec() {
             let id = text(&i, "id").to_string();
@@ -575,9 +1031,11 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
                     ("params", fill(c.get("params").unwrap_or(&Value::map([])), entity, i.get("parameters").unwrap_or(&Value::Null))),
                 ]);
                 s.submit(&cmd).map_err(|e| format!("host command for {id}: {}", e.message))?;
+                host_rows.push(host_row(tick, "after", "submit", &cid, text(&i, "actor"), Some(&id), Value::map([("command", text(c, "command").into()), ("params", cmd.get("params").cloned().unwrap_or(Value::Null))])));
                 commands.push(cid);
             }
             if commands.is_empty() || !ok {
+                host_rows.push(host_row(tick, "after", "outcome", &id, text(&i, "actor"), Some(&id), Value::map([("ok", ok.into()), ("code", code.into()), ("measures", measures.clone())])));
                 s.report_outcome_measured(&id, ok, code, measures).map_err(|e| e.message)?;
                 settled.insert(id.clone(), ok);
                 host_done.push(Value::from(id.as_str()));
@@ -589,6 +1047,7 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
         let mut host_requests = Vec::new();
         for r in s.host_requests().as_list().unwrap_or(&[]).to_vec() {
             s.report_outcome(text(&r, "request_id"), requests_ok, if requests_ok { "OK" } else { "HOST_REFUSED" }).map_err(|e| e.message)?;
+            host_rows.push(host_row(tick, "after", "outcome", text(&r, "request_id"), "", None, Value::map([("ok", requests_ok.into()), ("code", (if requests_ok { "OK" } else { "HOST_REFUSED" }).into()), ("request", r.get("action_type").cloned().unwrap_or(Value::Null))])));
             host_requests.push(Value::map([("request", r.get("request_id").cloned().unwrap_or(Value::Null)), ("type", r.get("action_type").cloned().unwrap_or(Value::Null)), ("adapter", r.get("target_adapter").cloned().unwrap_or(Value::Null))]));
         }
         // The report in the studio's terms: steps with the world's answers; intents with their basis; the events
@@ -711,6 +1170,8 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
         if save_load_at == Some(tick) {
             // The run carries on from a session loaded from its own save.
             let before = (s.world_hash(), s.actors(), s.telemetry());
+            agency_log.read(&s, "agency");
+            narrative_log.read(&s, "narrative");
             let block = s.save().map_err(|e| format!("saving after tick {tick}: {}", e.message))?;
             let (loaded, _) = Session::load(folder, world_id, &block, None, false).map_err(|e| format!("loading the save made after tick {tick}: {}", e.message))?;
             if (loaded.world_hash(), loaded.actors(), loaded.telemetry()) != before {
@@ -718,10 +1179,29 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
             }
             s = loaded;
             attach(&mut s)?;
+            agency_log.skip(&s, "agency");
+            narrative_log.skip(&s, "narrative");
             seen_events = s.animus_kernel().map_or(0, |k| k.event_log.len());
             reloaded_at = tick.into();
         }
+        if let Some(every) = plan.keep {
+            frontiers.push(frontier_row(&s)?);
+            if (tick - start) % every == 0 || tick >= last {
+                agency_log.read(&s, "agency");
+                narrative_log.read(&s, "narrative");
+                checkpoints.push(checkpoint(&s, stand(&awaiting, &settled, &host_commands, &routed, step_no, (agency_log.rows.len(), narrative_log.rows.len(), host_rows.len())))?);
+            }
+        }
     }
+    agency_log.read(&s, "agency");
+    narrative_log.read(&s, "narrative");
+    if let Some(read) = plan.read.as_mut() {
+        read(&s);
+    }
+    let recording = match plan.keep {
+        Some(_) => Some(s.export_recording().map_err(|e| e.message)?),
+        None => None,
+    };
     // What became of each intent the host carried out: committed, failed, or still pending when the run stopped.
     let host_status = |i: &mut Value| {
         if text(i, "status") == "host" {
@@ -749,36 +1229,38 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
     let world = s.edict_world().ok_or("the session has no EDICT world: a living run reads the world's events, records and reports directly")?;
     let field = |v: &Value, k: &str| v.get(k).cloned().unwrap_or(Value::Null);
     // The agency's own record of what its actors chose and the narrative's own journal, read through the contract.
-    let decisions: Vec<Value> = journal(&s, "agency")
+    let decisions: Vec<Value> = agency_log
+        .rows
         .iter()
         .map(|e| {
             Value::map([
                 ("tick", field(e, "tick")),
-                ("event", field(e, "event_id")),
+                ("event", field(e, "id")),
                 ("type", field(e, "type")),
-                ("actor", field(e, "actor_id")),
-                ("about", field(e, "correlation_id")),
+                ("actor", field(e, "actor")),
+                ("about", field(e, "correlation")),
                 ("reason", e.get("payload").and_then(|p| p.get("reason")).cloned().unwrap_or(Value::Null)),
             ])
         })
         .collect();
-    let narrative_journal: Vec<Value> = journal(&s, "narrative")
+    let narrative_journal: Vec<Value> = narrative_log
+        .rows
         .iter()
         .map(|e| {
             Value::map([
                 ("tick", field(e, "tick")),
-                ("event", field(e, "event_id")),
+                ("event", field(e, "id")),
                 ("type", field(e, "type")),
-                ("instance", e.get("subject_ids").and_then(Value::as_list).and_then(|l| l.first()).cloned().unwrap_or(Value::Null)),
-                ("occurrence", field(e, "correlation_id")),
+                ("instance", list(e, "entities").first().cloned().unwrap_or(Value::Null)),
+                ("occurrence", field(e, "correlation")),
             ])
         })
         .collect();
     // The developments as the narrative holds them, and the goal each actor pursues as the agency says.
     let (instances, made_by) = developments(&s);
-    let goals: BTreeMap<String, Value> = s.query("agency", &Value::map([])).ok().map(|p| list(&p, "items").iter().map(|a| (text(a, "agent_id").to_string(), field(a, "current_goal"))).collect()).unwrap_or_default();
+    let goals = goals_of(&s);
     // One value of the world's authoritative state, asked through the contract as a host asks.
-    let ask = |q: nexus::SharedQuery| -> Option<Value> { s.query("world", &q.to_value()).ok().and_then(|p| list(&p, "items").first().and_then(|i| i.get("value")).cloned()) };
+    let ask = |q: nexus::SharedQuery| -> Option<Value> { world_value(&s, q) };
 
     // Expectations.
     struct Verdict {
@@ -1045,7 +1527,7 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
             "balance" => {
                 // What an entity holds of a resource over its accounts (or one account holds), as the world keeps it.
                 let (who, resource) = (if text(e, "account").is_empty() { text(e, "entity") } else { text(e, "account") }, text(e, "resource"));
-                let accounts: Vec<&edict::state::Account> = world.state().accounts.values().filter(|a| a.id == who || a.owner == who).collect();
+                let accounts = accounts_of(world, who);
                 let n: i64 = accounts.iter().map(|a| a.balance(resource)).sum();
                 let (expected, words) = match e.get("equals") {
                     Some(v) => (v.clone(), format!("equals {}", json::encode(v))),
@@ -1072,9 +1554,7 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
                     None => absent,
                     Some(p) => !absent && (text(e, "goal").is_empty() || p.goal_id == text(e, "goal")) && steps_ok(p),
                 };
-                let observed = plan.map_or(Value::Null, |p| {
-                    Value::map([("goal", p.goal_id.as_str().into()), ("steps", Value::List(p.steps.iter().map(|x| x.as_str().into()).collect())), ("next_step", (p.next_step as i64).into()), ("valid", p.valid.into())])
-                });
+                let observed = plan.map_or(Value::Null, plan_value);
                 let (expected, condition) = if absent {
                     (Value::map([("absent", true.into())]), format!("plan of {actor} is absent"))
                 } else {
@@ -1194,7 +1674,43 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
         m.insert("export_hash".into(), s.export_hash().into());
         m.insert("runtime_versions".into(), Value::Map(versions));
     }
-    Ok(Value::map([
+    // A recorded run's history: the world's journal, the agency's and the narrative's, and the host's calls, each
+    // row naming the actor's intent and the narrative's occurrence it belongs to; in the order of the run, by tick:
+    // the host's steps, the agency's entries, the world's, the narrative's, the host's answers.
+    let kept = recording.map(|recording| {
+        let link = |mut row: Value, intent: Option<&str>, occurrence: Option<&str>| {
+            if let Some(m) = map_mut(&mut row) {
+                m.insert("intent".into(), intent.map_or(Value::Null, Value::from));
+                m.insert("occurrence".into(), occurrence.map_or(Value::Null, Value::from));
+            }
+            row
+        };
+        let mut rows: Vec<Value> = Vec::new();
+        rows.extend(all_events.iter().map(|x| link(journal_row("world", &x.to_value()), causes.intent_of(x), causes.occurrence_of(x))));
+        // An entry of the agency's journal about an intent names it; an entry of the narrative's names its occurrence.
+        rows.extend(agency_log.rows.iter().map(|r| link(r.clone(), Some(text(r, "correlation")).filter(|c| causes.intents.contains(*c)), None)));
+        rows.extend(narrative_log.rows.iter().map(|r| link(r.clone(), None, Some(text(r, "correlation")).filter(|c| !c.is_empty()))));
+        // The host's answer to a narrative request belongs to the occurrence that made the request.
+        rows.extend(host_rows.iter().map(|r| {
+            let intent = r.get("intent").and_then(Value::as_str);
+            link(r.clone(), intent, if intent.is_none() { made_by.get(text(r, "id")).map(String::as_str) } else { None })
+        }));
+        let rank = |r: &Value| match (text(r, "component"), text(r, "when")) {
+            ("host", "before") => 0,
+            ("agency", _) => 1,
+            ("world", _) => 2,
+            ("narrative", _) => 3,
+            _ => 4,
+        };
+        rows.sort_by_key(|r| (r.get("tick").and_then(Value::as_int).unwrap_or(0), rank(r)));
+        for (n, r) in rows.iter_mut().enumerate() {
+            if let Some(m) = map_mut(r) {
+                m.insert("seq".into(), (n as i64 + 1).into());
+            }
+        }
+        Kept { every: plan.keep.unwrap_or(1), events: rows, frontiers, checkpoints, recording }
+    });
+    let report = Value::map([
         ("run", text(spec, "id").into()),
         ("manifest", manifest),
         ("ticks", Value::List(ticks)),
@@ -1210,5 +1726,6 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
         ("narrative", Value::List(instances)),
         ("telemetry", telemetry),
         ("reloaded_at", reloaded_at),
-    ]))
+    ]);
+    Ok((report, kept))
 }

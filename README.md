@@ -94,6 +94,13 @@ cargo run --bin scribe -- run my-project                   # world scenarios, li
 cargo run --bin scribe -- export my-project                # dist\<name>.edictpack.json, .symbols.json, .cngpack.json, .cngb, .animuspack.json, blackaxiom.manifest.json, blackaxiom.lock.json
 cargo run --bin scribe -- lock my-project                  # pin the project to its imports as they resolve now
 cargo run --bin scribe -- bundle my-project out.json      # one runnable bundle of data (world, actors, narrative, promotions) for a host: NEXUS's format and hash
+
+# Keep the record of a living run, then look into it (see "Recorded runs and the inspector")
+cargo run --bin scribe -- run my-project run:market --record market.record.json
+cargo run --bin scribe -- inspect market.record.json history --component world --type "resource.*" --from 2 --to 5
+cargo run --bin scribe -- inspect market.record.json state --tick 4 --balance store:1=resource:grain
+cargo run --bin scribe -- inspect market.record.json compare other.record.json
+cargo run --bin scribe -- inspect market.record.json branch --tick 4 --out what-if.record.json --steps steps.json
 ```
 
 Templates: `stock` (world + narrative + actors: a nonspatial stock ledger, a supply incident, and two store managers), `blank`, and the
@@ -208,6 +215,89 @@ action with outcomes recorded in play:
 
 Tests: `tests/alife_runs.rs`.
 
+## Recorded runs and the inspector
+
+A living run can be kept. The record is one JSON file, and the inspector (`src/inspect.rs`) only reads it: nothing it
+does changes the record, the project or a running session.
+
+```powershell
+scribe run <project> <living run> --record <file> [--seed N] [--checkpoint-every N]
+```
+
+**The record** (`"format": "scribe.run_record"`, `"format_version": 1`):
+
+| Key | What it holds |
+|---|---|
+| `id`, `manifest` | What ran (the report's manifest: content hashes, versions, seed), and an id that names the course of the run: a hash of the manifest, the run as stated, every frontier and where it was branched from. |
+| `world_id`, `graphs`, `spec`, `host` | What was run: the world, the narrative graphs, the run as authored, the host's promotion declarations. |
+| `export` | The exported packages the run loaded, by file name. A record carries its own content, so it can be read without the project. |
+| `report` | The run's report, as `scribe run` prints it. |
+| `events` | The history: one row per entry of the world's events, the agency's journal, the narrative's journal and the stand-in host's calls. |
+| `frontiers` | At the start and after each tick: the tick, the world's own frontier and each part's state hash. |
+| `checkpoints` | At the start, every `checkpoint_every` ticks (default 1) and at the end: the session's own save (`Session::save`), its hashes, and where the stand-in host stood. |
+| `recording` | The host session's own recording of the run's inputs and frontiers (`Session::export_recording`), which its comparison reads. |
+| `branched_from` | For a branch: the origin's id, the checkpoint's tick and hashes, and what was changed. |
+
+A history row is `{seq, tick, component, id, type, actor, entities, correlation, causes, intent, occurrence, payload}`.
+`component` is `world`, `agency`, `narrative` or `host`. Each journal keeps its own ids; `seq` is the row's place in
+the record and is the only name that is unique (the agency numbers its entries afresh after a load, so a branch can
+hold one agency id twice: `lineage --event` refuses it as `AMBIGUOUS_EVENT` and lists the `seq`s). `intent` and
+`occurrence` are set only where a journal or the host's own call says so. Nothing is inferred.
+
+A checkpoint is a full save, so a record grows with the number of checkpoints. `--checkpoint-every N` keeps fewer;
+state at a tick between two checkpoints is recovered by loading the nearest earlier one and stepping on.
+
+**Views** (`scribe inspect <record> <view> [--json]`; the studio's `POST /api/inspect/<view>`):
+
+| View | What it gives |
+|---|---|
+| `summary` | The run, its span of ticks, the row count and the event types by component, the checkpoints' ticks, where it was branched from. |
+| `history` | The rows, filtered: `--component c,c`, `--type t,t` (a trailing `*` takes a family: `resource.*`), `--entity E` (named among the row's entities or anywhere in its payload), `--actor A` (the actor, the individual it is, and the intents it formed), `--from N`, `--to N`, `--intent I`, `--occurrence O`, `--graph G` (the rows that name an instance of the graph or belong to one of its occurrences, as the run's report lists them), `--correlation C` (the rows of one operation: a command's events carry its id). A filter key that is not one of these is refused. |
+| `checkpoints` | Each checkpoint's tick, the world's frontier there and each part's state hash. |
+| `state --tick N` | The state at that frontier: every actor (its entity and its goal), every development as a run's report shows it, and an answer per query: `--attribute entity=key`, `--fact subject=predicate`, `--balance entity=resource`, `--goal actor`, `--plan actor`, `--belief actor=fact`, `--development graph`. A world answer carries the world's own lineage for it (EDICT's `query_at_frontier`: the events that set it). |
+| `trend <one query> [--from N] [--to N]` | That query's value at each recorded frontier in the range, and the ticks at which it changed. |
+| `lineage --event ID \| --seq N` | What the record says led to a row and came of it: the intent, the agency's decisions behind it, the occurrence, the host's calls, the world's events, the narrative's entries, and the causes and effects by row. |
+| `developments [--tick N]` | The developments at the end of the run or at a tick, and which are under way with their open occurrences and obligations. |
+
+**Recovering state.** `state`, `trend` and `developments --tick` do not read state out of the record's rows. They
+load the nearest checkpoint at or before the tick into a session of their own (the record's export in a temporary
+folder), step it to the tick with the run's own steps, and check each part's state hash against the frontier the
+record holds for that tick. A mismatch is refused (`FRONTIER_NOT_REPRODUCED`), never shown. The answer says which
+checkpoint it came from and how many ticks were played again.
+
+**Comparing** (`scribe inspect <a> compare <b>`, exit code 1 when they differ; `POST /api/inspect/compare`). The
+comparison is the host session's (`Session::compare_recordings`, NEXUS's `DivergenceReport`): the first tick, part,
+event and input at which two recordings differ. The inspector adds the two rows the report names (`event.expected`,
+`event.actual`) and, when state differs, the two frontiers (`transition`). Two runs recorded from the same tick are
+compared whole. A branch is compared with its origin from the branch's checkpoint on: the origin is carried on again
+from that checkpoint so that both recordings start at one frontier, and it must reach the frontiers its record holds.
+Runs that share no frontier are refused (`NOT_COMPARABLE`).
+
+**Branching** (`scribe inspect <record> branch --tick N --out <file> [--until N] [--steps steps.json]`;
+`POST /api/inspect/branch` with `{"record", "tick", "changes"}`). A branch is a separate session started from the
+checkpoint at exactly that tick, in its own folder; it is a record of its own, with the origin's history up to the
+checkpoint and `branched_from` naming the origin. The checkpoint must load to the hashes the record holds for it
+(`CHECKPOINT_INVALID`). Changes: `until` (how far to run, in ticks from the run's start), `steps` (more of the run's
+own steps, each after the checkpoint: `STEP_BEFORE_CHECKPOINT` otherwise), `host` (the stand-in host's policy),
+`expect` (the expectations to check). The CLI refuses `--out` naming the record itself. The original record and its
+checkpoints are not written to.
+
+**The studio** keeps the records it is given in memory (the last 12) and never writes them to the project:
+`POST /api/inspect/record` (`{"run_id", "seed", "checkpoint_every"}` records a living run of the open project and returns
+the record's id, its summary and the run's report), `GET /api/inspect/records`, `POST /api/inspect/export` (`{"record"}` returns the record itself),
+and the views, `compare` and `branch` above, each naming records by id. The living-run panel has an Inspector under it.
+
+**Refusals** are values (`{"code", "message", ...}`; the CLI prints `CODE: message` and exits non-zero; the studio
+answers 400 with `refusal`): `NOT_A_RECORD`, `UNSUPPORTED_RECORD_VERSION`, `NO_SUCH_FRONTIER`, `NO_CHECKPOINT`,
+`CHECKPOINT_INVALID`, `FRONTIER_NOT_REPRODUCED`, `UNSUPPORTED_FILTER`, `UNSUPPORTED_QUERY`, `UNKNOWN_EVENT`,
+`AMBIGUOUS_EVENT`, `UNKNOWN_VIEW`, `NOT_COMPARABLE`, `UNSUPPORTED_CHANGE`, `STEP_BEFORE_CHECKPOINT`, `RUN_FAILED`.
+
+What the inspector is not: it does not pause, step or command a live session, it holds no engine semantics of its
+own (state comes from a session loaded by the host, the comparison from the host and NEXUS, validity from the
+engines' own loading), and it draws no causal link a journal does not record.
+
+Tests: `tests/inspector.rs`.
+
 ## Not covered yet
 
 These are gaps in authoring, not in the engines. Something with no form here may still be specified and run by its engine; check the engine before concluding it is missing.
@@ -216,4 +306,5 @@ These are gaps in authoring, not in the engines. Something with no form here may
 - World: forms for society commands (places, individuals and institutions are editable as JSON), declarative actions.
 - Imports: the `imports` list is edited in `project.json` (the studio's state lists what resolved and every finding, and an imported definition is marked in the Shared symbols index, but the page has no form for the list); a version requirement is one exact version; an imported action is a signature only.
 - Living runs: steps, the stand-in host's policy and expectations are JSON fields inside the run's form.
+- Inspector: a record is of a living run only (world scenarios, narrative trials and actors runs are not recorded); the studio's Inspector shows the history, a state query, a comparison and a branch as tables and text, with no timeline or side-by-side canvas (specification 21 and 22); the page's history form has no field for intent or correlation (the command line and the endpoint read them); a comparison of a branch with its origin runs the origin on again from the checkpoint, which costs a run.
 - Narrative: constraints and outcome groups are kept and compiled but have no form; trials have no pass/fail expectations.

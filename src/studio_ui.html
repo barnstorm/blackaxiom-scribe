@@ -2756,7 +2756,7 @@ function inspLife(s) {
     field("Name", textIn("lf.label", def.label, (v) => up((x) => { x.label = v; }))),
     idField(d.section, def, s.kind),
     lifeFields("lf", def, d.fields, (key, v) => up((x) => lifeSet(x, key, v))),
-    s.kind === "living_run" ? livingRunPanel(def) : s.kind === "calibration" ? calibrationPanel(def) : null,
+    s.kind === "living_run" ? [livingRunPanel(def), inspectorPanel(def)] : s.kind === "calibration" ? calibrationPanel(def) : null,
     h("div", {}, removeButton("Remove " + d.title.toLowerCase()))];
 }
 // ---- the two runs: asked of the server, shown under the form
@@ -2810,6 +2810,84 @@ function livingRunPanel(def) {
     out.push(h("div", { class: "sect" }, h("div", { class: "sh" }, "Tick " + t.tick),
       lines.map(([who, what, ok]) => h("div", { style: "font-size:12px" + (ok ? "" : ";color:var(--err)") }, h("span", { class: "mono" }, who), " " + what))));
   }
+  return out;
+}
+// ---- the inspector: a recorded run read back (its history, the state at a tick, two runs compared, a run carried on
+// from a checkpoint). It only reads: the records are held by the studio, and nothing here changes the project.
+const INSP = { run: null, records: [], id: null, other: null, filter: {}, history: null, tick: null, queries: "", state: null, compare: null, steps: "", error: null, busy: false };
+async function inspectAsk(fn) {
+  INSP.error = null; INSP.busy = true; render();
+  try { await fn(); } catch (e) { INSP.error = e.message; }
+  INSP.busy = false; render();
+}
+const inspectRecord = (def) => inspectAsk(async () => {
+  const r = await api("/api/inspect/record", { run_id: def.id });
+  INSP.run = def.id; INSP.records.push(r.summary); INSP.id = r.record; INSP.history = null; INSP.state = null; INSP.compare = null;
+});
+const inspectHistory = () => inspectAsk(async () => {
+  const filter = Object.fromEntries(Object.entries(INSP.filter).filter(([, v]) => v !== null && v !== ""));
+  INSP.history = await api("/api/inspect/history", { record: INSP.id, filter });
+});
+const inspectState = () => inspectAsk(async () => {
+  const queries = INSP.queries.trim() ? JSON.parse(INSP.queries) : [];
+  INSP.state = await api("/api/inspect/state", { record: INSP.id, tick: INSP.tick, queries });
+});
+const inspectCompare = () => inspectAsk(async () => { INSP.compare = await api("/api/inspect/compare", { a: INSP.id, b: INSP.other }); });
+const inspectBranch = () => inspectAsk(async () => {
+  const changes = INSP.steps.trim() ? { steps: JSON.parse(INSP.steps) } : {};
+  const r = await api("/api/inspect/branch", { record: INSP.id, tick: INSP.tick, changes });
+  INSP.records.push(r.summary); INSP.other = r.record; INSP.compare = await api("/api/inspect/compare", { a: INSP.id, b: r.record });
+});
+function inspectRow(r) {
+  return h("tr", { title: brief(r.payload) }, [r.seq, r.tick, r.component, r.type, r.id || "", r.actor || "", (r.entities || []).join(", "), r.intent || "", r.occurrence || ""].map((x) => h("td", {}, x)));
+}
+function inspectorPanel(def) {
+  const out = [h("h4", {}, "Inspector"),
+    h("p", { class: "muted" }, "Record the run, then read it back: its history by component, type, entity, actor, graph, occurrence and tick; the state at a tick; where two runs first differ; and the run carried on from a checkpoint in a session of its own. The record is only read."),
+    h("button", { disabled: INSP.busy, onclick: () => inspectRecord(def) }, "● Record this run")];
+  if (INSP.error) out.push(h("div", { class: "diag error" }, INSP.error));
+  const mine = INSP.records.filter((s) => s.run === def.id);
+  if (!mine.length) return out;
+  const name = (s) => s.id.slice(0, 12) + "  · ticks " + s.ticks.from + " to " + s.ticks.to + (s.branched_from ? "  · carried on from tick " + s.branched_from.tick + " of " + s.branched_from.record.slice(0, 12) : "");
+  const cur = mine.find((s) => s.id === INSP.id) || mine[mine.length - 1];
+  INSP.id = cur.id;
+  out.push(field("Record", selectIn("insp.id", cur.id, mine.map((s) => [s.id, name(s)]), (v) => { INSP.id = v; INSP.history = null; INSP.state = null; INSP.compare = null; render(); })));
+  out.push(h("p", { class: "muted", style: "font-size:12px" }, Object.entries(cur.events).map(([c, n]) => c + " " + n).join("  · ") + "  · checkpoints at " + cur.checkpoints.join(", ")));
+  // History, filtered.
+  const f = INSP.filter, setF = (k) => (v) => { f[k] = v; };
+  out.push(h("div", { class: "two" },
+    field("Component", selectIn("insp.c", f.component || "", [["", "all"], "world", "agency", "narrative", "host"], setF("component"))),
+    field("Type", selectIn("insp.t", f.type || "", [["", "all"]].concat(Object.values(cur.types).flat().sort()), setF("type")))));
+  out.push(h("div", { class: "two" }, field("Entity", textIn("insp.e", f.entity, setF("entity"))), field("Actor", textIn("insp.a", f.actor, setF("actor")))));
+  out.push(h("div", { class: "two" },
+    field("Graph", selectIn("insp.g", f.graph || "", [["", "all"]].concat(def.graphs || []), setF("graph"))),
+    field("Occurrence", textIn("insp.o", f.occurrence, setF("occurrence")))));
+  out.push(h("div", { class: "two" }, field("From tick", intIn("insp.from", f.from, setF("from"))), field("To tick", intIn("insp.to", f.to, setF("to")))));
+  out.push(h("button", { disabled: INSP.busy, onclick: inspectHistory }, "Show history"));
+  if (INSP.history) out.push(h("p", { class: "muted" }, INSP.history.matched + " of " + INSP.history.total + " rows"),
+    h("table", { style: "width:100%;font-size:12px" }, h("tr", {}, ["#", "tick", "component", "type", "id", "actor", "about", "intent", "occurrence"].map((x) => h("th", { style: "text-align:left;font-weight:600" }, x))), INSP.history.events.map(inspectRow)));
+  // The state at a tick.
+  out.push(h("div", { class: "two" }, field("Tick", intIn("insp.tick", INSP.tick, (v) => { INSP.tick = v; }, { min: cur.ticks.from, max: cur.ticks.to })),
+    field("Queries (JSON list)", textIn("insp.q", INSP.queries, (v) => { INSP.queries = v; }, { placeholder: '[{"kind": "attribute", "entity": "…", "key": "…"}]' }), "attribute, fact, balance, goal, plan, belief, development: as an expectation names them.")));
+  out.push(h("button", { disabled: INSP.busy || INSP.tick === null, onclick: inspectState }, "State at this tick"));
+  if (INSP.state) {
+    const st = INSP.state.state;
+    out.push(h("div", { class: "sect" }, h("div", { class: "sh" }, "Tick " + INSP.state.tick + "  · from the checkpoint at tick " + INSP.state.recovered_from.checkpoint),
+      st.answers.map((a) => h("div", { style: "font-size:12px", title: a.lineage.map((l) => "tick " + l.tick + " " + l.type + " " + l.event).join("\n") }, h("span", { class: "mono" }, brief(a.query)), " = " + JSON.stringify(a.value))),
+      st.actors.map((a) => h("div", { style: "font-size:12px" }, h("span", { class: "mono" }, a.actor), " pursues " + (a.goal || "nothing"))),
+      st.developments.map((i) => h("div", { style: "font-size:12px" }, h("span", { class: "mono" }, i.instance), " of " + i.graph + ": " + i.status + "  · " + i.occurrences.filter((o) => !["resolved", "failed", "invalidated", "expired", "cancelled"].includes(o.status)).map((o) => o.node + " " + o.status).join(", ")))));
+  }
+  // A separate session from the checkpoint at that tick, and where two runs first differ.
+  out.push(field("Steps for the ticks after it (JSON list; empty: the run as stated)", textIn("insp.steps", INSP.steps, (v) => { INSP.steps = v; }, { placeholder: '[{"tick": 6, "command": "core:emit", "params": {…}}]' })));
+  out.push(h("button", { disabled: INSP.busy || INSP.tick === null, onclick: inspectBranch }, "Carry on from this tick's checkpoint"));
+  const others = mine.filter((s) => s.id !== cur.id);
+  if (others.length) out.push(h("div", { class: "two" }, field("Compare with", selectIn("insp.o", INSP.other || others[0].id, others.map((s) => [s.id, name(s)]), (v) => { INSP.other = v; })),
+    h("button", { disabled: INSP.busy, onclick: () => { INSP.other = INSP.other || others[0].id; inspectCompare(); } }, "Compare")));
+  const c = INSP.compare;
+  if (c) out.push(h("div", { class: "sect" }, h("div", { class: "sh" }, c.identical ? "Identical over " + c.compared_ticks + " tick(s) from tick " + c.compared_from : "They differ: the " + c.first + " first"),
+    c.first_differing_input ? h("div", { style: "font-size:12px" }, "First differing input: " + c.first_differing_input.kind + " before tick " + c.first_differing_input.tick + "  · " + brief(c.first_differing_input.expected) + " against " + brief(c.first_differing_input.actual)) : null,
+    c.transition ? h("div", { style: "font-size:12px" }, "First differing state: tick " + c.transition.tick + ", " + c.transition.component) : null,
+    c.event ? h("div", { style: "font-size:12px" }, "First differing event (" + c.event.component + "): " + (c.event.expected ? c.event.expected.type + " " + c.event.expected.id : "none") + " against " + (c.event.actual ? c.event.actual.type + " " + c.event.actual.id : "none")) : null));
   return out;
 }
 function calibrationPanel(def) {

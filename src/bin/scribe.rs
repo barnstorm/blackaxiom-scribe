@@ -5,6 +5,17 @@
 //!                                               the symbol file, the manifest and the lock of the imports
 //! scribe bundle <dir> <file>                    write the project as one bundle of data for a host
 //! scribe lock <dir>                             pin the project to its imports as they resolve now
+//! scribe run <dir> <living run> --record <file> [--seed N] [--checkpoint-every N]   run it and keep the record of it
+//! scribe inspect <record> [summary|checkpoints] [--json]      what a recorded run holds
+//! scribe inspect <record> history [--component c,c] [--type t,t] [--entity E] [--actor A] [--from N] [--to N]
+//!                                 [--intent I] [--occurrence O] [--graph G] [--correlation C] [--json]
+//! scribe inspect <record> state --tick N [--attribute entity=key] [--fact subject=predicate] [--balance entity=resource]
+//!                                 [--goal actor] [--plan actor] [--belief actor=fact] [--development graph] [--json]
+//! scribe inspect <record> trend <one of the state queries> [--from N] [--to N] [--json]
+//! scribe inspect <record> lineage --event ID | --seq N [--json]
+//! scribe inspect <record> developments [--tick N] [--json]
+//! scribe inspect <record> compare <other record> [--json]     the first difference of two recorded runs (exit 1 if any)
+//! scribe inspect <record> branch --tick N --out <file> [--until N] [--steps steps.json]   a separate session from a checkpoint
 //! scribe generate <dir> <design.json> [--out F] [--json]   propose content from a design, for review (nothing changes)
 //! scribe generate <dir> --accept <proposal.json> [--only id,id]   accept a reviewed proposal, all of it or the changes named
 //! scribe generate <dir> --reject <proposal.json>            reject it: the project is unchanged
@@ -82,6 +93,122 @@ fn run() -> Result<bool, String> {
             let lock = result.get("lock").cloned().unwrap_or(Value::Null);
             println!("locked {} package(s), lock {}", list(&lock, "packages").len(), text(&lock, "lockfile_hash"));
             Ok(true)
+        }
+        "inspect" => {
+            // A recorded run, read: nothing here writes the record. A branch is written to a file of its own.
+            use scribe::inspect;
+            let file = args.get(1).filter(|a| !a.starts_with("--")).ok_or("missing record file (scribe inspect <record> [view])")?;
+            let read = |file: &str| -> Result<Value, String> {
+                let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+                nexus::json::parse(&text).map_err(|e| format!("{file}: {}", e.message))
+            };
+            let record = read(file)?;
+            let verb = args.get(2).filter(|a| !a.starts_with("--")).map(String::as_str).unwrap_or("summary");
+            let json = args.iter().any(|a| a == "--json");
+            let refuse = |r: Value| inspect::refusal_text(&r);
+            let number = |flag: &str| -> Result<Option<i64>, String> { arg(&args, flag).map(|n| n.parse::<i64>().map_err(|_| format!("{flag} takes a whole number, not {n:?}"))).transpose() };
+            // Every value given for a flag that may be given more than once.
+            let every = |flag: &str| -> Vec<String> { args.iter().enumerate().filter(|(_, a)| *a == flag).filter_map(|(i, _)| args.get(i + 1).cloned()).collect() };
+            let mut given: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
+            for key in ["tick", "from", "to", "seq"] {
+                if let Some(n) = number(&format!("--{key}"))? {
+                    given.insert(key.into(), n.into());
+                }
+            }
+            if let Some(id) = arg(&args, "--event") {
+                given.insert("event".into(), id.as_str().into());
+            }
+            // The state queries, as an expectation names each: `--attribute store:1=guarded`.
+            let mut queries = Vec::new();
+            for (flag, first, second) in [("attribute", "entity", "key"), ("fact", "subject", "predicate"), ("balance", "entity", "resource"), ("goal", "actor", ""), ("plan", "actor", ""), ("belief", "actor", "fact"), ("development", "graph", "")] {
+                for v in every(&format!("--{flag}")) {
+                    let (a, b) = match (second, v.split_once('=')) {
+                        ("", _) => (v.as_str(), ""),
+                        (_, Some((a, b))) => (a, b),
+                        (_, None) => return Err(format!("--{flag} takes {first}={second}, not {v:?}")),
+                    };
+                    let mut q = vec![("kind", Value::from(flag)), (first, a.into())];
+                    if !second.is_empty() {
+                        q.push((second, b.into()));
+                    }
+                    queries.push(Value::map(q));
+                }
+            }
+            if verb == "trend" {
+                if queries.len() != 1 {
+                    return Err(format!("a trend follows one query; {} were given (--attribute entity=key, --fact subject=predicate, --balance entity=resource, --goal actor, ...)", queries.len()));
+                }
+                given.insert("query".into(), queries.remove(0));
+                // A trend's range is its own: from and to are already read.
+            }
+            given.insert("queries".into(), Value::List(queries));
+            if verb == "history" {
+                let mut filter = std::collections::BTreeMap::new();
+                for key in ["component", "type"] {
+                    if let Some(v) = arg(&args, &format!("--{key}")) {
+                        let l: Vec<Value> = v.split(',').map(|x| x.trim().into()).collect();
+                        filter.insert(key.to_string(), if l.len() == 1 { l[0].clone() } else { Value::List(l) });
+                    }
+                }
+                for key in ["entity", "actor", "intent", "occurrence", "graph", "correlation"] {
+                    if let Some(v) = arg(&args, &format!("--{key}")) {
+                        filter.insert(key.to_string(), v.as_str().into());
+                    }
+                }
+                for key in ["from", "to"] {
+                    if let Some(n) = given.remove(key) {
+                        filter.insert(key.to_string(), n);
+                    }
+                }
+                given.insert("filter".into(), Value::Map(filter));
+            }
+            let show = |name: &str, v: &Value| {
+                if json {
+                    print!("{}", pretty(v));
+                } else {
+                    println!("{}", inspect::render(name, v));
+                }
+            };
+            match verb {
+                "compare" => {
+                    let other = args.get(3).filter(|a| !a.starts_with("--")).ok_or("missing the other record (scribe inspect <record> compare <other record>)")?;
+                    let found = inspect::compare(&record, &read(other)?).map_err(refuse)?;
+                    show("compare", &found);
+                    Ok(found.get("identical") == Some(&Value::Bool(true)))
+                }
+                "branch" => {
+                    let tick = number("--tick")?.ok_or("a branch starts from a checkpoint: name its tick (--tick N)")?;
+                    let out = arg(&args, "--out").ok_or("a branch is a record of its own: name the file to write it to (--out <file>)")?;
+                    // The original is not written: not by the branch, and not by naming it as the branch's file.
+                    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(file), std::fs::canonicalize(&out)) {
+                        if a == b {
+                            return Err(format!("--out names the record itself ({file}): a branch is written to a file of its own and the original is left as it is"));
+                        }
+                    }
+                    let mut changes = std::collections::BTreeMap::new();
+                    if let Some(n) = number("--until")? {
+                        changes.insert("until".to_string(), Value::Int(n));
+                    }
+                    if let Some(steps) = arg(&args, "--steps") {
+                        changes.insert("steps".to_string(), read(&steps)?);
+                    }
+                    let branch = inspect::branch(&record, tick, &Value::Map(changes)).map_err(refuse)?;
+                    std::fs::write(&out, nexus::json::encode(&branch)).map_err(|e| format!("{out}: {e}"))?;
+                    let summary = inspect::summary(&branch).map_err(refuse)?;
+                    if json {
+                        print!("{}", pretty(&summary));
+                    } else {
+                        println!("{}", inspect::render("summary", &summary));
+                        println!("saved {out}; {file} is as it was");
+                    }
+                    Ok(true)
+                }
+                view => {
+                    let found = inspect::view(&record, view, &Value::Map(given)).map_err(refuse)?;
+                    show(view, &found);
+                    Ok(true)
+                }
+            }
         }
         "generate" => {
             // Content from a design, in three acts the author takes separately: propose (review), accept, reject.
@@ -167,9 +294,31 @@ fn run() -> Result<bool, String> {
                     }
                 }
             }
+            // A run can be kept: `--record <file>` writes the record of the one living run named (`scribe inspect`
+            // reads it).
+            let record_to = arg(&args, "--record");
+            if record_to.is_some() && list(&p.doc, "living_runs").iter().filter(|r| wanted.map_or(false, |w| text(r, "id") == w)).count() != 1 {
+                return Err("--record keeps the record of one living run: name it (scribe run <project> <living run> --record <file>)".into());
+            }
             for r in list(&p.doc, "living_runs").iter().filter(|r| wanted.map_or(true, |w| text(r, "id") == w)) {
                 ran += 1;
-                let report = scribe::living::run(&b, &p.doc, r)?;
+                let report = match &record_to {
+                    None => scribe::living::run(&b, &p.doc, r)?,
+                    Some(file) => {
+                        let mut options = std::collections::BTreeMap::new();
+                        for (flag, key) in [("--seed", "seed"), ("--checkpoint-every", "checkpoint_every")] {
+                            if let Some(n) = arg(&args, flag) {
+                                options.insert(key.to_string(), Value::Int(n.parse::<i64>().map_err(|_| format!("{flag} takes a whole number, not {n:?}"))?));
+                            }
+                        }
+                        let record = scribe::living::record(&b, &p.doc, r, &Value::Map(options))?;
+                        std::fs::write(file, nexus::json::encode(&record)).map_err(|e| format!("{file}: {e}"))?;
+                        if !json {
+                            println!("recorded {} as {} in {file}", text(r, "id"), &text(&record, "id")[..12]);
+                        }
+                        record.get("report").cloned().unwrap_or(Value::Null)
+                    }
+                };
                 let ok = report.get("failed").and_then(Value::as_int) == Some(0);
                 all &= ok;
                 if json {
@@ -286,7 +435,7 @@ fn run() -> Result<bool, String> {
             Ok(true)
         }
         _ => {
-            println!("usage: scribe new|validate|run|export|bundle|lock|generate|studio <dir> ...  |  scribe catalog");
+            println!("usage: scribe new|validate|run|inspect|export|bundle|lock|generate|studio <dir> ...  |  scribe catalog");
             Ok(false)
         }
     }

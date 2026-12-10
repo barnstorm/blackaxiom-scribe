@@ -14,12 +14,16 @@ use std::time::Duration;
 
 const STUDIO_HTML: &str = include_str!("studio_ui.html");
 const UNDO_LIMIT: usize = 200;
+/// The recorded runs the studio holds for the page's inspector, the oldest dropped first.
+const RECORD_LIMIT: usize = 12;
 
 pub struct StudioState {
     pub project: Project,
     built: Build,
     undo: Vec<Value>,
     redo: Vec<Value>,
+    /// The recorded runs the inspector reads, by id, in the order they were made.
+    records: Vec<(String, Value)>,
 }
 
 fn err(message: impl Into<String>) -> (u16, Value) {
@@ -30,7 +34,7 @@ impl StudioState {
     pub fn new(project: Project) -> Self {
         // From the project's folder, so that its imports resolve.
         let built = project.build();
-        StudioState { project, built, undo: Vec::new(), redo: Vec::new() }
+        StudioState { project, built, undo: Vec::new(), redo: Vec::new(), records: Vec::new() }
     }
 
     pub fn state_json(&self) -> Value {
@@ -82,6 +86,114 @@ impl StudioState {
         }
         let id = req.get(id_key).and_then(Value::as_str).unwrap_or("");
         list(&self.project.doc, section).iter().find(|s| text(s, "id") == id).cloned().ok_or_else(|| format!("no {inline} {id:?}"))
+    }
+
+    /// Holds a recorded run for the inspector and returns its id.
+    fn hold(&mut self, record: Value) -> String {
+        let id = text(&record, "id").to_string();
+        self.records.retain(|(held, _)| *held != id);
+        self.records.push((id.clone(), record));
+        if self.records.len() > RECORD_LIMIT {
+            self.records.remove(0);
+        }
+        id
+    }
+
+    /// The inspector's endpoints (BA-CAR-001 SC-04; `crate::inspect`). They read: none changes the project document,
+    /// its files or the undo history. A run recorded or carried on here is held by the studio, for the page, under
+    /// its id; a request names a record by that id or gives the record itself.
+    ///
+    /// - `record` (`run_id` or `run`, `seed`, `checkpoint_every`): runs the living run and holds the record of it;
+    /// - `records`: the summaries of the records held; `export` (`record`): one of them whole;
+    /// - `summary`, `history` (`filter`), `checkpoints`, `state` (`tick`, `queries`), `trend` (`query`, `from`, `to`),
+    ///   `lineage` (`event` or `seq`), `developments` (`tick`): the views, as `scribe inspect` gives them;
+    /// - `compare` (`a`, `b`): the first difference of two recorded runs;
+    /// - `branch` (`record`, `tick`, `changes`): a separate session from a checkpoint, and the record of it, held too.
+    fn inspect(&mut self, what: &str, req: &Value) -> (u16, Value) {
+        use crate::inspect;
+        let refuse = |r: Value| {
+            let (code, mut body) = err(inspect::refusal_text(&r));
+            if let Value::Map(m) = &mut body {
+                m.insert("refusal".into(), r);
+            }
+            (code, body)
+        };
+        let named = |state: &Self, v: Option<&Value>| -> Result<Value, (u16, Value)> {
+            match v {
+                Some(Value::Str(id)) => state.records.iter().find(|(held, _)| held == id).map(|(_, r)| r.clone()).ok_or_else(|| err(format!("the studio holds no record {id:?}"))),
+                Some(r @ Value::Map(_)) => Ok(r.clone()),
+                _ => Err(err("name the record: the id of one the studio holds, or the record itself")),
+            }
+        };
+        let summary = |r: &Value| inspect::summary(r).unwrap_or(Value::Null);
+        match what {
+            "record" => {
+                if self.built.errors() > 0 {
+                    return err(format!("Fix {} error(s) before running.", self.built.errors()));
+                }
+                let run = match self.find(req, "run", "run_id", "living_runs") {
+                    Ok(r) => r,
+                    Err(e) => return err(e),
+                };
+                let options = Value::Map(["seed", "checkpoint_every"].iter().filter_map(|k| req.get(k).map(|v| (k.to_string(), v.clone()))).collect());
+                match crate::living::record(&self.built, &self.built.composed, &run, &options) {
+                    Ok(record) => {
+                        let body = Value::map([("summary", summary(&record)), ("report", record.get("report").cloned().unwrap_or(Value::Null))]);
+                        let id = self.hold(record);
+                        let mut body = body;
+                        if let Value::Map(m) = &mut body {
+                            m.insert("record".into(), id.as_str().into());
+                        }
+                        (200, body)
+                    }
+                    Err(e) => err(e),
+                }
+            }
+            "records" => (200, Value::map([("records", Value::List(self.records.iter().map(|(_, r)| summary(r)).collect()))])),
+            "export" => match named(self, req.get("record")) {
+                Ok(r) => (200, r),
+                Err(e) => e,
+            },
+            "compare" => {
+                let (a, b) = match (named(self, req.get("a")), named(self, req.get("b"))) {
+                    (Ok(a), Ok(b)) => (a, b),
+                    (Err(e), _) | (_, Err(e)) => return e,
+                };
+                match inspect::compare(&a, &b) {
+                    Ok(found) => (200, found),
+                    Err(r) => refuse(r),
+                }
+            }
+            "branch" => {
+                let record = match named(self, req.get("record")) {
+                    Ok(r) => r,
+                    Err(e) => return e,
+                };
+                let Some(tick) = req.get("tick").and_then(Value::as_int) else { return err("a branch starts from a checkpoint: name its tick") };
+                match inspect::branch(&record, tick, req.get("changes").unwrap_or(&Value::Null)) {
+                    Ok(branch) => {
+                        let body = Value::map([("summary", summary(&branch)), ("branched_from", branch.get("branched_from").cloned().unwrap_or(Value::Null)), ("report", branch.get("report").cloned().unwrap_or(Value::Null))]);
+                        let id = self.hold(branch);
+                        let mut body = body;
+                        if let Value::Map(m) = &mut body {
+                            m.insert("record".into(), id.as_str().into());
+                        }
+                        (200, body)
+                    }
+                    Err(r) => refuse(r),
+                }
+            }
+            view => {
+                let record = match named(self, req.get("record")) {
+                    Ok(r) => r,
+                    Err(e) => return e,
+                };
+                match inspect::view(&record, view, req) {
+                    Ok(found) => (200, found),
+                    Err(r) => refuse(r),
+                }
+            }
+        }
     }
 
     pub fn handle(&mut self, method: &str, path: &str, body: &str) -> (u16, Value) {
@@ -279,6 +391,7 @@ impl StudioState {
                 }
                 Err(e) => err(e),
             },
+            (_, p) if p.starts_with("/api/inspect/") => self.inspect(&p["/api/inspect/".len()..], &req),
             _ => (404, Value::map([("error", "not found".into())])),
         }
     }

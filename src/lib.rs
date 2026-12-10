@@ -17,6 +17,7 @@ pub mod bundle;
 pub mod calibration;
 pub mod generate;
 pub mod imports;
+pub mod inspect;
 pub mod living;
 pub mod narrative;
 pub mod project;
