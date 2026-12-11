@@ -522,8 +522,11 @@ pub fn compile(doc: &Value) -> Compiled {
                     Err(e) => d.runtime(&invariant_path(&e.message, &resources), format!("initial state violates an engine invariant: {}", e.message)),
                 },
                 Err(e) => {
+                    // A setup unit EDICT's transaction manager refuses because it would break a resource's
+                    // conservation is reported at the conservation the author declared; any other at its own entry.
                     let op = e.details.get("operation_id").and_then(Value::as_str).unwrap_or("");
-                    d.runtime(path_of(&paths, op).unwrap_or("entities"), e.message);
+                    let path = conservation_path(&e.message, &resources).unwrap_or_else(|| path_of(&paths, op).unwrap_or("entities").to_string());
+                    d.runtime(&path, e.message);
                 }
             }
         }
@@ -637,12 +640,20 @@ fn operation_field(x: &Value, path: &str, message: &str) -> String {
 /// violated for <resource>: account total .. differs from ..") is its `conserved_total` or `conserved` field; any
 /// other invariant is the initial state's (`entities`).
 fn invariant_path(message: &str, resources: &BTreeMap<&str, &Value>) -> String {
-    let Some(rest) = message.strip_prefix("conservation violated for ") else { return "entities".into() };
-    let Some((res, why)) = rest.split_once(": account total") else { return "entities".into() };
-    if !resources.contains_key(res) {
-        return "entities".into();
-    }
-    format!("resources/{res}/{}", if why.contains("declared conserved total") { "conserved_total" } else { "conserved" })
+    conservation_path(message, resources).unwrap_or_else(|| "entities".into())
+}
+
+/// The field of the conservation a message of EDICT's names, if it names one: its invariant check ("conservation
+/// violated for <resource>: account total .. differs from ..") and its transaction manager, which refuses a unit at
+/// commit ("conservation of <resource>: the unit would take the total to .., above the declared conserved total ..";
+/// edict 9419e4f). A message about the conserved total is the `conserved_total` field; any other the `conserved` one.
+fn conservation_path(message: &str, resources: &BTreeMap<&str, &Value>) -> Option<String> {
+    let (res, why) = if let Some(rest) = message.split_once("conservation violated for ").map(|(_, r)| r) {
+        rest.split_once(": account total")?
+    } else {
+        message.split_once("conservation of ").map(|(_, r)| r)?.split_once(": ")?
+    };
+    resources.contains_key(res).then(|| format!("resources/{res}/{}", if why.contains("conserved total") { "conserved_total" } else { "conserved" }))
 }
 
 fn field_names(v: &Value, list_key: &str, name_key: &str, path: &str, d: &mut Diags) {

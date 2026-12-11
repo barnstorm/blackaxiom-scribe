@@ -849,7 +849,8 @@ fn invalid_edict_definitions_are_reported_at_the_definition_and_shown_in_its_for
     reported(&mut studio, &[("society/setup:ghost", "error", "runtime", "office:none")]);
     let _ = std::fs::remove_dir_all(&dir);
 
-    // A declared conserved total the world does not hold is refused by EDICT's invariant check, at the field.
+    // A declared conserved total the initial balances exceed is refused by EDICT (its transaction manager refuses the
+    // setup unit that would pass it, edict 9419e4f), and reported at the field.
     let (dir, mut studio) = studio_with("invalid-total", "stock", r#"{}"#);
     let mut doc = studio.project.doc.clone();
     if let Value::Map(m) = &mut doc {
@@ -860,8 +861,8 @@ fn invalid_edict_definitions_are_reported_at_the_definition_and_shown_in_its_for
         }
     }
     studio.handle("POST", "/api/doc", &json::encode(&Value::map([("doc", doc)])));
-    reported(&mut studio, &[("resources/example:widget/conserved_total", "error", "runtime", "differs from declared conserved total 100")]);
-    drive(&mut studio, vec![view("Structure"), pick("resource", "example:widget"), see("differs from declared conserved total 100")]);
+    reported(&mut studio, &[("resources/example:widget/conserved_total", "error", "runtime", "conservation of example:widget: the unit would take the total to 112, above the declared conserved total 100")]);
+    drive(&mut studio, vec![view("Structure"), pick("resource", "example:widget"), see("above the declared conserved total 100")]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
