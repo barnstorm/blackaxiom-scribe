@@ -110,7 +110,9 @@ pub fn compile(doc: &Value) -> NarrativeCompiled {
         // A refusal of OMEN's loader names the graph: it is reported at the part the loader refuses.
         let graph = list(doc, "graphs").iter().find(|g| text(g, "id") == d.definition_id);
         let path = graph.and_then(|g| loader_part(&d.definition_id, g, &d.message)).unwrap_or_else(|| path_of(doc, &d.definition_id));
-        diagnostics.push(Diagnostic { severity: if d.severity == "error" { Severity::Error } else { Severity::Warning }, source: "runtime", path, message: d.message });
+        // Each finding carries OMEN's code, whether its loader or its content validation gave it (UX-009).
+        let message = if d.code.is_empty() { d.message } else { format!("{}: {}", d.code, d.message) };
+        diagnostics.push(Diagnostic { severity: if d.severity == "error" { Severity::Error } else { Severity::Warning }, source: "runtime", path, message });
     }
     diagnostics.extend(reference_checks(doc));
     let mut package = if diagnostics.iter().any(|d| d.severity == Severity::Error) { None } else { result.package };
@@ -126,7 +128,7 @@ pub fn compile(doc: &Value) -> NarrativeCompiled {
                     let severity = if d.severity == "error" { Severity::Error } else { Severity::Warning };
                     // OMEN gives some findings from its compiler and from its content validation alike: the author
                     // sees each once, at its definition, with its code (UX-009; one finding, one report).
-                    match diagnostics.iter_mut().find(|x| x.source == "runtime" && x.path == path && x.message == d.message) {
+                    match diagnostics.iter_mut().find(|x| x.source == "runtime" && x.path == path && x.message == message) {
                         Some(same) => {
                             same.message = message;
                             if severity == Severity::Error {

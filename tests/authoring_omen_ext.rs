@@ -56,6 +56,10 @@ fn package() -> Value {
 fn see(text: &str) -> Value {
     step(&[("do", "see"), ("text", text)])
 }
+/// The block (a role's, a trigger's, a constraint's) that holds the control `fk` shows `text`.
+fn see_within(fk: &str, text: &str) -> Value {
+    step(&[("do", "see"), ("text", text), ("within", fk)])
+}
 const NARRATIVE: &str = "Progressions";
 const BEHAVIOUR: &str = "Behaviour";
 const STRUCTURE: &str = "Structure";
@@ -1049,7 +1053,8 @@ fn invalid_omen_definitions_are_reported_at_the_definition_and_shown_in_its_form
     // What OMEN's validation and the editor find, all at once.
     let (dir, mut studio) = graph_project(
         "invalid",
-        r#"{"id": "g:a", "roles": [{"id": "g:r", "mode": "inherited", "from_node": "g:nowhere", "from_role": "g:r"}, {"id": "g:s", "distinct_from": ["g:ghost"]}],
+        r#"{"id": "g:a", "roles": [{"id": "g:r", "mode": "inherited", "from_node": "g:nowhere", "from_role": "g:r"}, {"id": "g:s", "distinct_from": ["g:ghost"]},
+                                   {"id": "g:crowd", "max_cardinality": 3}, {"id": "g:heir", "mode": "inherited", "from_node": "g:n", "from_role": "g:crowd"}],
             "nodes": [
               {"id": "g:n", "roles": ["g:nobody"], "policy": "sneaky", "repeat": {"scope": "binding", "key_roles": ["g:s"], "max_count": 0}, "timeout_ticks": 2, "timeout_outcome": "g:lost",
                "outcomes": [{"id": "done", "effects": [{"type": "dispose_obligation", "obligation": "g:o", "disposition": "paid", "status": "lost"}]}]},
@@ -1067,6 +1072,9 @@ fn invalid_omen_definitions_are_reported_at_the_definition_and_shown_in_its_form
         &[
             ("graphs/g:a/roles/g:r", "error", "runtime", "inherits from unknown node g:nowhere"),
             ("graphs/g:a/roles/g:s", "error", "runtime", "unknown role g:ghost"),
+            // OMEN's validation (omen 0b21dcd): the inherited role takes every entity its source bound, and g:crowd
+            // may bind three where g:heir takes one.
+            ("graphs/g:a/roles/g:heir", "error", "runtime", "INVALID_SCHEMA: role g:heir takes 1..1 entities and inherits role g:crowd, which binds 1..3"),
             ("graphs/g:a/nodes/g:n", "error", "runtime", "unknown role g:nobody"),
             ("graphs/g:a/nodes/g:n", "error", "runtime", "outcome g:lost"),
             ("graphs/g:a/nodes/g:watch", "error", "runtime", "cannot request world-changing actions"),
@@ -1091,6 +1099,8 @@ fn invalid_omen_definitions_are_reported_at_the_definition_and_shown_in_its_form
             view(NARRATIVE),
             pick("graph", "g:a"),
             see("inherits from unknown node g:nowhere"),
+            see_within("role.0.id", "inherits from unknown node g:nowhere"),
+            see_within("role.3.id", "role g:heir takes 1..1 entities and inherits role g:crowd, which binds 1..3"),
             see("at least 2 and at most 1"),
             see("must declare event_type or condition"),
             pick("beat", "g:n"),

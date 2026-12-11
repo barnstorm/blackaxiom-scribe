@@ -1870,7 +1870,8 @@ function inspGraph(s) {
     checkIn("role." + i + ".replace", r.replacement_allowed !== false, (on) => setRole(i, (x) => { if (on) delete x.replacement_allowed; else x.replacement_allowed = false; }), "May be given to another entity when it becomes unavailable"),
     field("While it has the role, the world refuses", textIn("role." + i + ".hold", ((r.hold || {}).refuses || []).join(", "), (v) => setRole(i, (x) => { const l = listOf(v); if (l.length) x.hold = Object.assign({ reason: "" }, x.hold, { refuses: l }); else delete x.hold; }), { class: "mono" }),
       "Comma-separated world commands or world actions, or * for everything. The progression asks the world for the hold when the role is filled and gives it back when it ends. Empty: no hold."),
-    r.hold ? field("Reason", textIn("role." + i + ".why", r.hold.reason, (v) => setRole(i, (x) => { x.hold.reason = v; })), "Shown in the refusal.") : null));
+    r.hold ? field("Reason", textIn("role." + i + ".why", r.hold.reason, (v) => setRole(i, (x) => { x.hold.reason = v; })), "Shown in the refusal.") : null,
+    diagList("graphs/" + g.id + "/roles/" + r.id)));
   const triggers = (g.activation_triggers || []).map((t, i) => {
     const fk = "trg." + i, up = (fn) => editGraph((x) => fn(x.activation_triggers[i]));
     return h("div", { class: "sect" }, partHead(fk, t, sect("activation_triggers")),

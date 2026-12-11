@@ -17,6 +17,7 @@
 //   {"do": "click", "fk": "fm.precondition.add"}            click a control in the inspector or the drawer
 //   {"do": "package"}                                       open the project settings (the top bar's project button)
 //   {"do": "see", "text": "..."}                            the inspector shows this text (a problem at the definition)
+//   {"do": "see", "text": "...", "within": "role.2.id"}     the block (.sect) holding that control shows this text
 // Writes {doc, posts, toasts, selected, life, log} to out.json; exits 1 with the reason when a step cannot be done.
 "use strict";
 const fs = require("fs");
@@ -164,7 +165,9 @@ function inInspector(fk) {
       else el.value = st.value;
       el.fire("change");
     } else if (st.do === "see") {
-      const shown = ids.insp ? ids.insp.textContent : "";
+      const block = st.within ? inInspector(st.within).closest(".sect") : ids.insp;
+      if (!block) fail(where + ": the control " + st.within + " is in no block of its own");
+      const shown = block ? block.textContent : "";
       if (!shown.includes(st.text)) fail(where + ": the inspector does not show " + JSON.stringify(st.text) + "; it shows " + JSON.stringify(shown.slice(0, 600)));
     } else if (st.do === "click") {
       inInspector(st.fk).click();
