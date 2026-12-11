@@ -1598,3 +1598,318 @@ fn an_operation_class_that_reserves_its_cost_is_made_in_the_page_and_run_on_edic
     assert_eq!(w.state().entities["creature:y"].attrs["endurance"], Value::Int(5), "the cancelled strike did nothing");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ------------------------------------------------------------------------------------------------ the forms against OMEN's loader
+
+/// The keys OMEN's loader reads in `block` of its own source, each with the variable it reads it from: `x.get("k")`,
+/// `req_str(x, "k")`, `req_int(x, "k")`, and `"*"` for the loader's own helpers (`count`, `flag`, `text`), which read
+/// the part being parsed.
+fn reads(block: &str) -> Vec<(String, String)> {
+    let parts: Vec<String> = block.replace("\\\"", "\u{1}").split('"').map(str::to_string).collect();
+    let mut out = Vec::new();
+    for i in (1..parts.len()).step_by(2) {
+        let (code, key) = (&parts[i - 1], &parts[i]);
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+            continue;
+        }
+        let ident = |s: &str| s.chars().rev().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect::<String>().chars().rev().collect::<String>();
+        if let Some(before) = code.strip_suffix(".get(") {
+            // A chain may put `.get(` on the line after its receiver.
+            out.push((ident(before.trim_end()), key.clone()));
+        } else if let Some((_, args)) = code.rsplit_once("req_str(").or_else(|| code.rsplit_once("req_int(")) {
+            if let Some(x) = args.strip_suffix(", ").filter(|x| x.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
+                out.push((x.to_string(), key.clone()));
+            }
+        } else if ["count(", "flag(", "text("].iter().any(|f| code.ends_with(f)) {
+            out.push(("*".into(), key.clone()));
+        }
+    }
+    out
+}
+
+/// What OMEN's loader (`omen::load`, read from OMEN's own source) reads for each part of a graph document, by form:
+/// the part's block of `parse_graph_def` (or its own parser) and the variables the part is read from there. Every
+/// key read in those parsers is attributed to exactly one form, or the test says which is not. Conditions and effects
+/// have their own tests (every condition operator, every effect type).
+fn omen_forms() -> BTreeMap<&'static str, std::collections::BTreeSet<String>> {
+    let src = std::fs::read_to_string(format!("{}/../blackaxiom-omen/src/load.rs", env!("CARGO_MANIFEST_DIR"))).expect("OMEN's loader source beside SCRIBE").replace("\r\n", "\n");
+    let between = |text: &str, from: &str, to: &str| -> String {
+        let a = text.find(from).unwrap_or_else(|| panic!("omen::load no longer has {from}"));
+        let b = text[a..].find(to).map(|b| a + b).unwrap_or_else(|| panic!("omen::load no longer has {to} after {from}"));
+        text[a..b].to_string()
+    };
+    let graph = between(&src, "pub fn parse_graph_def", "\nfn parse_timeout");
+    let blocks: [(&str, String, &[&str]); 16] = [
+        ("graph", graph.clone(), &["v"]),
+        ("trigger", between(&graph, "v.get(\"activation_triggers\")", "v.get(\"roles\")"), &["t"]),
+        ("role", between(&src, "fn parse_role", "\npub fn parse_cond"), &["r", "*"]),
+        ("role hold", between(&src, "fn parse_role", "\npub fn parse_cond"), &["h"]),
+        ("node", between(&graph, "v.get(\"nodes\")", "v.get(\"edges\")") + &between(&src, "fn parse_timeout", "\nfn parse_invalidation"), &["n", "*"]),
+        ("node repeat", between(&graph, "v.get(\"nodes\")", "v.get(\"edges\")"), &["rep"]),
+        ("node outcome", between(&graph, "v.get(\"nodes\")", "v.get(\"edges\")"), &["o"]),
+        ("node failure policy", between(&src, "fn parse_failure_policy", "\n}\n"), &["v"]),
+        ("node invalidation", between(&src, "fn parse_invalidation", "\n}\n"), &["v"]),
+        ("edge", between(&graph, "v.get(\"edges\")", "v.get(\"constraints\")"), &["e"]),
+        ("constraint", between(&graph, "v.get(\"constraints\")", "v.get(\"obligations\")"), &["c"]),
+        ("obligation", between(&graph, "v.get(\"obligations\")", "v.get(\"outcome_groups\")"), &["o"]),
+        ("obligation escalation", between(&graph, "v.get(\"obligations\")", "v.get(\"outcome_groups\")"), &["step"]),
+        ("obligation deadline disposition", between(&graph, "v.get(\"obligations\")", "v.get(\"outcome_groups\")"), &["d"]),
+        ("outcome group", between(&graph, "v.get(\"outcome_groups\")", "Ok(g)"), &["og"]),
+        ("outcome group member", between(&graph, "v.get(\"outcome_groups\")", "Ok(g)"), &["m"]),
+    ];
+    let mut forms = BTreeMap::new();
+    for (form, block, vars) in &blocks {
+        let keys: std::collections::BTreeSet<String> = reads(block).into_iter().filter(|(x, _)| vars.contains(&x.as_str())).map(|(_, k)| k).collect();
+        assert!(!keys.is_empty(), "no key of OMEN's loader found for the {form}");
+        forms.insert(*form, keys);
+    }
+    // Nothing the parsers read is left out of a form: every (variable, key) read is one of the forms above.
+    let attributed: std::collections::BTreeSet<(String, String)> =
+        blocks.iter().flat_map(|(_, block, vars)| reads(block).into_iter().filter(|(x, _)| vars.contains(&x.as_str())).collect::<Vec<_>>()).collect();
+    let whole = graph + &between(&src, "fn parse_timeout", "\npub fn parse_cond") + &between(&src, "fn parse_failure_policy", "\n}\n");
+    for read in reads(&whole) {
+        // The check that no two parts of a section share an id reads every part's id (`x`), as each part's own
+        // block reads it.
+        if read == ("x".to_string(), "id".to_string()) {
+            continue;
+        }
+        assert!(attributed.contains(&read), "OMEN's loader reads {read:?}, which no form of this test is held to");
+    }
+    forms
+}
+
+/// The keys the exported pack's graph holds for each form, over every part of that form.
+fn pack_forms(graph: &Value) -> BTreeMap<&'static str, std::collections::BTreeSet<String>> {
+    let mut forms: BTreeMap<&'static str, std::collections::BTreeSet<String>> = BTreeMap::new();
+    let mut add = |form: &'static str, x: &Value| {
+        if let Some(m) = x.as_map() {
+            forms.entry(form).or_default().extend(m.keys().cloned());
+        }
+    };
+    add("graph", graph);
+    let items = |v: &Value, k: &str| list(v, k).to_vec();
+    for t in items(graph, "activation_triggers") {
+        add("trigger", &t);
+    }
+    for r in items(graph, "roles") {
+        add("role", &r);
+        r.get("hold").map(|h| add("role hold", h));
+    }
+    for n in items(graph, "nodes") {
+        add("node", &n);
+        n.get("repeat").map(|x| add("node repeat", x));
+        n.get("failure_policy").map(|x| add("node failure policy", x));
+        n.get("invalidation").map(|x| add("node invalidation", x));
+        for o in items(&n, "outcomes") {
+            add("node outcome", &o);
+        }
+    }
+    for e in items(graph, "edges") {
+        add("edge", &e);
+    }
+    for c in items(graph, "constraints") {
+        add("constraint", &c);
+    }
+    for o in items(graph, "obligations") {
+        add("obligation", &o);
+        o.get("deadline_disposition").map(|x| add("obligation deadline disposition", x));
+        for s in items(&o, "escalation") {
+            add("obligation escalation", &s);
+        }
+    }
+    for og in items(graph, "outcome_groups") {
+        add("outcome group", &og);
+        for m in items(&og, "members") {
+            add("outcome group member", &m);
+        }
+    }
+    forms
+}
+
+/// SC-01.T1 (the correction: "Inventory each supported runtime schema"; SCRIBE section 8: "Expose all fields defined
+/// by the runtime schema"): the narrative forms write every key OMEN's loader reads, and nothing else. One
+/// progression is made in the page with every control of the graph, trigger, role, beat, connection, constraint,
+/// obligation and outcome-group forms set (a role in each mode, a beat of each failure policy, a connection that
+/// resolves and one that escalates); the exported pack's keys, form by form, are exactly the keys OMEN's own loader
+/// source reads for that form. A key OMEN adds to one form fails here even when another form already has a key of
+/// that name.
+#[test]
+fn the_narrative_forms_write_every_key_omens_loader_reads() {
+    let omen = omen_forms();
+    let (dir, mut studio) = studio_with(
+        "omen-keys",
+        &format!(r#"{{{NAMES}, "entity_types": [{{"id": "story:person", "label": "Person", "holds_resources": false, "attributes": []}}], "entities": [{{"id": "person:x", "type": "story:person", "attrs": {{}}}}]}}"#),
+    );
+    let mut s = new_graph("story:all");
+    s.extend([set("g.version", "2"), set("g.arcs", "main, side"), click("g.done.add")]);
+    s.extend([click("g.addTrigger"), set("trg.0.event", "story:begin"), click("trg.0.when.add"), set("trg.0.ctx", "who=$subject"), set("trg.0.max", "2"), set("trg.0.cool", "1"), set("trg.0.dedup", "who"), set("trg.0.pri", "3")]);
+    s.extend([click("g.addRole"), set("role.0.id", "story:who"), set("role.0.mode", "context"), set("role.0.ctx", "who")]);
+    s.extend([click("g.addRole"), set("role.1.id", "story:fixed"), set("role.1.type", "story:person"), set("role.1.mode", "fixed"), set("role.1.entity", "person:x")]);
+    s.extend([
+        click("g.addRole"),
+        set("role.2.id", "story:many"),
+        set("role.2.min", "1"),
+        set("role.2.max", "2"),
+        set("role.2.distinct", "story:who"),
+        set("role.2.fact", "story:saw_it"),
+        set("role.2.avail", ""),
+        set("role.2.replace", ""),
+        set("role.2.hold", "story:paint"),
+        set("role.2.why", "busy"),
+    ]);
+    // Beat a: every selection, repetition, timing and invalidation control.
+    s.extend(new_beat("story:a", "narrative"));
+    s.extend([
+        set("b.arc", "side"),
+        set("b.role.story:many", "1"),
+        set("b.policy", "directed"),
+        set("b.pri", "5"),
+        set("b.cost", "1"),
+        set("b.excl", "story:k"),
+        set("b.vis", "story:sealed"),
+        set("b.rep", "1"),
+        set("b.rep.scope", "binding"),
+        set("b.rep.roles", "story:many"),
+        set("b.rep.max", "2"),
+        set("b.rep.cool", "1"),
+        set("b.rep.onselect", ""),
+        set("b.timeout", "3"),
+        set("b.timeout.after", "story:adjourned"),
+        set("b.timeout.outcome", "done"),
+        click("b.inval.add"),
+        set("b.inval.states.suspended", ""),
+        set("o.0.order", "2"),
+        click("o.0.when.add"),
+    ]);
+    s.extend(cond("o.0.when", "lit", &[("value", "true")]));
+    s.extend(effect("o.0.fx", 0, "set_gate", &[("gate", "story:g")]));
+    // Beats b and c: a request each, retried and resolved on failure.
+    s.extend(new_beat("story:b", "world_action"));
+    s.extend(effect("b.start", 0, "request_world_action", &[("action", "core:emit")]));
+    s.extend([set("b.fail", "retry"), set("b.fail.attempts", "2"), click("o.0.when.add")]);
+    s.extend(cond("o.0.when", "request_result_is", &[("value", "completed")]));
+    s.extend(new_beat("story:c", "host_task"));
+    s.extend(effect("b.start", 0, "request_host_task", &[("task", "story:hearing")]));
+    s.extend([set("b.fail", "resolve"), set("b.fail.outcome", "done"), click("o.0.when.add")]);
+    s.extend(cond("o.0.when", "request_result_is", &[("value", "completed")]));
+    // The inherited role, now that its beat is there.
+    s.extend([pick("graph", "story:all"), click("g.addRole"), set("role.3.id", "story:heir"), set("role.3.mode", "inherited"), set("role.3.from_node", "story:a"), set("role.3.from_role", "story:many"), set("role.3.max", "2")]);
+    // Connections: one that resolves the obligation, one that escalates.
+    s.extend([pick("beat", "story:a"), click("b.addEdge"), set("e.target", "story:b"), set("e.kind", "resolves"), set("e.token", "story:debt"), set("e.status", "waived")]);
+    s.extend([pick("beat", "story:b"), click("b.addEdge"), set("e.target", "story:c"), set("e.kind", "escalates"), set("e.urg", "5")]);
+    // The obligation, with every control.
+    s.extend([
+        pick("graph", "story:all"),
+        click("g.addObligation"),
+        set("id", "story:debt"),
+        set("ob.open", "story:a"),
+        set("ob.disp", "done, lapsed"),
+        set("ob.due", "9"),
+        set("ob.req", "no"),
+        set("ob.pri", "4"),
+        click("ob.addEsc"),
+        set("esc.0.id", "story:press"),
+        set("esc.0.after", "2"),
+        set("esc.0.urg", "3"),
+        set("esc.0.target", "story:c"),
+        set("esc.0.gate", "story:rage"),
+        set("ob.dd", "lapsed"),
+        set("ob.dd.status", "broken"),
+    ]);
+    s.extend([pick("graph", "story:all"), click("g.addConstraint"), set("con.0.target", "story:c"), set("con.0.penalty", "2"), set("con.0.code", "story:WAIT")]);
+    s.extend([click("g.addGroup"), click("og.0.addMember"), set("og.0.m.0.node", "story:a"), set("og.0.m.0.outcome", "done")]);
+    drive(&mut studio, s);
+
+    let (_, raw) = exported_pack(&mut studio);
+    let graph = raw.get("graphs").and_then(|g| g.get("story:all")).expect("the progression in the pack").clone();
+    let mut page = pack_forms(&graph);
+    // The graph's identifier is the pack's key for it, not a field of its document.
+    page.get_mut("graph").unwrap().insert("id".into());
+    let omen_graph: Vec<&String> = omen["graph"].iter().collect();
+    assert!(omen_graph.contains(&&"version".to_string()) && omen["obligation"].contains("priority"), "OMEN's loader as read: {omen:?}");
+    for (form, keys) in &omen {
+        let mut read = keys.clone();
+        if *form == "graph" {
+            read.insert("id".into());
+        }
+        assert_eq!(page.get(form), Some(&read), "the {form} form against what OMEN's loader reads");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The dues: who is paid first, and the obligation adjustment each payment had when that choice was made.
+fn first_payment(pack: ContentPack) -> (String, i64, i64) {
+    let mut world = ReferenceNarrativeWorld::new("world:dues");
+    let mut dom = domain(pack, &world);
+    let iid = dom.instantiate_graph("story:dues", BTreeMap::new(), "cmd:start").unwrap();
+    for _ in 0..4 {
+        world.advance_tick(1);
+        dom.process_epoch(&world, 64).unwrap();
+    }
+    let mut paid: Vec<(u64, String, String)> = dom.instances[&iid]
+        .occurrences
+        .values()
+        .filter(|o| o.node_id.starts_with("story:pay_"))
+        .map(|o| (o.occurrence_id.rsplit(':').next().unwrap().parse().unwrap(), o.node_id.clone(), o.occurrence_id.clone()))
+        .collect();
+    paid.sort();
+    let (_, node, occ) = paid.first().cloned().expect("a payment is chosen");
+    let trace = dom.explain_selection(&occ).expect("the choice is explained");
+    let adjustment = |n: &str| trace.ranking.iter().find(|c| c.node_id == n).map(|c| c.terms.obligation_adjustment).unwrap_or_else(|| panic!("{n} was not ranked with {node}: {trace:?}"));
+    let (rent, tithe) = (adjustment("story:pay_rent"), adjustment("story:pay_tithe"));
+    (node, rent, tithe)
+}
+
+/// SC-01.T1, T2 for an obligation's priority (OMEN 17: "Each obligation shall contain ... priority"; 15.1: the
+/// score's obligation_adjustment; omen_addendum_01.md section 3). Opening the dues opens two obligations, rent and
+/// tithe; a payment of each is possible at once, both want the one purse (an exclusion key) and have the same base
+/// priority, and each closes its own obligation. Made in the page, saved, exported and run on OMEN alone: with no
+/// priority the tie goes to rent; a tithe of priority 30 set in the page is paid first, with an obligation adjustment of
+/// 30 against 0; a rent of 50 then outranks it again; cleared in the page, the key is gone from the document.
+#[test]
+fn an_obligations_priority_made_in_the_page_changes_which_beat_omen_chooses() {
+    let (dir, mut studio) = names_studio("dues");
+    let mut s = new_graph("story:dues");
+    // The dues stay open past the run: OMEN's default would end them while no obligation is open yet.
+    s.extend([click("g.done.add")]);
+    s.extend(cond("g.done", "tick_at_least", &[("tick", "50")]));
+    s.extend(new_beat("story:open", "narrative"));
+    for pay in ["story:pay_rent", "story:pay_tithe"] {
+        s.extend(new_beat(pay, "narrative"));
+        s.extend([set("b.excl", "story:purse")]);
+        s.extend(cond("b.when", "outcome_is", &[("node", "story:open"), ("outcome", "done")]));
+    }
+    for ob in ["story:rent", "story:tithe"] {
+        s.extend([pick("graph", "story:dues"), click("g.addObligation"), set("id", ob), set("ob.open", "story:open"), set("ob.disp", "paid")]);
+    }
+    for (pay, ob) in [("story:pay_rent", "story:rent"), ("story:pay_tithe", "story:tithe")] {
+        s.push(pick("beat", pay));
+        s.extend(effect("o.0.fx", 0, "dispose_obligation", &[("obligation", ob), ("disposition", "paid"), ("status", "fulfilled")]));
+    }
+    drive(&mut studio, s);
+    let (pack, _) = exported_pack(&mut studio);
+    assert_eq!(first_payment(pack), ("story:pay_rent".to_string(), 0, 0), "no priority: the tie goes to the first");
+
+    // The tithe weighs more: set in the page, saved, exported, and OMEN pays it first.
+    drive(&mut studio, vec![view(NARRATIVE), pick("graph", "story:dues"), pick("oblig", "story:tithe"), set("ob.pri", "30")]);
+    let saved = Project::load(&dir).unwrap().doc;
+    assert_eq!(part(graph_of(&saved, "story:dues"), "obligations", "story:tithe").get("priority"), Some(&30.into()));
+    let (pack, raw) = exported_pack(&mut studio);
+    let exported = raw.get("graphs").and_then(|g| g.get("story:dues")).unwrap();
+    assert_eq!(part(exported, "obligations", "story:tithe").get("priority"), Some(&30.into()), "the pack holds the priority");
+    assert_eq!(pack.graphs["story:dues"].obligation_priorities.get("story:tithe"), Some(&30), "OMEN reads it");
+    assert_eq!(first_payment(pack), ("story:pay_tithe".to_string(), 0, 30));
+
+    // The rent weighs more still.
+    drive(&mut studio, vec![view(NARRATIVE), pick("graph", "story:dues"), pick("oblig", "story:rent"), set("ob.pri", "50")]);
+    let (pack, _) = exported_pack(&mut studio);
+    assert_eq!(first_payment(pack), ("story:pay_rent".to_string(), 50, 30));
+
+    // Cleared in the page: no key, OMEN's default of 0.
+    drive(&mut studio, vec![view(NARRATIVE), pick("graph", "story:dues"), pick("oblig", "story:rent"), set("ob.pri", "")]);
+    let saved = Project::load(&dir).unwrap().doc;
+    assert_eq!(part(graph_of(&saved, "story:dues"), "obligations", "story:rent").get("priority"), None);
+    let (pack, _) = exported_pack(&mut studio);
+    assert_eq!(first_payment(pack), ("story:pay_tithe".to_string(), 0, 30));
+    let _ = std::fs::remove_dir_all(&dir);
+}

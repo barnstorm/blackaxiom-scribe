@@ -2043,6 +2043,8 @@ function inspOblig(s) {
     field("Opened by", selectIn("ob.open", o.open_on, (g.nodes || []).map((n) => [n.id, label(n)]), (v) => up((x) => { x.open_on = v; })), "It opens when this beat happens."),
     h("div", { class: "two" }, field("Due within (ticks)", intIn("ob.due", o.deadline_ticks === undefined ? 20 : o.deadline_ticks, (v) => up((x) => { x.deadline_ticks = v || 0; }))),
       field("Must be closed", selectIn("ob.req", o.closure_required === false ? "no" : "yes", [["yes", "yes"], ["no", "no"]], (v) => up((x) => { x.closure_required = v === "yes"; })))),
+    field("Priority", intIn("ob.pri", o.priority, (v) => up((x) => putOpt(x, "priority", v))),
+      "While it is open, added to the rank of each beat that can close it (OMEN 17; 15.1, obligation_adjustment): of two beats that want one key, the one closing the weightier obligation is chosen. Empty: 0."),
     field("Ways it can close", textIn("ob.disp", (o.permitted_dispositions || []).join(", "), (v) => up((x) => { x.permitted_dispositions = listOf(v); })), "Comma-separated names, for example: restocked, escalated"),
     h("div", { class: "two" }, field("At its deadline it closes as", selectIn("ob.dd", dd ? dd.disposition : "", [["", "nothing: it is broken"]].concat((o.permitted_dispositions || []).map((d) => [d, d])),
         (v) => up((x) => { if (v) x.deadline_disposition = { disposition: v, status: (x.deadline_disposition || {}).status || "broken" }; else delete x.deadline_disposition; }))),

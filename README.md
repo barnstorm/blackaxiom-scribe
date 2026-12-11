@@ -7,7 +7,7 @@ onto it, shaped by what that engine is for. Anything defined in one view is avai
 |---|---|---|---|
 | World · Structure | EDICT | entity types, resources, event types, relationships, instances, the society (places, individuals, institutions, offices, facts, beliefs, goals, commitments, grants, channels, tasks, collection instances, active rule instances, procedure windows, setup commands), collection definitions, the shared kinds (attributes, units, predicates, capabilities, result types, time types, authority scopes, observer policies, transitions, host actions) | compiled to a real initial state on every edit |
 | World · Behaviour | EDICT | rules (when / if / then), world actions, projections, end conditions, procedures, stabilization rules, invariants, test steps, checks | scenario run: accepted or refused, what changed, which rule caused it |
-| Narrative · Progressions | OMEN | progressions (version, arcs, completion condition, activation triggers), beats (selection, repetition, timing, failure, invalidation, visibility), outcomes and their order, connections and their tokens, obligations (escalation, deadline disposition), roles, constraints, outcome groups, the capabilities the pack needs | trial run: which beats happened, which did not and why, and whether each expectation held |
+| Narrative · Progressions | OMEN | progressions (version, arcs, completion condition, activation triggers), beats (selection, repetition, timing, failure, invalidation, visibility), outcomes and their order, connections and their tokens, obligations (escalation, deadline disposition, priority), roles, constraints, outcome groups, the capabilities the pack needs | trial run: which beats happened, which did not and why, and whether each expectation held |
 | Actors · Goals & actions | ANIMUS | needs, goals, actions (what an actor must believe, what it expects), and actors with starting beliefs | actors run: what each actor wanted, planned and did, and why it had no plan |
 
 **Library and roster.** The left panel lists everything the current view is made of, grouped and searchable: click to select, right-click for actions, "+" to add, and drag an item onto the canvas to place it or onto a box to connect it (an event type onto a rule makes it the trigger; an action onto a goal makes the goal want what it produces). In the actors view its first group is the roster (archetypes and their actors). Shared symbols are listed in every view.
@@ -36,11 +36,12 @@ stand-in document, and `tests/authoring_edict.rs` makes and edits each definitio
 then validates, exports and runs the package on EDICT alone. Those tests need Node.js on the PATH.
 
 **Narrative forms.** The narrative view's inspectors have a control for every part of an OMEN graph that `omen::load`
-reads: a progression's version, arcs, completion condition and activation triggers (event, condition, start context,
+reads (`tests/authoring_omen_ext.rs`, `the_narrative_forms_write_every_key_omens_loader_reads`, holds each form to the
+keys OMEN's loader source reads for it): a progression's version, arcs, completion condition and activation triggers (event, condition, start context,
 instance limit, cooldown, deduplication key, priority); a role's cardinality, distinctness, availability, replacement,
 required fact and inheritance; a beat's arc, control policy, cost, exclusion keys, visibility policy, repetition (per run
 or per binding of roles), timeout, failure policy and invalidation, and each outcome's order; a connection's ends and
-token, and the status a resolving one sets; an obligation's escalation and deadline disposition; constraints (hard, or a
+token, and the status a resolving one sets; an obligation's escalation, deadline disposition and priority; constraints (hard, or a
 rank penalty) and outcome groups; every condition operator and every effect type. The project settings declare the
 capabilities the content pack requires of its world. A trial's drawer holds what each participant knows, the
 relationships between them and the expectations the run is held to (a beat happened, by a tick, with an outcome; it did
