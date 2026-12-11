@@ -141,6 +141,44 @@ fn the_form_catalogue_covers_every_field_edict_reads() {
         }
     }
 
+    // EDICT Addendum 01's forms (E3.2, E7.1, E7.2, ED-A015, E6): each holds exactly the keys EDICT's own parser of
+    // that form accepts, as EDICT names them when it refuses a key it does not hold; the identifier is the form's
+    // own control. A key EDICT adds and the form lacks fails here, and so does a form field EDICT would refuse.
+    let probe = |v: &str| json::parse(v).unwrap();
+    let procedure = kind_form(&catalog, "procedure");
+    let col = |f: &Value, key: &str| -> Value { list(f, "cols").iter().find(|c| text(c, "key") == key).unwrap_or_else(|| panic!("no column {key}")).clone() };
+    let steps = list(procedure, "fields").iter().find(|f| text(f, "key") == "steps").expect("the procedure's steps").clone();
+    let operations = col(&steps, "operations");
+    let cost = col(&operations, "cost");
+    let cols = |f: &Value| -> BTreeSet<String> { list(f, "cols").iter().map(|c| text(c, "key").to_string()).collect() };
+    let with_id = |mut k: BTreeSet<String>| {
+        k.insert("id".into());
+        k
+    };
+    use edict::general::{CollectionDefinition, InvariantDef, ProcedureDefinition, StabilizationRule};
+    for (form, refusal, have) in [
+        ("collection definition", CollectionDefinition::parse(&probe(r#"{"id": "t:c", "kind": "set", "x_probe": 1}"#)).map(|_| ()), with_id(keys(kind_form(&catalog, "collection")))),
+        ("procedure", ProcedureDefinition::parse(&probe(r#"{"id": "t:p", "steps": [], "x_probe": 1}"#)).map(|_| ()), with_id(keys(procedure))),
+        ("procedure step", ProcedureDefinition::parse(&probe(r#"{"id": "t:p", "steps": [{"id": "s", "x_probe": 1}]}"#)).map(|_| ()), cols(&steps)),
+        (
+            "operation class",
+            ProcedureDefinition::parse(&probe(r#"{"id": "t:p", "steps": [{"id": "s", "operations": [{"action": "t:a", "x_probe": 1}]}]}"#)).map(|_| ()),
+            cols(&operations),
+        ),
+        (
+            "cost",
+            ProcedureDefinition::parse(&probe(r#"{"id": "t:p", "steps": [{"id": "s", "operations": [{"action": "t:a", "cost": [{"resource": "t:r", "quantity": 1, "x_probe": 1}]}]}]}"#)).map(|_| ()),
+            cols(&cost),
+        ),
+        ("stabilization rule", StabilizationRule::parse(&probe(r#"{"id": "t:s", "x_probe": 1}"#)).map(|_| ()), with_id(keys(kind_form(&catalog, "stabilization_rule")))),
+        ("invariant", InvariantDef::parse(&probe(r#"{"id": "t:i", "x_probe": 1}"#)).map(|_| ()), with_id(keys(kind_form(&catalog, "invariant")))),
+    ] {
+        let message = refusal.expect_err("EDICT refuses a key it does not hold").message;
+        let held = message.rsplit(&format!("(a {form} holds ")).next().filter(|r| r.len() < message.len()).and_then(|r| r.strip_suffix(')')).unwrap_or_else(|| panic!("{form}: {message}"));
+        let edict_keys: BTreeSet<String> = held.split(", ").map(str::to_string).collect();
+        assert_eq!(have, edict_keys, "the {form} form against the keys EDICT's parser accepts");
+    }
+
     // The page receives exactly this catalogue.
     let dir = std::env::temp_dir().join(format!("scribe-edict-catalog-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

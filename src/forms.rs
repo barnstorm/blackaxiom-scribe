@@ -534,7 +534,7 @@ fn collection() -> Value {
 /// operation classes, selection policy, deadline or work limit, and transition rules"; `edict::ProcedureDefinition`).
 fn procedure() -> Value {
     let cost = done(with(
-        field("cost", "Costs", "rows", "Paid from the submitter's account when the operation is accepted."),
+        field("cost", "Costs", "rows", "Paid, or reserved, from the submitter's account when the operation is accepted."),
         vec![
             ("one", s("cost")),
             ("make", Value::map([("resource", s("")), ("quantity", 1.into())])),
@@ -544,7 +544,19 @@ fn procedure() -> Value {
     let operation = Value::List(vec![
         done(with(field("action", "Operation", "pick", "A world action or a command the step permits."), vec![("opts", s("operations"))])),
         cost,
-        done(with(field("on_cancel", "If it is cancelled, its cost is", "select", "Costs paid at acceptance are not refunded unless the class says so (E5.2)."), vec![("options", options(&[("keep", "kept"), ("refund", "refunded")])), ("def", s("keep"))])),
+        done(with(
+            field(
+                "cost_policy",
+                "Its cost is",
+                "select",
+                "Reserved: the account's balance is unchanged and the quantity is held, settled from the reservation when the operation completes and released when it is cancelled, expires or fails (Addendum 01 E5.2 stage 4, E7.1; spec 12.2).",
+            ),
+            vec![("options", options(&[("pay", "paid when it is accepted"), ("reserve", "reserved when it is accepted, settled when it completes")])), ("def", s("pay"))],
+        )),
+        done(with(
+            field("on_cancel", "If it is cancelled, a paid cost is", "select", "Costs paid at acceptance are not refunded unless the class says so (E5.2). A reserved cost is always released, so a class that reserves says nothing here."),
+            vec![("options", options(&[("", "not said: kept"), ("keep", "kept"), ("refund", "refunded")]))],
+        )),
         done(with(
             field("resume_condition", "Still permitted only when", "expr", "Evaluated again when the operation resolves, on the pending operation: its parameters, operation and actor."),
             vec![("cx", s("operation")), ("optional", true.into()), ("def", Value::map([("op", s("eq")), ("args", Value::List(vec![true.into(), true.into()]))]))],
@@ -576,7 +588,7 @@ fn procedure() -> Value {
                         "cols",
                         Value::List(vec![
                             done(field("id", "Step", "mono", "")),
-                            done(with(field("operations", "Permits", "rows", ""), vec![("one", s("operation")), ("make", Value::map([("action", s("")), ("cost", Value::List(vec![])), ("on_cancel", s("keep"))])), ("cols", operation)])),
+                            done(with(field("operations", "Permits", "rows", ""), vec![("one", s("operation")), ("make", Value::map([("action", s("")), ("cost", Value::List(vec![]))])), ("cols", operation)])),
                         ]),
                     ),
                 ],
@@ -586,8 +598,8 @@ fn procedure() -> Value {
 }
 
 /// A stabilization rule (Addendum 01 ED-A015: "evaluation boundary, condition, effects, priority or simultaneous
-/// group, and termination policy"; `edict::StabilizationRule`). The termination policy is the round limit: a rule
-/// that still applies after it aborts the unit, the only policy EDICT has.
+/// group, and termination policy"; `edict::StabilizationRule`). The termination policy is the round limit and what
+/// happens at it (`on_limit`): a rule that still applies after it aborts the unit, the only policy EDICT has.
 fn stabilization_rule() -> Value {
     kind(
         "stabilization_rule",
@@ -607,6 +619,10 @@ fn stabilization_rule() -> Value {
             done(with(field("condition", "When", "expr", "Read for each entity of the type."), vec![("cx", s("entity"))])),
             done(with(field("effects", "Then", "effects", "Applied together; if one is refused the unit is aborted."), vec![("cx", s("entity"))])),
             done(with(field("max_iterations", "Rounds before the unit is aborted", "int", "Empty: 8."), vec![("min", 1.into()), ("blank", true.into())])),
+            done(with(
+                field("on_limit", "At the limit", "select", "The termination policy (ED-A015). Aborting the tick or the procedure boundary is the one EDICT has: nothing unsettled is committed."),
+                vec![("options", options(&[("abort", "the unit is aborted")])), ("def", s("abort"))],
+            )),
         ],
     )
 }

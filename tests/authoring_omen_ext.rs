@@ -1501,3 +1501,100 @@ fn addendum_01_invalid_definitions_are_reported_and_save_and_reload_keep_them() 
     assert_eq!((status.as_str(), field, discard), ("completed", vec!["creature:y".to_string()], vec!["creature:x".to_string()]), "the renamed definitions run as before");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A strike submitted to the duel's open window, as the host submits it.
+fn strike(id: &str, target: &str, amount: i64) -> nexus::Intent {
+    intent(
+        id,
+        "core:submit_operation",
+        Value::map([
+            ("id", id.into()),
+            ("window", "win:1".into()),
+            ("actor", "player:a".into()),
+            ("operation", "duel:strike".into()),
+            ("account", "account:player:a".into()),
+            ("parameters", Value::map([("target", target.into()), ("amount", amount.into())])),
+        ]),
+    )
+}
+
+/// (balance, reserved, available) of player a's sparks.
+fn sparks(w: &edict::World) -> (i64, i64, i64) {
+    let a = &w.state().accounts["account:player:a"];
+    (a.balance("duel:spark"), a.reserved.get("duel:spark").copied().unwrap_or(0), a.available("duel:spark"))
+}
+
+fn completed(w: &mut edict::World, intents: &[nexus::Intent]) {
+    for rc in w.resolve_boundary(intents, None).unwrap().receipts {
+        assert_eq!(rc.status, nexus::Status::Completed, "{} {:?}: {}", rc.operation_id, rc.code, rc.message);
+    }
+}
+
+fn op_status(w: &edict::World, id: &str) -> String {
+    w.state().rec("pending_ops", id).and_then(|o| o.get("status")).and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+/// SC-01.T1, T2 for an operation class's cost policy (Addendum 01 E5.2 stage 4: "Compute modified costs and reserve
+/// or pay them according to domain policy"; E7.1: "cost and reservation disposition"; EDICT 12.2: "A settlement shall
+/// consume the associated reservation. Release unused reservations on cancellation or expiry."). The duel's strike,
+/// paid when it is accepted, is switched in the page to reserve its cost. EDICT refuses the class while it still
+/// says what becomes of a paid cost on cancellation, reported at that field and shown in the procedure's form, and
+/// the export is refused; cleared in the page, it saves and exports with `cost_policy: reserve`. On EDICT alone the
+/// strike then reserves its two sparks at acceptance (balance unchanged, two reserved, three available), a second
+/// strike cancelled releases its two, and the first settles from its reservation when it completes.
+#[test]
+fn an_operation_class_that_reserves_its_cost_is_made_in_the_page_and_run_on_edict_alone() {
+    let (dir, mut studio) = studio_with("duel-reserve", &format!("{{{DUEL}}}"));
+    drive(&mut studio, duel_steps());
+    // As authored by duel_steps: paid at acceptance.
+    let (wp, _) = exported_world(&mut studio);
+    let mut w = wp.instantiate(false).unwrap();
+    completed(&mut w, &[strike("op:1", "creature:x", 3)]);
+    assert_eq!(sparks(&w), (3, 0, 3), "a paid cost leaves the balance at acceptance");
+
+    // Switched to reserve in the page; the class still refunds a paid cost on cancellation, which EDICT refuses.
+    let op = "fm.steps.0.operations.0";
+    drive(&mut studio, vec![view(BEHAVIOUR), pick("procedure", "duel:priority"), set(&format!("{op}.cost_policy"), "reserve")]);
+    reported(&mut studio, &[("procedures/duel:priority/steps/0/operations/0/on_cancel", "error", "runtime", "duel:strike reserves its cost, which is released when it is cancelled or expires (spec 12.2): on_cancel applies to a paid cost")]);
+    drive(&mut studio, vec![view(BEHAVIOUR), pick("procedure", "duel:priority"), see("on_cancel applies to a paid cost")]);
+    // An unknown policy is refused at its own field.
+    let mut doc = studio.project.doc.clone();
+    let bad = json::parse(&json::encode(&doc).replace(r#""cost_policy":"reserve""#, r#""cost_policy":"borrow""#)).unwrap();
+    assert_ne!(bad, doc, "the saved procedure names its policy");
+    studio.handle("POST", "/api/doc", &json::encode(&Value::map([("doc", bad)])));
+    reported(&mut studio, &[("procedures/duel:priority/steps/0/operations/0/cost_policy", "error", "runtime", "cost_policy is pay or reserve, not \"borrow\"")]);
+    studio.handle("POST", "/api/doc", &json::encode(&Value::map([("doc", doc.clone())])));
+
+    // Cleared in the page: saved, exported, and read by EDICT as a reserved cost.
+    drive(&mut studio, vec![view(BEHAVIOUR), pick("procedure", "duel:priority"), set(&format!("{op}.on_cancel"), "")]);
+    let saved = Project::load(&dir).unwrap().doc;
+    doc = saved.clone();
+    let procedure = list(&doc, "procedures").iter().find(|p| text(p, "id") == "duel:priority").unwrap().clone();
+    assert_eq!(procedure.get("steps"), Some(&v(r#"[{"id": "main", "operations": [{"action": "duel:strike", "cost_policy": "reserve", "cost": [{"resource": "duel:spark", "quantity": 2}]}]}]"#)));
+    let (wp, raw) = exported_world(&mut studio);
+    let exported = list(raw.get("content").unwrap(), "procedures")[0].clone();
+    assert_eq!(exported.get("steps"), procedure.get("steps"), "the package holds the class as the page made it");
+    let class = &wp.content.procedures.iter().find(|p| p.id == "duel:priority").unwrap().steps[0].operations[0];
+    assert_eq!((class.cost_policy, class.on_cancel), (edict::general::CostPolicy::Reserve, edict::general::Disposition::Keep));
+
+    // On EDICT alone: reserved at acceptance, released on cancellation, settled on completion.
+    let mut w = wp.instantiate(false).unwrap();
+    assert_eq!(sparks(&w), (5, 0, 5));
+    completed(&mut w, &[strike("op:1", "creature:x", 3)]);
+    assert_eq!(sparks(&w), (5, 2, 3), "balance unchanged, two reserved, three available");
+    assert_eq!((op_status(&w, "op:1").as_str(), w.state().rec("pending_ops", "op:1").and_then(|o| o.get("cost_policy")).cloned()), ("waiting", Some("reserve".into())));
+    completed(&mut w, &[strike("op:2", "creature:y", 1)]);
+    assert_eq!(sparks(&w), (5, 4, 1), "a second strike reserves two more");
+    let refused = w.resolve_boundary(&[strike("op:3", "creature:y", 1)], None).unwrap();
+    assert_eq!(refused.receipts[0].code, Some(nexus::ErrorCode::InsufficientResource), "a third would exceed what is available: {}", refused.receipts[0].message);
+    assert_eq!(sparks(&w), (5, 4, 1), "the refused strike reserved nothing");
+    completed(&mut w, &[intent("c:2", "core:cancel_operation", Value::map([("operation", "op:2".into())]))]);
+    assert_eq!((op_status(&w, "op:2").as_str(), sparks(&w)), ("cancelled", (5, 2, 3)), "the cancelled strike's reservation is released");
+    let pass = |n: &str, actor: &str| intent(n, "core:pass_window", Value::map([("window", "win:1".into()), ("actor", actor.into())]));
+    completed(&mut w, &[pass("p1", "player:a"), pass("p2", "player:b")]);
+    assert_eq!(op_status(&w, "op:1"), "completed");
+    assert_eq!(sparks(&w), (3, 0, 3), "the completed strike is settled from its reservation");
+    assert_eq!((items(&w, "field:1"), items(&w, "discard:1")), (vec!["creature:y".to_string()], vec!["creature:x".to_string()]), "the strike resolved and the fallen creature was moved");
+    assert_eq!(w.state().entities["creature:y"].attrs["endurance"], Value::Int(5), "the cancelled strike did nothing");
+    let _ = std::fs::remove_dir_all(&dir);
+}

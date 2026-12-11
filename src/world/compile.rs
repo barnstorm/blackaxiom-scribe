@@ -564,7 +564,7 @@ fn general_state(doc: &Value, p: &mut WorldPackage, ix: &Index, d: &mut Diags) {
     for x in list(doc, "procedures") {
         let path = format!("procedures/{}", text(x, "id"));
         if let Err(e) = p.content.add_procedure(&without(x, &["label", "note"])) {
-            d.runtime(&path, e.message);
+            d.runtime(&operation_field(x, &path, &e.message), e.message);
             continue;
         }
         // A resume condition is evaluated against the pending operation: its parameters, its id and its actor.
@@ -613,6 +613,24 @@ fn general_state(doc: &Value, p: &mut WorldPackage, ix: &Index, d: &mut Diags) {
         let path = if list(doc, "procedures").iter().any(|x| text(x, "id") == id) { format!("procedures/{id}") } else { "procedures".to_string() };
         d.runtime(&path, e.message);
     }
+}
+
+/// Where in a procedure EDICT's parser refused it (UX-009: "at the relevant definition and field"): the field of the
+/// operation class whose fields its message names (`on_cancel` on a cost the class reserves, a `cost_policy` that is
+/// neither pay nor reserve, a cost quantity), in the class its message names when it names one; else the procedure.
+fn operation_field(x: &Value, path: &str, message: &str) -> String {
+    let ops: Vec<(usize, usize, &Value)> = list(x, "steps").iter().enumerate().flat_map(|(si, st)| list(st, "operations").iter().enumerate().map(move |(oi, op)| (si, oi, op))).collect();
+    let named: Vec<&(usize, usize, &Value)> = ops.iter().filter(|(_, _, op)| !text(op, "action").is_empty() && message.contains(&format!("{} ", text(op, "action")))).collect();
+    let candidates: Vec<&(usize, usize, &Value)> = if named.is_empty() { ops.iter().collect() } else { named };
+    for (si, oi, op) in candidates {
+        // `cost` last: `cost_policy` contains it.
+        for f in ["cost_policy", "on_cancel", "resume_condition", "cost"] {
+            if message.contains(f) && op.get(f).is_some() {
+                return format!("{path}/steps/{si}/operations/{oi}/{f}");
+            }
+        }
+    }
+    path.to_string()
 }
 
 /// Where an invariant the initial state breaks was declared: a resource's conservation (EDICT 12.2: "conservation

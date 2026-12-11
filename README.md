@@ -49,10 +49,12 @@ in the studio and makes `scribe run` exit non-zero. What OMEN's loader refuses i
 condition or effect, it refuses; what OMEN would read differently without a word (an unknown control policy, a closing
 status that is not terminal, a repeat of 0, an outcome group no count satisfies, a condition, an escalation or a
 constraint naming a beat the progression lacks) is reported by the editor at the field. The world view's forms do the
-same for EDICT Addendum 01: collection definitions, procedures (steps, permitted operations, their costs and what a
-cancellation does to them), stabilization rules and content invariants are made in its forms, checked by EDICT's own
-parser of each section and by `edict::general::validate`, and exported in the world package, which EDICT loads and
-runs alone; the instances of them (collection instances, active rule instances, procedure windows) are society
+same for EDICT Addendum 01: collection definitions, procedures (steps, permitted operations, their costs, whether a
+cost is paid or reserved at acceptance, and what a cancellation does to a paid one), stabilization rules (with their
+round limit and what happens at it) and content invariants are made in its forms, checked by EDICT's own parser of
+each section (a refusal of an operation class is reported at the field it names) and by `edict::general::validate`,
+and exported in the world package, which EDICT loads and runs alone. Each of these forms holds exactly the keys
+EDICT's parser accepts (`tests/authoring_edict.rs`, `the_form_catalogue_covers_every_field_edict_reads`); the instances of them (collection instances, active rule instances, procedure windows) are society
 entries. Tests: `tests/authoring_omen_ext.rs`, through the page and then on OMEN or EDICT alone.
 
 **Actor forms from the same catalogue.** The actors view's forms for sensor rules, inference rules, activities,
