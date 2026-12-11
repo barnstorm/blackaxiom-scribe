@@ -427,7 +427,31 @@ fn shared_kinds() -> Vec<Value> {
             Value::map([("label", s("New time type")), ("ticks", 1.into())]),
             vec![done(with(field("ticks", "Ticks", "int", "How many ticks it spans."), vec![("min", 1.into()), ("blank", true.into())])), done(with(field("unit", "Unit", "pick", "Empty: none."), vec![("opts", s("units"))]))],
         ),
-        label_only("authority_scope", "authority_scopes", "Authority scope", "Authority scopes", "Where a grant of authority applies. A grant of authority and an action's authority name it.", "scope"),
+        // A scope is a name for where authority applies; one that names a holder assigns execution authority over its
+        // operations, for its actors or for any, to that holder: a progression, by its id, whose requests for those
+        // operations naming those actors then go straight to the world (NEXUS 14; `Composition::declare_operations`
+        // reads exactly these four keys). The progression's own form edits the same entries (`crate::authority`).
+        kind(
+            "authority_scope",
+            "authority_scopes",
+            "structure",
+            "Authority scope",
+            "Authority scopes",
+            "Where a grant of authority applies. A grant of authority and an action's authority name it; one that names a holder assigns execution authority to it.",
+            "scope",
+            "wire",
+            true,
+            Value::map([("label", s("New authority scope"))]),
+            vec![
+                done(with(
+                    field("authority", "Assigns", "select", "Execution: its holder carries out these operations itself for these actors, whatever they decide (NEXUS 14). Empty: it assigns nothing, and is only a name."),
+                    vec![("options", options(&[("", "nothing: a name only"), ("execution", "execution authority")]))],
+                )),
+                done(with(field("holder", "Held by", "pick", "A progression, by its identifier: its requests for these operations naming these actors go straight to the world instead of to the actor's decision authority."), vec![("opts", s("graphs")), ("blank", true.into())])),
+                done(with(field("operations", "Operations", "list", "Comma-separated world actions (action symbols) it assigns."), vec![("blank", true.into())])),
+                done(with(field("actors", "For actors", "list", "Comma-separated actors, by actor or by world entity. Empty: any actor a request names."), vec![("blank", true.into())])),
+            ],
+        ),
         label_only("observer_policy", "observer_policies", "Observer policy", "Observer policies", "Who may read something: a fact definition, a fact or an event names it.", "policy"),
         kind(
             "transition",

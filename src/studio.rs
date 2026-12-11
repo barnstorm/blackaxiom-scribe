@@ -46,6 +46,9 @@ impl StudioState {
             ("doc", self.project.doc.clone()),
             ("layout", self.project.layout.clone()),
             ("diagnostics", Value::List(self.built.diagnostics().iter().map(|d| d.to_value()).collect())),
+            // Each request of the progressions that names an actor, read against the execution authority NEXUS would
+            // hold (`crate::authority`), for the progression form's Execution authority section.
+            ("execution_requests", self.built.authority.requests.clone()),
             ("package_hash", world.and_then(|w| w.package.as_ref()).map_or(Value::Null, |p| p.package_hash().into())),
             ("narrative_hash", narrative.and_then(|n| n.package.as_ref()).map_or(Value::Null, |p| p.package_hash.as_str().into())),
             ("actors_hash", actors.and_then(|a| a.package.as_ref()).map_or(Value::Null, |p| p.package_hash().into())),

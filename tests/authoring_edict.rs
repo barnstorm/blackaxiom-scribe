@@ -128,7 +128,7 @@ fn the_form_catalogue_covers_every_field_edict_reads() {
         ("capability", "capabilities", &[][..]),
         ("result_type", "result_types", &["fields"][..]),
         ("time_type", "time_types", &["unit"][..]),
-        ("authority_scope", "authority_scopes", &[][..]),
+        ("authority_scope", "authority_scopes", &["operations"][..]),
         ("observer_policy", "observer_policies", &[][..]),
         ("transition", "transitions", &["of"][..]),
         ("host_action", "host_actions", &["parameters", "actor", "result", "authority", "capabilities"][..]),

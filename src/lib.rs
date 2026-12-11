@@ -6,6 +6,8 @@
 //! - `symbols`: the definitions both views share, and where each is used.
 //! - `forms`: the catalogue the studio page renders the world view's forms from (EDICT's own schemas as data).
 //! - `imports`: the packages a project imports, the lock that pins them and the project's own manifest.
+//! - `authority`: the execution authority a progression holds over what it asks of the world for an actor (NEXUS 14),
+//!   judged by NEXUS's own `declare_operations`, and the requests nothing will carry out.
 //! - `workspace`, `studio`: the project document and the local web studio over it.
 //!
 //! A project turns on the modules it uses. Each engine runtime is the semantic authority for its content,
@@ -13,6 +15,7 @@
 
 pub mod actors;
 pub mod analysis;
+pub mod authority;
 pub mod compiler;
 pub mod bundle;
 pub mod calibration;
@@ -62,6 +65,9 @@ pub struct Build {
     /// The document the modules were compiled from: the project's own with its imported definitions in place
     /// (`imports::Resolution::compose`). The project's own document when it imports nothing.
     pub composed: Value,
+    /// The execution authority the vocabulary assigns, as NEXUS judges it, and the progressions' requests that name an
+    /// actor read against it (NEXUS 14; `authority`).
+    pub authority: authority::Check,
 }
 
 impl Build {
@@ -72,6 +78,7 @@ impl Build {
         out.extend(self.joins.iter().cloned());
         out.extend(self.vocabulary.iter().cloned());
         out.extend(self.imports.diagnostics.iter().cloned());
+        out.extend(self.authority.diagnostics.iter().cloned());
         out
     }
 
@@ -134,6 +141,11 @@ pub fn build_in(dir: Option<&Path>, local: &Value) -> Build {
         }
     }
 
+    // What the vocabulary assigns, judged by NEXUS as the host's session will, and each request of the progressions
+    // that names an actor read against it: one that nothing will carry out is reported at its beat.
+    let registered = world.as_ref().map_or(&[][..], |w| &w.schemas[..]);
+    let authority = authority::check(doc, &full_vocab, registered);
+
     Build {
         world,
         narrative,
@@ -144,6 +156,7 @@ pub fn build_in(dir: Option<&Path>, local: &Value) -> Build {
         symbols: symbols::symbol_file(doc),
         imports,
         composed,
+        authority,
     }
 }
 

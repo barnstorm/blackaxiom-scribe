@@ -1136,7 +1136,9 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
                         s.edict_world().and_then(|w| w.command_status(&op).ok()).map_or(false, |rec| rec.status == nexus::Status::Completed)
                     }
                 };
-                Value::map([("request", r.get("request_id").cloned().unwrap_or(Value::Null)), ("completed", completed.into())])
+                // How the composition routed it, where it says (NEXUS 14): a request put to an actor's decision
+                // authority and refused is `refused:<reason>`, so a run says why nothing reached the world.
+                Value::map([("request", r.get("request_id").cloned().unwrap_or(Value::Null)), ("completed", completed.into()), ("outcome", r.get("outcome").cloned().unwrap_or(Value::Null))])
             })
             .collect();
         let (projections, news) = match s.edict_world() {

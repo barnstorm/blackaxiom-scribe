@@ -1786,7 +1786,8 @@ function narrativePalette() {
   const newGraph = () => { const id = uniqueId("graphs", ns + ":progression"); UI.graph = id; UI.sel = { kind: "graph", id };
     mutate((doc) => { (doc.graphs = doc.graphs || []).push({ id, label: "New progression", version: 1, arcs: ["main"], roles: [], nodes: [], edges: [], obligations: [] }); }); };
   if (!g) return [h("h4", {}, "Narrative"), add("event", "Progression", newGraph, "A graph of beats: what may happen, when, and what follows"),
-    h("p", {}, "A progression is a set of beats with conditions. It reacts to what the world does and can ask the world to act.")];
+    h("p", {}, "A progression is a set of beats with conditions. It reacts to what the world does and can ask the world to act."),
+    h("p", { class: "muted" }, EXECUTION_HELP)];
   const beat = (kind, color) => add(color, (NODE_KINDS.find((k) => k[0] === kind) || [])[1], () => {
     const id = uniq(g.nodes, ns + ":beat");
     UI.sel = { kind: "beat", id };
@@ -1796,6 +1797,7 @@ function narrativePalette() {
   return [h("h4", {}, "Add to progression"), beat("narrative", "rule"), beat("observe", "event"), beat("world_action", "resource"), beat("host_task", "inject"), beat("disclose", "type"),
     add("inject", "Obligation", addObligation, "Something that must be closed once a beat has opened it"),
     h("p", {}, "Drag from an outcome's dot to another beat to say what follows."),
+    h("p", { class: "muted" }, "A request that names an actor is that actor's to decide unless the progression holds the execution authority over it: see the progression's Execution authority."),
     h("h4", {}, "Progressions"), add("event", "New progression", newGraph, "Another graph in this project")];
 }
 function removeNarrative(s) {
@@ -1930,7 +1932,48 @@ function inspGraph(s) {
     constraints, h("button", { "data-fk": "g.addConstraint", onclick: () => editGraph((x) => { (x.constraints = x.constraints || []).push({ id: uniq(x.constraints, ns + ":constraint"), target_node: ((x.nodes || [])[0] || {}).id || "", condition: { op: "lit", value: "true" }, hard: true, soft_penalty: 0, reason_code: "CONSTRAINT_BLOCKED" }); }) }, "+ Constraint"),
     h("h4", {}, "Outcome groups"), h("p", { class: "muted" }, "How many of these outcomes must have happened before the progression can be done."),
     groups, h("button", { "data-fk": "g.addGroup", onclick: () => editGraph((x) => { (x.outcome_groups = x.outcome_groups || []).push({ id: uniq(x.outcome_groups, ns + ":group"), min_count: 1, max_count: 1, members: [] }); }) }, "+ Outcome group"),
+    h("h4", {}, "Execution authority"),
+    h("p", { class: "muted" }, EXECUTION_HELP),
+    executionAuthority(g),
     h("div", {}, removeButton("Remove progression"))];
+}
+// What a progression carries out itself (NEXUS 14), and the migration for content written before requests named
+// their actor (omen dd0c9d9), which sent such a request to the world.
+const EXECUTION_HELP = "A request that asks the world to act in an actor's name is that actor's to decide: it goes to the actor's decision authority, and reaches the world only if accepted. "
+  + "What must happen whatever the actor decides is assigned here: this progression then carries those operations out itself for those actors, and its requests for them go straight to the world. "
+  + "Migration: content written before requests named their actor sent them to the world, and now each is refused (NO_DECISION_HANDLER) unless it is assigned here or the game's host gives the agency a decision point that decides it.";
+// The assignments a progression holds (each an authority scope with authority execution and this progression as its
+// holder: one shape, the one NEXUS reads, also edited in the authority scope's own form), and each of its requests
+// that names an actor, as SCRIBE read it against NEXUS's authority map (S.execution_requests), with a one-click
+// assignment for one that is not covered.
+function executionAuthority(g) {
+  const scopes = D("authority_scopes").filter((x) => x && typeof x === "object" && x.holder === g.id);
+  const editScope = (id, fn) => edit("authority_scopes", id, fn);
+  const putList = (key) => (t) => (y) => { const l = listOf(t); if (l.length) y[key] = l; else delete y[key]; };
+  const add = (operations, actors) => mutate((doc) => {
+    const base = namespace() + ":" + (g.id.split(":").pop() || "progression") + "_executes";
+    let id = base, i = 1; while ((doc.authority_scopes || []).some((x) => (typeof x === "string" ? x : x.id) === id)) id = base + "_" + (++i);
+    const scope = { id, label: (g.label || g.id) + " carries out " + (operations.join(", ") || "…"), authority: "execution", holder: g.id, operations };
+    if (actors.length) scope.actors = actors;
+    (doc.authority_scopes = doc.authority_scopes || []).push(scope);
+  });
+  const reqs = (S.execution_requests || []).filter((r) => r.graph === g.id);
+  const lines = reqs.map((r, i) => h("div", { class: "listrow" },
+    h("span", { style: "flex:1" }, r.node + " asks for " + r.action + " naming " + (r.actor || "whoever fills role " + r.role)
+      + (r.assigned ? ": carried out by this progression" : ": the actor's to decide" + (r.holder ? " (assigned to " + r.holder + ")" : ", and nothing here decides it"))),
+    r.assigned ? null : h("button", { "data-fk": "g.exec.assign." + i, title: "Assign this progression execution authority over " + r.action + " for " + (r.actor || "any actor"), onclick: () => add([r.action], r.actor ? [r.actor] : []) }, "Assign")));
+  const rows = scopes.map((sc, i) => {
+    const fk = "g.exec." + i;
+    return h("div", { class: "sect" },
+      h("div", {}, h("span", { class: "lnk mono", onclick: () => select({ kind: "authority_scope", id: sc.id }) }, sc.id),
+        h("span", { class: "muted" }, ": " + (sc.authority === "execution" ? "" : "assigns nothing until it assigns execution authority; ") + (sc.operations || []).join(", ") + " for " + ((sc.actors || []).join(", ") || "any actor"))),
+      h("div", { class: "two" },
+        field("Operations", textIn(fk + ".operations", listText(sc.operations), (t) => editScope(sc.id, putList("operations")(t)), { class: "mono" }), "Comma-separated world actions."),
+        field("For actors", textIn(fk + ".actors", listText(sc.actors), (t) => editScope(sc.id, putList("actors")(t)), { class: "mono" }), "Comma-separated, by actor or world entity. Empty: any actor.")),
+      h("button", { class: "ghost", "data-fk": fk + ".remove", onclick: () => mutate((doc) => { doc.authority_scopes = (doc.authority_scopes || []).filter((x) => (typeof x === "string" ? x : x.id) !== sc.id); }) }, "remove assignment"),
+      diagList("authority_scopes/" + sc.id));
+  });
+  return [lines, rows, h("button", { "data-fk": "g.exec.add", onclick: () => add([(reqs[0] || {}).action || ((D("world_actions")[0] || {}).id || "")].filter(Boolean), []) }, "+ Assignment")];
 }
 function addObligation() {
   const g = G(), id = uniq(g.obligations, namespace() + ":obligation");
@@ -2966,7 +3009,9 @@ function lifeControl(fk, f, v, set, def) {
     case "bool": return h("label", { style: "display:block;font-weight:400" }, h("input", { "data-fk": fk, type: "checkbox", checked: v === undefined ? !!f.def : !!v, onchange: (e) => set(e.target.checked) }), " " + (f.text || ""));
     case "select": return selectIn(fk, v === undefined ? "" : v, opts, (x) => set(x));
     case "pick": return [textIn(fk, v, (x) => set(x), { class: "mono", list: fk + ".opts" }), h("datalist", { id: fk + ".opts" }, opts.map((o) => h("option", { value: o[0] }, o[1])))];
-    case "list": return textIn(fk, (v || []).join(", "), (x) => set(x.split(",").map((y) => y.trim()).filter(Boolean)), { class: "mono" });
+    // A list marked blank is left unsaid when empty, where an empty list would say something else (NEXUS refuses an
+    // assignment's empty `actors`; left out, it is any actor).
+    case "list": return textIn(fk, (v || []).join(", "), (x) => { const l = x.split(",").map((y) => y.trim()).filter(Boolean); set(l.length || !f.blank ? l : undefined); }, { class: "mono" });
     case "ints": return textIn(fk, (v || []).join(", "), (x) => set(x.split(",").map((y) => parseInt(y.trim(), 10)).filter((n) => Number.isFinite(n))), { class: "mono" });
     case "value": return textIn(fk, v === undefined ? "" : typeof v === "string" ? v : JSON.stringify(v), (x) => set(x === "" ? undefined : parseValue(x)), { class: "mono" });
     case "json": return jsonIn(fk, v === undefined ? f.def : v, (x) => set(x === null ? undefined : x));

@@ -7,7 +7,7 @@ onto it, shaped by what that engine is for. Anything defined in one view is avai
 |---|---|---|---|
 | World · Structure | EDICT | entity types, resources, event types, relationships, instances, the society (places, individuals, institutions, offices, facts, beliefs, goals, commitments, grants, channels, tasks, collection instances, active rule instances, procedure windows, setup commands), collection definitions, the shared kinds (attributes, units, predicates, capabilities, result types, time types, authority scopes, observer policies, transitions, host actions) | compiled to a real initial state on every edit |
 | World · Behaviour | EDICT | rules (when / if / then), world actions, projections, end conditions, procedures, stabilization rules, invariants, test steps, checks | scenario run: accepted or refused, what changed, which rule caused it |
-| Narrative · Progressions | OMEN | progressions (version, arcs, completion condition, activation triggers), beats (selection, repetition, timing, failure, invalidation, visibility), outcomes and their order, connections and their tokens, obligations (escalation, deadline disposition, priority), roles, constraints, outcome groups, the capabilities the pack needs | trial run: which beats happened, which did not and why, and whether each expectation held |
+| Narrative · Progressions | OMEN | progressions (version, arcs, completion condition, activation triggers), beats (selection, repetition, timing, failure, invalidation, visibility), outcomes and their order, connections and their tokens, obligations (escalation, deadline disposition, priority), roles, constraints, outcome groups, the execution authority a progression holds over what it asks of the world for an actor, the capabilities the pack needs | trial run: which beats happened, which did not and why, and whether each expectation held |
 | Actors · Goals & actions | ANIMUS | needs, goals, actions (what an actor must believe, what it expects), and actors with starting beliefs | actors run: what each actor wanted, planned and did, and why it had no plan |
 
 **Library and roster.** The left panel lists everything the current view is made of, grouped and searchable: click to select, right-click for actions, "+" to add, and drag an item onto the canvas to place it or onto a box to connect it (an event type onto a rule makes it the trigger; an action onto a goal makes the goal want what it produces). In the actors view its first group is the roster (archetypes and their actors). Shared symbols are listed in every view.
@@ -57,6 +57,39 @@ each section (a refusal of an operation class is reported at the field it names)
 and exported in the world package, which EDICT loads and runs alone. Each of these forms holds exactly the keys
 EDICT's parser accepts (`tests/authoring_edict.rs`, `the_form_catalogue_covers_every_field_edict_reads`); the instances of them (collection instances, active rule instances, procedure windows) are society
 entries. Tests: `tests/authoring_omen_ext.rs`, through the page and then on OMEN or EDICT alone.
+
+**Execution authority: what a progression carries out itself (NEXUS 14).** A beat's request that asks the world to act
+in an actor's name (`request_world_action` with `parameters.actor_id`, or with `actor`, a role) is the narrative
+asking, not deciding: the composition puts it to the actor's decision authority, and the world sees it only if that
+authority accepts. A progression that must have it happen whatever the actor decides holds the execution authority over
+that operation for that actor. It is made in the progression's form, under **Execution authority**, which lists each of
+the progression's requests that names an actor, whether it is covered, and an **Assign** button for one that is not; the
+assignment is also the authority scope's own form (operations, actors, holder, "Assigns: execution authority"). Both
+write one shape, NEXUS's: an `authority_scopes` entry `{"authority": "execution", "holder": <progression id>,
+"operations": [<action>...], "actors": [<actor>...]}`, `actors` left out for any actor (a request whose actor is a role
+needs that), an actor named by its agent id or its world entity. It is exported in the symbol file as it stands, and the
+host's `Session::open` gives it to NEXUS's `Composition::declare_operations`, so `scribe run`, the bundle and a game's
+host all honour it; a GDScript host reads the same entry. `scribe validate` (and the studio) ask NEXUS itself: every
+assigning scope is declared through `declare_operations`, so what NEXUS would refuse at session open is an error at the
+scope in NEXUS's code (`INVALID_SCHEMA`, `UNKNOWN_REFERENCE`, `DUPLICATE_CONFLICT` for a second holder), and the export
+is refused with it. Two warnings at the beat: `NO_EXECUTION_AUTHORITY`, a request that names an actor, is not covered
+and that nothing in the project decides (only a decision point the host gives the agency takes up a narrative request,
+and a `scribe run` has none), naming the request, the actor and the two ways to resolve it; and `UNREGISTERED_ACTION`, a
+request for an action the world does not register among the action schemas it declares (asked of EDICT's own
+descriptor), which the composition refuses `UNKNOWN_REFERENCE` before anyone is asked. A living run's report gives each
+request's routing outcome (`narrative_results[].outcome`, for example `refused:NO_DECISION_HANDLER`). Tests:
+`tests/execution_authority.rs`.
+
+**Migration (GEN-06): content written before requests named their actor.** Before omen `dd0c9d9` (2026-12-06) a
+request's `actor_id` stayed inside its parameters, and the composition sent the request to the world as an opportunity.
+Now it is put to the named actor's decision authority, and with nothing to decide it the request is refused
+`NO_DECISION_HANDLER` and its beat ends without the world acting (the Corvasse weekly gallows). For each request
+`scribe validate` reports as `NO_EXECUTION_AUTHORITY`, choose: if it must happen whatever the actor decides, assign its
+progression the execution authority (the **Assign** button, or an authority scope as above); if it is the actor's to
+decide, the game's host gives the agency a decision point that accepts or declines it. Separately, since nexus
+`45a6377` (2026-12-09) a request is taken only under an action schema the world registers, and EDICT registers its own
+commands and `core:emit`, not a world action a project defines: a request for one is reported `UNREGISTERED_ACTION`
+and does not reach EDICT until EDICT registers its world actions (an EDICT change, not content's).
 
 **Actor forms from the same catalogue.** The actors view's forms for sensor rules, inference rules, activities,
 routines and decision profiles (with their goal and plan stages), the fields the goal, action, actor and archetype

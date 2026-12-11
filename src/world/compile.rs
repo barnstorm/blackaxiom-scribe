@@ -59,7 +59,10 @@ pub struct Compiled {
     pub package: Option<WorldPackage>,
     /// Rule identifiers in the order the runtime evaluates them.
     pub rule_order: Vec<String>,
-
+    /// The action schemas the world registers (NEXUS 6: "A service descriptor shall declare its ... schemas"), as the
+    /// world that reached the initial state describes itself: the composition takes a narrative request only under
+    /// one of them (NEXUS 12.3). Empty when no world was reached.
+    pub schemas: Vec<String>,
 }
 
 impl Compiled {
@@ -509,6 +512,7 @@ pub fn compile(doc: &Value) -> Compiled {
 
     let rule_order = package.as_ref().map(|p| p.content.rules.iter().map(|r| r.id.clone()).collect()).unwrap_or_default();
     let mut out_package = None;
+    let mut schemas = Vec::new();
     if let Some(mut p) = package {
         let mut paths: BTreeMap<String, String> = setup.iter().map(|(i, path)| (i.operation_id.clone(), path.clone())).collect();
         paths.extend(record_paths);
@@ -518,7 +522,10 @@ pub fn compile(doc: &Value) -> Compiled {
             // The initial state is only valid if a real world reaches it.
             match p.instantiate(false) {
                 Ok(w) => match w.check_invariants() {
-                    Ok(()) => out_package = Some(p),
+                    Ok(()) => {
+                        schemas = nexus::Provider::describe(&w).schemas;
+                        out_package = Some(p)
+                    }
                     Err(e) => d.runtime(&invariant_path(&e.message, &resources), format!("initial state violates an engine invariant: {}", e.message)),
                 },
                 Err(e) => {
@@ -531,7 +538,7 @@ pub fn compile(doc: &Value) -> Compiled {
             }
         }
     }
-    Compiled { diagnostics: d.0, package: out_package, rule_order }
+    Compiled { diagnostics: d.0, package: out_package, rule_order, schemas }
 }
 
 /// EDICT Addendum 01's declarative sections, each under the project section of its own name: collection
