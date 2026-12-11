@@ -68,8 +68,9 @@ assignment is also the authority scope's own form (operations, actors, holder, "
 write one shape, NEXUS's: an `authority_scopes` entry `{"authority": "execution", "holder": <progression id>,
 "operations": [<action>...], "actors": [<actor>...]}`, `actors` left out for any actor (a request whose actor is a role
 needs that), an actor named by its agent id or its world entity. It is exported in the symbol file as it stands, and the
-host's `Session::open` gives it to NEXUS's `Composition::declare_operations`, so `scribe run`, the bundle and a game's
-host all honour it; a GDScript host reads the same entry. `scribe validate` (and the studio) ask NEXUS itself: every
+host library's `Session::open` gives that file to NEXUS's `Composition::declare_operations`, so `scribe run` honours it
+(tested). The bundle carries the same symbol file; another host honours the assignment when it gives the vocabulary to
+`declare_operations` in the same way, and a GDScript host reads the same entry as data. `scribe validate` (and the studio) ask NEXUS itself: every
 assigning scope is declared through `declare_operations`, so what NEXUS would refuse at session open is an error at the
 scope in NEXUS's code (`INVALID_SCHEMA`, `UNKNOWN_REFERENCE`, `DUPLICATE_CONFLICT` for a second holder), and the export
 is refused with it. Two warnings at the beat: `NO_EXECUTION_AUTHORITY`, a request that names an actor, is not covered
