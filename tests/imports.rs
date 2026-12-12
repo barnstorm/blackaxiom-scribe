@@ -747,3 +747,102 @@ fn the_imports_are_made_and_edited_in_the_page_and_their_findings_listed_there()
     assert!(list(&state, "diagnostics").iter().any(|d| text(d, "severity") == "error"));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// SC-05.T2 ("Missing dependencies, incompatible versions and conflicting definitions produce diagnostics without
+/// silent replacement"; guidance AA-027: "Pin compatible imported definitions by version and integrity hash
+/// according to the package contract. Display changes before applying dependency upgrades"; GEN-05, GEN-06
+/// README.md:148). Clearing `imports` to `[]` on a locked project without running `scribe lock` must report
+/// `LOCK_MISMATCH` for every removed locked package and refuse `scribe validate` and `scribe export` until
+/// `scribe lock` / `POST /api/lock` explicitly accepts the removal.
+#[test]
+fn clearing_all_imports_of_a_locked_project_reports_lock_mismatch_until_relocked() {
+    use scribe::studio::StudioState;
+    use scribe::workspace::Project;
+
+    // ---- Single-import standalone-capable project: clearing imports leaves zero other errors, isolating LOCK_MISMATCH.
+    let root = temp_dir("clear-lock");
+    let base_dir = root.join("base_src");
+    let base_doc = base("1.0.0");
+    write_project(&base_dir, &base_doc);
+    scribe::export(&base_dir, &base_doc).unwrap();
+
+    let dir = root.join("app");
+    copy_dir(&base_dir.join("dist"), &dir.join("packages/base"));
+    let doc = symbols_only(
+        "local:app",
+        "0.1.0",
+        "app",
+        &format!(r#"{IMPORT_BASE} "units": [{{"id": "box", "label": "Box"}}]"#),
+    );
+    write_project(&dir, &doc);
+    scribe::export(&dir, &doc).unwrap();
+    assert!(dir.join(LOCK_FILE).exists(), "export wrote project cng.lock");
+    assert_eq!(list(&read(&dir.join(LOCK_FILE)), "packages").len(), 1);
+
+    // Clear imports to [] without running `scribe lock`.
+    std::fs::remove_dir_all(dir.join("dist")).unwrap();
+    let mut cleared = doc.clone();
+    set(&mut cleared, &["imports"], Value::List(vec![]));
+    write_project(&dir, &cleared);
+
+    // Library build reports LOCK_MISMATCH and export refuses without writing dist/.
+    let b = scribe::build_in(Some(&dir), &cleared);
+    assert_eq!(b.errors(), 1, "clearing imports on a locked project must report LOCK_MISMATCH: {:?}", b.diagnostics());
+    assert_eq!(b.imports.findings.len(), 1, "{:?}", b.imports.findings);
+    let f = &b.imports.findings[0];
+    assert_eq!(
+        (text(f, "code"), text(f, "package"), text(f, "locked_version"), text(f, "found_version"), text(f, "found_hash")),
+        ("LOCK_MISMATCH", "shared:base", "1.0.0", "", ""),
+        "{f:?}"
+    );
+    assert!(scribe::export(&dir, &cleared).is_err(), "export must be refused while cng.lock pins removed import");
+    assert!(!dir.join("dist").exists(), "no dist/ written on refused export");
+
+    // CLI validate exits 1 and CLI export exits 2 without writing dist/.
+    let at = dir.to_str().unwrap();
+    let (code, out, err) = scribe_cli(&["validate", at]);
+    assert_eq!(code, Some(1), "scribe validate must fail on empty imports vs lock: out={out} err={err}");
+    assert!(out.contains("error [imports] imports/shared:base:") && out.contains("locked at version 1.0.0"), "{out}");
+    let (code, out, err) = scribe_cli(&["export", at]);
+    assert_eq!(code, Some(2), "scribe export must refuse on empty imports vs lock: out={out} err={err}");
+    assert!(!dir.join("dist").exists());
+
+    // Studio surfaces LOCK_MISMATCH in state and page UI, and refuses POST /api/export.
+    let mut studio = StudioState::new(Project::load(&dir).unwrap());
+    let (_, state) = studio.handle("GET", "/api/state", "");
+    assert_eq!(list(state.get("imports").unwrap(), "findings").iter().map(|x| text(x, "code")).collect::<Vec<_>>(), ["LOCK_MISMATCH"]);
+    drive(&mut studio, "clear-lock-ui", vec![step(&[("do", "package")]), step(&[("do", "see"), ("text", "LOCK_MISMATCH")])]);
+    assert_eq!(studio.handle("POST", "/api/export", "").0, 400);
+
+    // Explicit `scribe lock` accepts the removal, reports what changed, and rewrites cng.lock empty.
+    let (code, out, err) = scribe_cli(&["lock", at]);
+    assert_eq!(code, Some(0), "scribe lock must accept clearing imports: {out}{err}");
+    assert!(out.contains("changed shared:base: 1.0.0") && out.contains("locked 0 package(s)"), "{out}");
+    let project_lock = read(&dir.join(LOCK_FILE));
+    assert!(list(&project_lock, "packages").is_empty(), "project cng.lock now empty: {project_lock:?}");
+
+    // Now build, CLI validate, and CLI export succeed with matching empty locks.
+    let b2 = scribe::build_in(Some(&dir), &cleared);
+    assert_eq!(b2.errors(), 0, "{:?}", b2.diagnostics());
+    assert!(b2.imports.findings.is_empty());
+    let (code, out, err) = scribe_cli(&["validate", at]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    let (code, out, err) = scribe_cli(&["export", at]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert_eq!(read(&dir.join(LOCK_FILE)), read(&dir.join("dist").join(LOCK_FILE)), "project lock and dist lock match");
+
+    // ---- Diamond multi-package case: clearing all imports reports every locked package and write_lock lists all three.
+    let farm_dir = farm_project(&root);
+    let farm_doc = farm();
+    scribe::export(&farm_dir, &farm_doc).unwrap();
+    let mut farm_cleared = farm_doc.clone();
+    set(&mut farm_cleared, &["imports"], Value::List(vec![]));
+    let fb = scribe::build_in(Some(&farm_dir), &farm_cleared);
+    let mismatched: Vec<&str> = fb.imports.findings.iter().filter(|x| text(x, "code") == "LOCK_MISMATCH").map(|x| text(x, "package")).collect();
+    assert_eq!(mismatched, ["shared:base", "shared:harvest", "shared:market"], "{:?}", fb.imports.findings);
+    let relocked = scribe::imports::write_lock(&farm_dir, &farm_cleared).unwrap();
+    let changed_pkgs: Vec<&str> = list(&relocked, "changed").iter().map(|c| text(c, "package")).collect();
+    assert_eq!(changed_pkgs, ["shared:base", "shared:harvest", "shared:market"], "{relocked:?}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

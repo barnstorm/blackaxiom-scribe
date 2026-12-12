@@ -270,6 +270,9 @@ fn resolve_against(dir: Option<&Path>, doc: &Value, hold_to_lock: bool) -> Resol
     let entries = list(doc, "imports");
     if entries.is_empty() {
         r.lockfile_hash = ContentRegistry::new().lockfile_hash().unwrap_or_default();
+        if let (true, Some(dir)) = (hold_to_lock, dir) {
+            check_lock(&mut r, dir);
+        }
         return r;
     }
     let (project, project_version) = crate::symbols::project_owner_version(doc);
@@ -423,28 +426,33 @@ fn resolve_against(dir: Option<&Path>, doc: &Value, hold_to_lock: bool) -> Resol
     // The lock beside the document holds the build to what was pinned (AA-027): a dependency that is no longer the
     // locked one is named with both, and accepting it is an explicit act ([`write_lock`]).
     if let (true, true, Some(dir)) = (hold_to_lock, resolved, dir) {
-        if dir.join(LOCK_FILE).exists() {
-            match read_json(&dir.join(LOCK_FILE)) {
-                Err(why) => r.refuse("LOCK_MISMATCH", LOCK_FILE.into(), format!("the lock cannot be read: {why}"), &[]),
-                Ok(lock) => {
-                    for c in lock_changes(&lock, &r.packages) {
-                        let d = |k: &str| text(&c, k).to_string();
-                        let message = format!(
-                            "{} is locked at version {} (content {}) and the import now holds version {} (content {}); `scribe lock` accepts the change",
-                            d("package"),
-                            if d("locked_version").is_empty() { "none".into() } else { d("locked_version") },
-                            if d("locked_hash").is_empty() { "none".into() } else { d("locked_hash") },
-                            if d("found_version").is_empty() { "none".into() } else { d("found_version") },
-                            if d("found_hash").is_empty() { "none".into() } else { d("found_hash") }
-                        );
-                        let (package, lv, lh, fv, fh) = (d("package"), d("locked_version"), d("locked_hash"), d("found_version"), d("found_hash"));
-                        r.refuse("LOCK_MISMATCH", format!("imports/{package}"), message, &[("package", &package), ("locked_version", &lv), ("locked_hash", &lh), ("found_version", &fv), ("found_hash", &fh)]);
-                    }
-                }
+        check_lock(&mut r, dir);
+    }
+    r
+}
+
+fn check_lock(r: &mut Resolution, dir: &Path) {
+    if !dir.join(LOCK_FILE).exists() {
+        return;
+    }
+    match read_json(&dir.join(LOCK_FILE)) {
+        Err(why) => r.refuse("LOCK_MISMATCH", LOCK_FILE.into(), format!("the lock cannot be read: {why}"), &[]),
+        Ok(lock) => {
+            for c in lock_changes(&lock, &r.packages) {
+                let d = |k: &str| text(&c, k).to_string();
+                let message = format!(
+                    "{} is locked at version {} (content {}) and the import now holds version {} (content {}); `scribe lock` accepts the change",
+                    d("package"),
+                    if d("locked_version").is_empty() { "none".into() } else { d("locked_version") },
+                    if d("locked_hash").is_empty() { "none".into() } else { d("locked_hash") },
+                    if d("found_version").is_empty() { "none".into() } else { d("found_version") },
+                    if d("found_hash").is_empty() { "none".into() } else { d("found_hash") }
+                );
+                let (package, lv, lh, fv, fh) = (d("package"), d("locked_version"), d("locked_hash"), d("found_version"), d("found_hash"));
+                r.refuse("LOCK_MISMATCH", format!("imports/{package}"), message, &[("package", &package), ("locked_version", &lv), ("locked_hash", &lh), ("found_version", &fv), ("found_hash", &fh)]);
             }
         }
     }
-    r
 }
 
 /// Names what NEXUS's resolution refused. The refusal is the registry's; this finds the package and the dependency
