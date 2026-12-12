@@ -259,6 +259,9 @@ struct GenSnap {
 }
 
 struct Gen<'a> {
+    dir: Option<&'a Path>,
+    /// The project's own document before composing imports (for checking module activation through `build_in`).
+    local_doc: &'a Value,
     /// The project document with its imports in place: what references resolve against.
     doc: &'a Value,
     vocab: Vocabulary,
@@ -272,6 +275,10 @@ struct Gen<'a> {
     /// Assumptions by key: the words and the changes they are about.
     assumptions: BTreeMap<String, (String, BTreeSet<String>)>,
     diagnostics: Vec<Value>,
+    /// Cached baseline build for checking whether activating an inactive module introduces validation errors.
+    base_build: Option<crate::Build>,
+    /// Cached outcome of activating an inactive module (`Ok(())` when valid, `Err(reasons)` on regressions).
+    module_checks: BTreeMap<String, Result<(), Vec<String>>>,
 }
 
 fn package_of(section: &str) -> (&'static str, &'static str) {
@@ -418,6 +425,12 @@ impl<'a> Gen<'a> {
     /// Proposes an entry for a section, unless the project already has that id: exactly (linked) or differently
     /// (an incompatible assumption at `from`, and the project's stays).
     fn add(&mut self, section: &str, entry: Value, from: &str, requires: &[Option<String>]) -> Added {
+        self.add_with_modules(section, entry, from, requires, &[])
+    }
+
+    /// As [`add`](Self::add), also requiring activation of any `extra_modules` whose built-in vocabulary or runtime
+    /// the entry depends on (for example, `world` for EDICT's built-in `entity.attribute_set` or `core:emit`).
+    fn add_with_modules(&mut self, section: &str, entry: Value, from: &str, requires: &[Option<String>], extra_modules: &[&str]) -> Added {
         let id = text(&entry, "id").to_string();
         let kind = symbol_kind(section);
         match self.check_add(section, &entry, from) {
@@ -434,10 +447,27 @@ impl<'a> Gen<'a> {
         let change = format!("{section}/{id}");
         let (package, engine) = package_of(section);
         let mut needs: BTreeSet<String> = requires.iter().flatten().cloned().collect();
-        if matches!(package, "actors" | "narrative") {
-            let module_from = from.split('/').next().unwrap_or(from);
-            if let Some(m) = self.module(package, module_from) {
-                needs.insert(m);
+        let mut needed_modules: Vec<&str> = Vec::new();
+        if matches!(package, "world" | "actors" | "narrative") {
+            needed_modules.push(package);
+        }
+        for &m in extra_modules {
+            if !needed_modules.contains(&m) {
+                needed_modules.push(m);
+            }
+        }
+        let snap = self.snapshot();
+        let module_from = from.split('/').next().unwrap_or(from);
+        for m in needed_modules {
+            match self.module(m, from, module_from) {
+                Ok(Some(mc)) => {
+                    needs.insert(mc);
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    self.rollback(snap);
+                    return Added::Conflict;
+                }
             }
         }
         self.changes.push(Value::map([
@@ -457,10 +487,58 @@ impl<'a> Gen<'a> {
         Added::Change(change)
     }
 
-    /// Proposes turning a module on, when content for it is proposed and the project does not use it.
-    fn module(&mut self, module: &str, from: &str) -> Option<String> {
+    /// Checks whether turning on an inactive `module` on the project introduces validation regressions.
+    /// Returns `Ok(false)` when already active, `Ok(true)` when inactive and safe to activate, or `Err(())` after
+    /// recording `INCOMPATIBLE_ASSUMPTION` at `diag_at` (CG-007, CG-008).
+    fn check_module(&mut self, module: &str, diag_at: &str) -> Result<bool, ()> {
         if uses(self.doc, module) {
-            return None;
+            return Ok(false);
+        }
+        if !self.module_checks.contains_key(module) {
+            let outcome = match self.local_doc.get("modules") {
+                Some(v) if !matches!(v, Value::Map(_)) => Err(vec!["modules of the document is not a map".to_string()]),
+                _ => {
+                    let mut with_mod = self.local_doc.clone();
+                    if let Value::Map(m) = &mut with_mod {
+                        if let Value::Map(flags) = m.entry("modules".to_string()).or_insert_with(|| Value::Map(BTreeMap::new())) {
+                            flags.insert(module.to_string(), true.into());
+                        }
+                    }
+                    let dir = self.dir;
+                    let local_doc = self.local_doc;
+                    let before = self.base_build.get_or_insert_with(|| crate::build_in(dir, local_doc));
+                    let after = crate::build_in(dir, &with_mod);
+                    let regs = validation_regressions(before, &after);
+                    if regs.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(regs.into_iter().map(|(_, path, msg)| format!("{path}: {msg}")).collect())
+                    }
+                }
+            };
+            self.module_checks.insert(module.to_string(), outcome);
+        }
+        match &self.module_checks[module] {
+            Ok(()) => Ok(true),
+            Err(reasons) => {
+                let summary = reasons.join("; ");
+                self.diag(
+                    INCOMPATIBLE_ASSUMPTION,
+                    diag_at,
+                    format!(
+                        "this entry needs the {module} module, which the project does not use; turning it on fails validation on the project's existing definitions ({summary}), and a proposal of additions does not alter or remove existing definitions"
+                    ),
+                );
+                Err(())
+            }
+        }
+    }
+
+    /// Proposes turning a module on, when content or built-in references need it and the project does not use it
+    /// (CG-002, CG-010). Returns `Err(())` if activating the module fails validation on existing project content.
+    fn module(&mut self, module: &str, diag_at: &str, from: &str) -> Result<Option<String>, ()> {
+        if !self.check_module(module, diag_at)? {
+            return Ok(None);
         }
         let change = format!("modules/{module}");
         if !self.changes.iter().any(|c| text(c, "id") == change) {
@@ -475,9 +553,9 @@ impl<'a> Gen<'a> {
                 ("requires", Value::List(vec![])),
                 ("value", true.into()),
             ]));
-            self.assume(&format!("module:{module}"), format!("the project does not use the {module} module; it is turned on because the design has content for it"), &change);
+            self.assume(&format!("module:{module}"), format!("the project does not use the {module} module; it is turned on because the design needs it"), &change);
         }
-        Some(change)
+        Ok(Some(change))
     }
 
     /// Whether an entry of a section can be read: an object with a name and no key the generator does not read.
@@ -581,6 +659,8 @@ pub fn propose_in(dir: Option<&Path>, doc: &Value, design: &Value) -> Generation
         ("base", Value::map([("project", text(&project, "id").into()), ("version", text(&project, "version").into()), ("doc_hash", json::hash(doc).as_str().into())])),
     ]);
     let mut g = Gen {
+        dir,
+        local_doc: doc,
         doc: &composed,
         vocab: crate::symbols::project_vocabulary(&composed).0,
         imported: crate::imports::resolved_entries(&composed),
@@ -590,6 +670,8 @@ pub fn propose_in(dir: Option<&Path>, doc: &Value, design: &Value) -> Generation
         used: BTreeMap::new(),
         assumptions: BTreeMap::new(),
         diagnostics: Vec::new(),
+        base_build: None,
+        module_checks: BTreeMap::new(),
     };
     generate(&mut g, design);
     let links = g
@@ -1106,13 +1188,32 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
             ("entity", who_id.as_str().into()),
             ("knows", Value::Map(knows)),
         ]);
+        let perception_needs_world = !list(g.doc, "perception").iter().any(|p| text(p, "event_type") == "entity.attribute_set")
+            && !g.vocab.contains(SymbolKind::Event, "entity.attribute_set");
+        let mut new_entity = false;
         if let ActorBody::NewEntity { entry, .. } = &body {
-            if matches!(g.check_add("entities", entry, &at), AddCheck::Conflict) {
-                continue;
+            match g.check_add("entities", entry, &at) {
+                AddCheck::Conflict => continue,
+                AddCheck::New => {
+                    if g.check_module("world", &at).is_err() {
+                        continue;
+                    }
+                    new_entity = true;
+                }
+                AddCheck::Linked => {}
             }
         }
-        if matches!(g.check_add("actors", &actor_entry, &at), AddCheck::Conflict) {
-            continue;
+        match g.check_add("actors", &actor_entry, &at) {
+            AddCheck::Conflict => continue,
+            AddCheck::New => {
+                if g.check_module("actors", &at).is_err() {
+                    continue;
+                }
+                if perception_needs_world && !new_entity && g.check_module("world", &at).is_err() {
+                    continue;
+                }
+            }
+            AddCheck::Linked => {}
         }
         valid_actors.push(ValidActor { at, archetype: arch.to_string(), body, needs, used_preds, entry: actor_entry });
     }
@@ -1181,6 +1282,8 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
         }
     }
     // Actors learn of changes by perceiving them: without a rule for attribute changes they would never see a goal met.
+    // The rule references EDICT's built-in `entity.attribute_set`, which `symbols::full_vocabulary` loads only when
+    // the `world` module is active, so it also requires `modules/world` unless the event is already declared.
     if let Some(actor) = any_actor {
         if !list(g.doc, "perception").iter().any(|p| text(p, "event_type") == "entity.attribute_set") {
             let payload = |k: &str| Value::map([("payload", k.into())]);
@@ -1192,7 +1295,8 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
                 ("predicate", payload("key")),
                 ("value", payload("value")),
             ]);
-            if let Added::Change(c) = g.add("perception", entry, "actors", &[]) {
+            let extra: &[&str] = if !g.vocab.contains(SymbolKind::Event, "entity.attribute_set") { &["world"] } else { &[] };
+            if let Added::Change(c) = g.add_with_modules("perception", entry, "actors", &[], extra) {
                 g.assume("perception", "actors see the world's changes of a fact: a perception rule for entity.attribute_set is added, since the project has none and without one an actor never learns that an action worked", &c);
                 let _ = actor;
             }
@@ -1206,6 +1310,7 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
         let mut needs: Vec<Option<String>> = Vec::new();
         let mut uses_events: Vec<Def> = Vec::new();
         let mut uses_types: Vec<Def> = Vec::new();
+        let mut uses_world_emit = false;
         // Roles.
         let mut roles: BTreeMap<String, Value> = BTreeMap::new();
         for (j, r) in list(d, "roles").iter().enumerate() {
@@ -1369,6 +1474,7 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
                 outcome.insert("when".into(), Value::map([("op", "request_result_is".into()), ("value", "completed".into())]));
                 needs.push(asked.def.change.clone());
                 uses_events.push(asked.def.clone());
+                uses_world_emit = true;
             }
             node.insert("outcomes".into(), Value::List(vec![Value::Map(outcome)]));
             needs.push(trigger.def.change.clone());
@@ -1396,7 +1502,10 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
         if !roles.is_empty() {
             graph.insert("roles".into(), Value::List(list(d, "roles").iter().filter_map(|r| roles.get(text(r, "name")).cloned()).collect()));
         }
-        if let Added::Change(c) = g.add("graphs", Value::Map(graph), &at, &needs) {
+        // A step with `request` emits `request_world_action` for EDICT's built-in `core:emit`, which
+        // `symbols::full_vocabulary` loads only when the `world` module is active.
+        let extra: &[&str] = if uses_world_emit && !g.vocab.contains(SymbolKind::Action, "core:emit") { &["world"] } else { &[] };
+        if let Added::Change(c) = g.add_with_modules("graphs", Value::Map(graph), &at, &needs, extra) {
             g.assume("graph_shape", "a development is one graph with one arc; its steps take priority in the order listed, a step that asks the world for an event ends when the world has answered, and disposing an obligation fulfils it", &c);
             if assumed_deadline {
                 g.assume("deadline", "an obligation that states no deadline has 20 ticks", &c);
@@ -1520,6 +1629,18 @@ pub fn apply_in(dir: Option<&Path>, doc: &Value, proposal: &GenerationProposal, 
     let before_build = crate::build_in(dir, doc);
     let after_build = crate::build_in(dir, &new_doc);
     let diagnostics = after_build.diagnostics();
+    let new: Vec<Value> = validation_regressions(&before_build, &after_build)
+        .into_iter()
+        .map(|(source, path, message)| Value::map([("severity", "error".into()), ("source", source.as_str().into()), ("path", path.as_str().into()), ("message", message.as_str().into())]))
+        .collect();
+    if !new.is_empty() {
+        return Err(refusal("VALIDATION_FAILED", format!("the engines' validation refuses the result ({} error(s)); the document is as it was", new.len()), vec![("diagnostics", Value::List(new))]));
+    }
+    Ok(Outcome { doc: new_doc, applied, left, diagnostics })
+}
+
+/// Newly introduced engine/compiler errors or unresolved vocabulary references between two builds.
+fn validation_regressions(before_build: &crate::Build, after_build: &crate::Build) -> Vec<(String, String, String)> {
     let errors = |d: &[Diagnostic]| -> BTreeSet<(String, String, String)> {
         d.iter().filter(|x| x.severity == Severity::Error).map(|x| (x.source.to_string(), x.path.clone(), x.message.clone())).collect()
     };
@@ -1529,17 +1650,10 @@ pub fn apply_in(dir: Option<&Path>, doc: &Value, proposal: &GenerationProposal, 
             .map(|r| ("vocabulary".to_string(), r.at.clone(), format!("unresolved {} `{}`", r.kind.as_str(), r.id)))
             .collect()
     };
-    let mut new: Vec<Value> = errors(&diagnostics)
+    let mut out: Vec<(String, String, String)> = errors(&after_build.diagnostics())
         .difference(&errors(&before_build.diagnostics()))
-        .map(|(source, path, message)| Value::map([("severity", "error".into()), ("source", source.as_str().into()), ("path", path.as_str().into()), ("message", message.as_str().into())]))
+        .cloned()
         .collect();
-    new.extend(
-        unresolved(&after_build)
-            .difference(&unresolved(&before_build))
-            .map(|(source, path, message)| Value::map([("severity", "error".into()), ("source", source.as_str().into()), ("path", path.as_str().into()), ("message", message.as_str().into())])),
-    );
-    if !new.is_empty() {
-        return Err(refusal("VALIDATION_FAILED", format!("the engines' validation refuses the result ({} error(s)); the document is as it was", new.len()), vec![("diagnostics", Value::List(new))]));
-    }
-    Ok(Outcome { doc: new_doc, applied, left, diagnostics })
+    out.extend(unresolved(after_build).difference(&unresolved(before_build)).cloned());
+    out
 }

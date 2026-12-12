@@ -285,6 +285,11 @@ document, never a change to what is there:
 - the proposal (`scribe.generation_proposal`) carries its `provenance` (generator and version, the input's hash
   and source, the document it was made against), `changes` (each with its package, the place in the design it
   comes from and the changes it needs), `links`, `assumptions` and `diagnostics`;
+- when a design needs a module the project does not use (`world`, `actors` or `narrative`, including EDICT's
+  built-in `entity.attribute_set` on the generated attribute perception rule or `core:emit` on a development step's
+  `request`), the proposal adds `modules/<module> = true` under `assumptions` and lists it in `requires` of each
+  change that needs it; if turning that module on would fail validation on the project's existing definitions, the
+  generator reports `INCOMPATIBLE_ASSUMPTION` and proposes none of those entries;
 - the author decides: `scribe generate <dir> <design.json> [--out proposal.json] [--json]` proposes and lists the
   review (exit 1 with findings); `scribe generate <dir> --accept proposal.json [--only id,id]` accepts all of it or
   the changes named; `scribe generate <dir> --reject proposal.json` leaves the project unchanged. The page has the
