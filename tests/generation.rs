@@ -742,3 +742,184 @@ fn imported_symbols_are_linked_as_import_without_duplicate_proposals() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// SC-03.T2 ("Incompatible assumptions, unresolved references and unsupported constructs produce diagnostics rather
+/// than silent substitutions") and SCRIBE 31 CG-008 ("The entry a finding is in shall not be proposed in any form,
+/// and neither shall an entry that needs it. No default, guess or near match shall be put in its place"; GEN-06
+/// README.md:252). Covers conflicting predicates (Probe P1), conflicting nouns with facts, conflicting actor-side
+/// actions (Probe P2), failing actors with `noun` (Probe P3) and conflicting actors, and conflicting sole goals
+/// and graphs.
+#[test]
+fn entries_with_findings_never_leak_partial_or_dependent_changes() {
+    // ---- Probe P1: existing predicate with a differing field (`label`) conflicts with facts/0.
+    {
+        let mut b = base();
+        push(&mut b, "predicates", r#"{"id": "occupied", "label": "Occupied", "type": "bool"}"#);
+        let p = generate::propose(&b, &design());
+        assert!(
+            p.diagnostics.iter().any(|d| text(d, "code") == "INCOMPATIBLE_ASSUMPTION" && text(d, "path") == "facts/0"),
+            "expected INCOMPATIBLE_ASSUMPTION at facts/0: {:?}",
+            p.diagnostics
+        );
+        let ids = change_ids(&p);
+        assert!(
+            !p.changes.iter().any(|c| text(c, "from") == "facts/0"),
+            "no change may come from conflicting facts/0: {:?}",
+            p.changes
+        );
+        assert!(!ids.iter().any(|i| i == "predicates/occupied"), "conflicting predicate must not be proposed: {ids:?}");
+        let wh = p
+            .changes
+            .iter()
+            .find(|c| text(c, "id") == "entity_types/example:warehouse")
+            .expect("warehouse itself has no finding");
+        assert_eq!(
+            wh.get("entry").and_then(|e| e.get("attributes")),
+            Some(&Value::List(vec![])),
+            "conflicting fact `occupied` must NOT appear on entity_types/example:warehouse: {wh:?}"
+        );
+        for dependent in [
+            "entities/warehouse:north",
+            "world_actions/example:break_in",
+            "actions/action:break_in",
+            "goals/goal:take_store",
+            "archetypes/archetype:thief",
+            "actors/agent:mara",
+            "perception/perception:attribute",
+            "modules/actors",
+            "graphs/example:response",
+            "modules/narrative",
+        ] {
+            assert!(!ids.iter().any(|i| i == dependent), "dependent {dependent} must not be proposed after facts/0 conflict: {ids:?}");
+        }
+        // Remaining changes apply cleanly with zero errors.
+        let applied = generate::apply(&b, &p, &Decision::AcceptAll).unwrap();
+        assert_eq!(scribe::build(&applied.doc).errors(), 0);
+    }
+
+    // ---- Conflicting noun with a valid fact: the fact needs its noun, so predicates/occupied must not leak.
+    {
+        let mut b = base();
+        push(&mut b, "entity_types", r#"{"id": "example:warehouse", "label": "Warehouse", "holds_resources": false, "attributes": []}"#);
+        let d = parse(
+            r#"{
+  "format": "scribe.design", "format_version": 1, "namespace": "example",
+  "nouns": [{"name": "warehouse", "label": "Warehouse", "holds_resources": true}],
+  "facts": [{"name": "occupied", "of": "warehouse", "type": "bool"}]
+}"#,
+        );
+        let p = generate::propose(&b, &d);
+        assert!(p.diagnostics.iter().any(|x| text(x, "code") == "INCOMPATIBLE_ASSUMPTION" && text(x, "path") == "nouns/0"), "{:?}", p.diagnostics);
+        assert!(p.changes.is_empty(), "neither conflicting noun nor its fact's predicate may be proposed: {:?}", p.changes);
+    }
+
+    // ---- Probe P2: action whose actor-side action conflicts must not leak world_actions or modules/actors.
+    {
+        let mut b = base();
+        push(&mut b, "actions", r#"{"id": "action:break_in", "label": "Existing Break-in", "requires": {}, "produces": {}}"#);
+        let d = parse(
+            r#"{
+  "format": "scribe.design", "format_version": 1, "namespace": "example",
+  "nouns": [{"name": "warehouse", "label": "Warehouse", "holds_resources": true}],
+  "facts": [{"name": "occupied", "of": "warehouse", "type": "bool"}],
+  "events": [{"name": "break_in", "label": "Break-in", "fields": ["target"]}],
+  "actions": [{"name": "break_in", "label": "Break in", "event": "break_in", "target": "warehouse",
+               "requires": {"occupied": false}, "sets": {"occupied": true}}]
+}"#,
+        );
+        let p = generate::propose(&b, &d);
+        assert!(
+            p.diagnostics.iter().any(|x| text(x, "code") == "INCOMPATIBLE_ASSUMPTION" && text(x, "path") == "actions/0"),
+            "expected INCOMPATIBLE_ASSUMPTION at actions/0: {:?}",
+            p.diagnostics
+        );
+        let ids = change_ids(&p);
+        assert!(!p.changes.iter().any(|c| text(c, "from") == "actions/0"), "zero changes from failing actions/0: {:?}", p.changes);
+        for leaked in ["world_actions/example:break_in", "actions/action:break_in", "modules/actors"] {
+            assert!(!ids.iter().any(|i| i == leaked), "{leaked} must not leak when actions/0 conflicts: {ids:?}");
+        }
+        assert!(
+            !p.assumptions.iter().any(|a| matches!(text(a, "key"), "world_action" | "actor_action" | "module:actors")),
+            "rolled-back action assumptions must not linger: {:?}",
+            p.assumptions
+        );
+    }
+
+    // ---- Probe P3: actor with `noun` and unresolved `believes` must not leak entities, archetypes, or modules/actors.
+    {
+        let b = base();
+        let d = parse(
+            r#"{
+  "format": "scribe.design", "format_version": 1, "namespace": "example",
+  "nouns": [{"name": "guard", "label": "Guard", "holds_resources": false}],
+  "actors": [{"name": "mara", "noun": "guard", "archetype": "scout", "believes": {"missing.fact": true}}]
+}"#,
+        );
+        let p = generate::propose(&b, &d);
+        assert!(
+            p.diagnostics.iter().any(|x| text(x, "code") == "UNRESOLVED_REFERENCE" && text(x, "path") == "actors/0/believes/missing.fact"),
+            "expected UNRESOLVED_REFERENCE at actors/0/believes/missing.fact: {:?}",
+            p.diagnostics
+        );
+        let ids = change_ids(&p);
+        assert!(!p.changes.iter().any(|c| text(c, "from") == "actors/0"), "zero changes from failing actors/0: {:?}", p.changes);
+        for leaked in ["entities/guard:mara", "archetypes/archetype:scout", "actors/agent:mara", "perception/perception:attribute", "modules/actors"] {
+            assert!(!ids.iter().any(|i| i == leaked), "{leaked} must not leak when actors/0 fails: {ids:?}");
+        }
+        assert_eq!(ids, vec!["entity_types/example:guard"]);
+    }
+
+    // ---- Actor with `noun` whose `actors/agent:mara` conflicts must not leak entities/guard:mara, archetype, or modules/actors.
+    {
+        let mut b = base();
+        push(&mut b, "actors", r#"{"id": "agent:mara", "archetype": "archetype:other", "entity": "person:mara", "knows": {}}"#);
+        let d = parse(
+            r#"{
+  "format": "scribe.design", "format_version": 1, "namespace": "example",
+  "nouns": [{"name": "guard", "label": "Guard", "holds_resources": false}],
+  "actors": [{"name": "mara", "noun": "guard", "archetype": "scout"}]
+}"#,
+        );
+        let p = generate::propose(&b, &d);
+        assert!(p.diagnostics.iter().any(|x| text(x, "code") == "INCOMPATIBLE_ASSUMPTION" && text(x, "path") == "actors/0"), "{:?}", p.diagnostics);
+        let ids = change_ids(&p);
+        assert!(!p.changes.iter().any(|c| text(c, "from") == "actors/0"), "{:?}", p.changes);
+        for leaked in ["entities/guard:mara", "archetypes/archetype:scout", "actors/agent:mara", "modules/actors"] {
+            assert!(!ids.iter().any(|i| i == leaked), "{leaked} must not leak when actors/0 conflicts: {ids:?}");
+        }
+    }
+
+    // ---- Conflicting sole goal must not leak archetypes or modules/actors.
+    {
+        let mut b = base();
+        push(&mut b, "entity_types", r#"{"id": "example:store", "label": "Store", "holds_resources": false, "attributes": [{"key": "occupied", "type": "bool"}]}"#);
+        push(&mut b, "predicates", r#"{"id": "occupied", "type": "bool"}"#);
+        push(&mut b, "entities", r#"{"id": "store:1", "type": "example:store", "attrs": {"occupied": false}, "balances": {}}"#);
+        push(&mut b, "goals", r#"{"id": "goal:take_store", "label": "Existing", "wants": {"store:1.occupied": true}, "urgency": 10}"#);
+        let d = parse(
+            r#"{
+  "format": "scribe.design", "format_version": 1, "namespace": "example",
+  "goals": [{"name": "take_store", "label": "Take store", "for": "thief", "wants": {"store:1.occupied": true}, "urgency": 100}]
+}"#,
+        );
+        let p = generate::propose(&b, &d);
+        assert!(p.diagnostics.iter().any(|x| text(x, "code") == "INCOMPATIBLE_ASSUMPTION" && text(x, "path") == "goals/0"), "{:?}", p.diagnostics);
+        assert!(p.changes.is_empty(), "conflicting sole goal must not leak archetypes or modules/actors: {:?}", p.changes);
+    }
+
+    // ---- Conflicting sole development/graph must not leak modules/narrative.
+    {
+        let mut b = base();
+        push(&mut b, "event_types", r#"{"id": "example:ping", "label": "Ping", "fields": []}"#);
+        push(&mut b, "graphs", r#"{"id": "example:response", "label": "Existing", "version": 1, "arcs": ["main"], "obligations": [], "nodes": [], "edges": []}"#);
+        let d = parse(
+            r#"{
+  "format": "scribe.design", "format_version": 1, "namespace": "example",
+  "developments": [{"name": "response", "label": "Response", "steps": [{"name": "step1", "when": {"event": "example:ping"}, "outcome": "done"}]}]
+}"#,
+        );
+        let p = generate::propose(&b, &d);
+        assert!(p.diagnostics.iter().any(|x| text(x, "code") == "INCOMPATIBLE_ASSUMPTION" && text(x, "path") == "developments/0"), "{:?}", p.diagnostics);
+        assert!(p.changes.is_empty(), "conflicting sole graph must not leak modules/narrative: {:?}", p.changes);
+    }
+}

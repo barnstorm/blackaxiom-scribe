@@ -242,6 +242,20 @@ enum Added {
     Conflict,
 }
 
+enum AddCheck {
+    New,
+    Linked,
+    Conflict,
+}
+
+#[derive(Clone)]
+struct GenSnap {
+    changes: Vec<Value>,
+    defined: BTreeMap<(&'static str, String), String>,
+    used: BTreeMap<(&'static str, String), BTreeSet<String>>,
+    assumptions: BTreeMap<String, (String, BTreeSet<String>)>,
+}
+
 struct Gen<'a> {
     /// The project document with its imports in place: what references resolve against.
     doc: &'a Value,
@@ -348,18 +362,31 @@ impl<'a> Gen<'a> {
         self.link(kind, &def.id, by);
     }
 
-    /// Proposes an entry for a section, unless the project already has that id: exactly (linked) or differently
-    /// (an incompatible assumption at `from`, and the project's stays).
-    fn add(&mut self, section: &str, entry: Value, from: &str, requires: &[Option<String>]) -> Added {
-        let id = text(&entry, "id").to_string();
+    fn snapshot(&self) -> GenSnap {
+        GenSnap {
+            changes: self.changes.clone(),
+            defined: self.defined.clone(),
+            used: self.used.clone(),
+            assumptions: self.assumptions.clone(),
+        }
+    }
+
+    fn rollback(&mut self, snap: GenSnap) {
+        self.changes = snap.changes;
+        self.defined = snap.defined;
+        self.used = snap.used;
+        self.assumptions = snap.assumptions;
+    }
+
+    /// Checks whether an entry for `section` would be added, linked to an exact match, or conflict (recording
+    /// `INCOMPATIBLE_ASSUMPTION` at `from`) without mutating `changes`, `defined`, `used`, or `assumptions`.
+    fn check_add(&mut self, section: &str, entry: &Value, from: &str) -> AddCheck {
+        let id = text(entry, "id").to_string();
         let kind = symbol_kind(section);
         if let Some(have) = self.existing(section, &id) {
             let origin = self.origin(section, &id);
-            if *have == entry {
-                if let Some(k) = kind {
-                    self.defined.insert((k.as_str(), id.clone()), origin.to_string());
-                }
-                return Added::Linked;
+            if *have == *entry {
+                return AddCheck::Linked;
             }
             let differs: Vec<String> = entry
                 .as_map()
@@ -370,21 +397,47 @@ impl<'a> Gen<'a> {
                 .chain(have.as_map().into_iter().flatten().filter(|(k, _)| entry.get(k).is_none()).map(|(k, v)| format!("{k}: the {origin} has {}, which the design does not state", json::encode(v))))
                 .collect();
             self.diag(INCOMPATIBLE_ASSUMPTION, from, format!("{section}/{id} is already defined by the {origin}, differently ({}); the {origin}'s definition stays and nothing is proposed in its place", differs.join("; ")));
-            return Added::Conflict;
+            return AddCheck::Conflict;
         }
         // A name of the same kind that another section of the project defines (a world action and an actor's action
         // share one kind) is one identity: it is not defined a second time.
         if let Some(k) = kind.filter(|k| self.vocab.contains(*k, &id)) {
             self.diag(INCOMPATIBLE_ASSUMPTION, from, format!("the project's vocabulary already has a {} named {id}, defined elsewhere; a second definition of one name is not proposed", k.as_str()));
-            return Added::Conflict;
+            return AddCheck::Conflict;
         }
         let change = format!("{section}/{id}");
         if self.changes.iter().any(|c| text(c, "id") == change) {
             self.diag(INCOMPATIBLE_ASSUMPTION, from, format!("{change} is already proposed from another part of the design; one name has one definition"));
-            return Added::Conflict;
+            return AddCheck::Conflict;
         }
+        AddCheck::New
+    }
+
+    /// Proposes an entry for a section, unless the project already has that id: exactly (linked) or differently
+    /// (an incompatible assumption at `from`, and the project's stays).
+    fn add(&mut self, section: &str, entry: Value, from: &str, requires: &[Option<String>]) -> Added {
+        let id = text(&entry, "id").to_string();
+        let kind = symbol_kind(section);
+        match self.check_add(section, &entry, from) {
+            AddCheck::Conflict => return Added::Conflict,
+            AddCheck::Linked => {
+                if let Some(k) = kind {
+                    let origin = self.origin(section, &id);
+                    self.defined.insert((k.as_str(), id), origin.to_string());
+                }
+                return Added::Linked;
+            }
+            AddCheck::New => {}
+        }
+        let change = format!("{section}/{id}");
         let (package, engine) = package_of(section);
-        let needs: BTreeSet<String> = requires.iter().flatten().cloned().collect();
+        let mut needs: BTreeSet<String> = requires.iter().flatten().cloned().collect();
+        if matches!(package, "actors" | "narrative") {
+            let module_from = from.split('/').next().unwrap_or(from);
+            if let Some(m) = self.module(package, module_from) {
+                needs.insert(m);
+            }
+        }
         self.changes.push(Value::map([
             ("id", change.as_str().into()),
             ("op", "add".into()),
@@ -640,13 +693,21 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
     for (i, n) in noun_entries {
         let (at, name) = (format!("nouns/{i}"), text(n, "name"));
         let id = g.qualify(name);
-        let facts = facts_by_noun.get(name).cloned().unwrap_or_default();
+        // Check each fact's predicate compatibility before constructing the entity type so a conflicting predicate is
+        // never proposed as an attribute of the noun or as a fact for dependent places/actions/goals/actors (CG-008).
+        let mut valid_facts: Vec<(usize, String, String, Value)> = Vec::new();
+        for (fi, k, ty) in facts_by_noun.get(name).cloned().unwrap_or_default() {
+            let predicate = Value::map([("id", k.as_str().into()), ("type", ty.as_str().into())]);
+            if !matches!(g.check_add("predicates", &predicate, &format!("facts/{fi}")), AddCheck::Conflict) {
+                valid_facts.push((fi, k, ty, predicate));
+            }
+        }
         let holds = n.get("holds_resources") == Some(&Value::Bool(true));
         let entry = Value::map([
             ("id", id.as_str().into()),
             ("label", label_of(n).as_str().into()),
             ("holds_resources", holds.into()),
-            ("attributes", Value::List(facts.iter().map(|(_, k, ty)| Value::map([("key", k.as_str().into()), ("type", ty.as_str().into())])).collect())),
+            ("attributes", Value::List(valid_facts.iter().map(|(_, k, ty, _)| Value::map([("key", k.as_str().into()), ("type", ty.as_str().into())])).collect())),
         ]);
         let change = match g.add("entity_types", entry, &at, &[]) {
             Added::Change(c) => Some(c),
@@ -654,19 +715,17 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
             Added::Conflict => continue,
         };
         // The facts of the noun are predicates of the shared vocabulary: one per name.
-        for (fi, k, ty) in &facts {
-            let predicate = Value::map([("id", k.as_str().into()), ("type", ty.as_str().into())]);
-            match g.add("predicates", predicate, &format!("facts/{fi}"), &[]) {
-                Added::Change(c) => {
+        for (fi, k, _, predicate) in &valid_facts {
+            match g.add("predicates", predicate.clone(), &format!("facts/{fi}"), &[]) {
+                Added::Change(_) | Added::Linked => {
                     if let Some(t) = &change {
                         g.link(SymbolKind::Predicate, k, t);
                     }
-                    let _ = c;
                 }
-                Added::Linked | Added::Conflict => {}
+                Added::Conflict => {}
             }
         }
-        nouns.insert(name.to_string(), Noun { def: Def { id, change }, holds, facts: facts.iter().map(|(_, k, ty)| (k.clone(), ty.clone())).collect() });
+        nouns.insert(name.to_string(), Noun { def: Def { id, change }, holds, facts: valid_facts.into_iter().map(|(_, k, ty, _)| (k, ty)).collect() });
     }
     // A noun by the design's name, or by the id of a type the project defines.
     let noun = |g: &Gen<'a>, name: &str| -> Option<Noun> { nouns.get(name).cloned().or_else(|| g.project_noun(name)) };
@@ -860,6 +919,7 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
                 Value::List(sets.iter().map(|(k, v)| Value::map([("type", "core:set_attr".into()), ("args", Value::map([("entity", target.clone()), ("key", k.as_str().into()), ("value", Value::map([("lit", v.clone())]))]))])).collect()),
             ),
         ]);
+        let snap = g.snapshot();
         let world_change = match g.add("world_actions", world_entry, &at, &[ev.def.change.clone(), kind.def.change.clone()]) {
             Added::Change(c) => {
                 g.assume("world_action", "an action reaches the world as the world action named for its event: the world emits the event when the required facts hold of the target, and sets the facts the action sets", &c);
@@ -867,9 +927,11 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
                 Some(c)
             }
             Added::Linked => None,
-            Added::Conflict => continue,
+            Added::Conflict => {
+                g.rollback(snap);
+                continue;
+            }
         };
-        let module = g.module("actors", "actions");
         let placeholder = format!("{{{field}}}");
         let (first_fact, first_value) = requires.iter().next().map(|(k, v)| (k.clone(), v.clone())).expect("requires is not empty");
         let actor_id = format!("action:{}", name.rsplit(':').next().unwrap_or(name));
@@ -881,14 +943,20 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
             ("targets", Value::List(vec![Value::map([("name", field.as_str().into()), ("believed", first_fact.as_str().into()), ("equals", first_value)])])),
             ("performs", Value::map([("command", ev.def.id.as_str().into()), ("params", Value::Map(BTreeMap::from([(field.clone(), Value::from(placeholder.as_str()))])))])),
         ]);
-        if let Added::Change(c) = g.add("actions", actor_entry, &at, &[world_change.clone(), module]) {
-            g.assume("actor_action", "an actor finds a target for an action among the things it believes the action's first required fact of, and expects the action to set what the design says it sets", &c);
-            g.link_def(SymbolKind::Event, "event_types", &ev.def, &c);
-            g.link(SymbolKind::Action, &ev.def.id, &c);
-            if by.is_empty() {
-                g.assume("action_by", "an action that names no archetype may be taken by every archetype of the design", &c);
+        match g.add("actions", actor_entry, &at, &[world_change.clone()]) {
+            Added::Change(c) => {
+                g.assume("actor_action", "an actor finds a target for an action among the things it believes the action's first required fact of, and expects the action to set what the design says it sets", &c);
+                g.link_def(SymbolKind::Event, "event_types", &ev.def, &c);
+                g.link(SymbolKind::Action, &ev.def.id, &c);
+                if by.is_empty() {
+                    g.assume("action_by", "an action that names no archetype may be taken by every archetype of the design", &c);
+                }
+                actor_actions.push((actor_id, c, by));
             }
-            actor_actions.push((actor_id, c, by));
+            Added::Linked => {}
+            Added::Conflict => {
+                g.rollback(snap);
+            }
         }
     }
 
@@ -900,7 +968,7 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
             g.diag(UNSUPPORTED_CONSTRUCT, format!("{at}/for"), "a goal is some archetype's: say whose with \"for\"");
             continue;
         }
-        let Some((wants, mut needs)) = about_places(g, e.get("wants"), &format!("{at}/wants")) else { continue };
+        let Some((wants, needs)) = about_places(g, e.get("wants"), &format!("{at}/wants")) else { continue };
         if wants.is_empty() {
             g.diag(UNSUPPORTED_CONSTRUCT, format!("{at}/wants"), "a goal wants at least one fact of a place");
             continue;
@@ -913,7 +981,6 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
                 continue;
             }
         };
-        needs.push(g.module("actors", "goals"));
         let id = format!("goal:{name}");
         let entry = Value::map([("id", id.as_str().into()), ("label", label_of(e).as_str().into()), ("wants", Value::Map(wants)), ("urgency", urgency.into())]);
         if let Added::Change(c) = g.add("goals", entry, &at, &needs) {
@@ -924,10 +991,70 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
         }
     }
 
-    // ---- actors, and the archetypes the actors and goals name
+    // ---- actors, and the archetypes the validated actors and goals name (CG-008: validate each actor before
+    // proposing its entity, its archetype, or turning on the actors module).
+    enum ActorBody {
+        Existing(Def),
+        NewEntity { kind: Noun, id: String, entry: Value },
+    }
+    struct ValidActor {
+        at: String,
+        archetype: String,
+        body: ActorBody,
+        needs: Vec<Option<String>>,
+        entry: Value,
+    }
     let actor_entries = g.entries(design, "actors", &["name", "label", "is", "noun", "archetype", "believes"]);
+    let mut valid_actors: Vec<ValidActor> = Vec::new();
+    for (i, a) in actor_entries {
+        let (at, name) = (format!("actors/{i}"), text(a, "name"));
+        let arch = text(a, "archetype");
+        if arch.is_empty() {
+            g.diag(UNSUPPORTED_CONSTRUCT, format!("{at}/archetype"), "an actor is of an archetype; \"\" is not one the design could make");
+            continue;
+        }
+        // Who the actor is in the world: a place of the design or an entity of the project, or a new thing of a noun.
+        let (who_id, body) = match (text(a, "is"), text(a, "noun")) {
+            ("", "") | (_, _) if !text(a, "is").is_empty() && !text(a, "noun").is_empty() || text(a, "is").is_empty() && text(a, "noun").is_empty() => {
+                g.diag(UNSUPPORTED_CONSTRUCT, at.clone(), "an actor says who it is in the world with exactly one of \"is\" (a place or an entity) and \"noun\" (a new thing of that kind)");
+                continue;
+            }
+            (is, "") => match place(g, is) {
+                Some(p) => (p.def.id.clone(), ActorBody::Existing(p.def)),
+                None => {
+                    g.diag(UNRESOLVED_REFERENCE, format!("{at}/is"), format!("{is:?} is no place of the design (or it could not be generated) and no entity of the project; the actor is not bound to another"));
+                    continue;
+                }
+            },
+            (_, of) => {
+                let Some(kind) = noun(g, of) else {
+                    g.diag(UNRESOLVED_REFERENCE, format!("{at}/noun"), format!("no noun {of:?} in the design (or it could not be generated) or the project"));
+                    continue;
+                };
+                let id = format!("{}:{name}", kind.def.id.rsplit(':').next().unwrap_or(""));
+                let entry = Value::map([("id", id.as_str().into()), ("type", kind.def.id.as_str().into()), ("attrs", Value::Map(BTreeMap::new())), ("balances", Value::Map(BTreeMap::new()))]);
+                (id.clone(), ActorBody::NewEntity { kind, id, entry })
+            }
+        };
+        let Some((knows, needs)) = about_places(g, a.get("believes"), &format!("{at}/believes")) else { continue };
+        let actor_entry = Value::map([
+            ("id", format!("agent:{name}").as_str().into()),
+            ("archetype", format!("archetype:{arch}").as_str().into()),
+            ("entity", who_id.as_str().into()),
+            ("knows", Value::Map(knows)),
+        ]);
+        if let ActorBody::NewEntity { entry, .. } = &body {
+            if matches!(g.check_add("entities", entry, &at), AddCheck::Conflict) {
+                continue;
+            }
+        }
+        if matches!(g.check_add("actors", &actor_entry, &at), AddCheck::Conflict) {
+            continue;
+        }
+        valid_actors.push(ValidActor { at, archetype: arch.to_string(), body, needs, entry: actor_entry });
+    }
     let mut archetype_names: Vec<String> = Vec::new();
-    for name in goals.iter().map(|(_, _, a)| a.clone()).chain(actor_entries.iter().map(|(_, a)| text(a, "archetype").to_string())).filter(|n| !n.is_empty()) {
+    for name in goals.iter().map(|(_, _, a)| a.clone()).chain(valid_actors.iter().map(|a| a.archetype.clone())) {
         if !archetype_names.contains(&name) {
             archetype_names.push(name);
         }
@@ -943,8 +1070,7 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
             ("goals", Value::List(mine.iter().map(|(g, _, _)| g.as_str().into()).collect())),
             ("actions", Value::List(can.iter().map(|(a, _, _)| a.as_str().into()).collect())),
         ]);
-        let mut needs: Vec<Option<String>> = mine.iter().map(|(_, c, _)| Some(c.clone())).chain(can.iter().map(|(_, c, _)| Some(c.clone()))).collect();
-        needs.push(g.module("actors", "actors"));
+        let needs: Vec<Option<String>> = mine.iter().map(|(_, c, _)| Some(c.clone())).chain(can.iter().map(|(_, c, _)| Some(c.clone()))).collect();
         match g.add("archetypes", entry, "actors", &needs) {
             Added::Change(c) => {
                 g.assume("archetypes", "an archetype is made for each one the actors and goals name; it pursues the goals that are for it and may take the actions that are by it", &c);
@@ -955,47 +1081,35 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
         }
     }
     let mut any_actor = None;
-    for (i, a) in actor_entries {
-        let (at, name) = (format!("actors/{i}"), text(a, "name"));
-        let Some(archetype) = archetypes.get(text(a, "archetype")).cloned() else {
-            g.diag(if text(a, "archetype").is_empty() { UNSUPPORTED_CONSTRUCT } else { UNRESOLVED_REFERENCE }, format!("{at}/archetype"), format!("an actor is of an archetype; {:?} is not one the design could make", text(a, "archetype")));
+    for mut actor in valid_actors {
+        let Some(archetype) = archetypes.get(&actor.archetype).cloned() else {
+            g.diag(UNRESOLVED_REFERENCE, format!("{}/archetype", actor.at), format!("an actor is of an archetype; {:?} is not one the design could make", actor.archetype));
             continue;
         };
-        // Who the actor is in the world: a place of the design or an entity of the project, or a new thing of a noun.
-        let who = match (text(a, "is"), text(a, "noun")) {
-            ("", "") | (_, _) if !text(a, "is").is_empty() && !text(a, "noun").is_empty() || text(a, "is").is_empty() && text(a, "noun").is_empty() => {
-                g.diag(UNSUPPORTED_CONSTRUCT, at.clone(), "an actor says who it is in the world with exactly one of \"is\" (a place or an entity) and \"noun\" (a new thing of that kind)");
-                continue;
-            }
-            (is, "") => match place(g, is) {
-                Some(p) => p.def,
-                None => {
-                    g.diag(UNRESOLVED_REFERENCE, format!("{at}/is"), format!("{is:?} is no place of the design (or it could not be generated) and no entity of the project; the actor is not bound to another"));
+        let snap = g.snapshot();
+        let who = match actor.body {
+            ActorBody::Existing(def) => def,
+            ActorBody::NewEntity { kind, id, entry } => match g.add("entities", entry, &actor.at, &[kind.def.change.clone()]) {
+                Added::Change(c) => {
+                    g.link_def(SymbolKind::EntityType, "entity_types", &kind.def, &c);
+                    Def { id, change: Some(c) }
+                }
+                Added::Linked => Def { id, change: None },
+                Added::Conflict => {
+                    g.rollback(snap);
                     continue;
                 }
             },
-            (_, of) => {
-                let Some(kind) = noun(g, of) else {
-                    g.diag(UNRESOLVED_REFERENCE, format!("{at}/noun"), format!("no noun {of:?} in the design (or it could not be generated) or the project"));
-                    continue;
-                };
-                let id = format!("{}:{name}", kind.def.id.rsplit(':').next().unwrap_or(""));
-                let entry = Value::map([("id", id.as_str().into()), ("type", kind.def.id.as_str().into()), ("attrs", Value::Map(BTreeMap::new())), ("balances", Value::Map(BTreeMap::new()))]);
-                match g.add("entities", entry, &at, &[kind.def.change.clone()]) {
-                    Added::Change(c) => {
-                        g.link_def(SymbolKind::EntityType, "entity_types", &kind.def, &c);
-                        Def { id, change: Some(c) }
-                    }
-                    Added::Linked => Def { id, change: None },
-                    Added::Conflict => continue,
-                }
-            }
         };
-        let Some((knows, mut needs)) = about_places(g, a.get("believes"), &format!("{at}/believes")) else { continue };
-        needs.extend([archetype.change.clone(), who.change.clone(), g.module("actors", "actors")]);
-        let entry = Value::map([("id", format!("agent:{name}").as_str().into()), ("archetype", archetype.id.as_str().into()), ("entity", who.id.as_str().into()), ("knows", Value::Map(knows))]);
-        if let Added::Change(c) = g.add("actors", entry, &at, &needs) {
-            any_actor.get_or_insert(c);
+        actor.needs.extend([archetype.change.clone(), who.change.clone()]);
+        match g.add("actors", actor.entry, &actor.at, &actor.needs) {
+            Added::Change(c) => {
+                any_actor.get_or_insert(c);
+            }
+            Added::Linked => {}
+            Added::Conflict => {
+                g.rollback(snap);
+            }
         }
     }
     // Actors learn of changes by perceiving them: without a rule for attribute changes they would never see a goal met.
@@ -1010,8 +1124,7 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
                 ("predicate", payload("key")),
                 ("value", payload("value")),
             ]);
-            let module = g.module("actors", "actors");
-            if let Added::Change(c) = g.add("perception", entry, "actors", &[module]) {
+            if let Added::Change(c) = g.add("perception", entry, "actors", &[]) {
                 g.assume("perception", "actors see the world's changes of a fact: a perception rule for entity.attribute_set is added, since the project has none and without one an actor never learns that an action worked", &c);
                 let _ = actor;
             }
@@ -1202,7 +1315,6 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
             g.diag(UNSUPPORTED_CONSTRUCT, format!("{at}/steps"), "a development has at least one step");
             continue;
         }
-        needs.push(g.module("narrative", "developments"));
         let id = g.qualify(name);
         let mut graph = BTreeMap::from([
             ("id".to_string(), Value::from(id.as_str())),
