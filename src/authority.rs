@@ -1,25 +1,32 @@
 //! Execution authority over what a progression asks of the world (NEXUS 14: "Direct execution requires assigned
-//! authority and an executor. A CNG request shall not override agent decisions implicitly").
+//! authority and an executor. A CNG request shall not override agent decisions implicitly"; NEXUS 7, 9, 12.3, I-14;
+//! EDICT Addendum 01 ED-A020).
 //!
 //! A narrative request that names an actor (a `request_world_action` with `parameters.actor_id`, or with `actor`, a
 //! role whose entity OMEN puts there) is the narrative asking, not deciding: the composition puts it to the actor's
 //! decision authority, and the world sees it only if that authority accepts. Only a progression that holds the
-//! execution authority over the operation for that actor sends it straight to the world. Content assigns it in the
-//! shared vocabulary as NEXUS's `authority_scope` (`authority: "execution"`, `holder` the progression's id,
-//! `operations` the action symbols, `actors` the actors, left out for any actor), which the host gives NEXUS's
-//! `Composition::declare_operations` when it opens a session (nexus `f059d0d`). SCRIBE writes that one shape and adds
-//! no second one: the progression form of the narrative view and the authority scope's own form both edit
-//! `authority_scopes`, and the symbol file carries it as authored.
+//! execution authority over the operation for that actor sends it straight to the world. At the world, the composition
+//! registers a disjoint operation partition (`core:register_decision_provider {operations}`, ED-A020; nexus `9170fdf`,
+//! edict `727abad`) and carries that partition's fencing epoch on the direct-execution intent at B6 so both built-in
+//! commands and authored world actions (registered in EDICT's `describe().schemas` since edict `9470558`) commit past
+//! the actor's decision lease, while the actor's decision authority keeps its other operations and is fenced from the
+//! assigned one; releasing the authority revokes the partition (`core:revoke_decision_provider`) before the next
+//! commit. Content assigns it in the shared vocabulary as NEXUS's `authority_scope` (`authority: "execution"`,
+//! `holder` the progression's id, `operations` the action symbols, `actors` the actors, left out for any actor), which
+//! the host gives NEXUS's `Composition::declare_operations` when it opens a session (nexus `f059d0d`). SCRIBE writes
+//! that one shape and adds no second one: the progression form of the narrative view and the authority scope's own
+//! form both edit `authority_scopes`, and the symbol file carries it as authored.
 //!
-//! The check asks NEXUS, not a copy of its rule (guidance AA-007): every assigning scope is declared through
-//! `declare_operations` on a composition of NEXUS's own, so a scope NEXUS would refuse at session open is an error at
-//! the scope in NEXUS's code and words; and whether a request is covered is read from that composition's authority
-//! map, as B6 reads it. A request that names an actor, is not covered, and that nothing in the project decides is
-//! reported at its beat (`NO_EXECUTION_AUTHORITY`): a narrative request reaches an actor's decision authority through
-//! a decision point the host gives the agency, which content cannot declare and a `scribe run` does not have. It is a
-//! warning, not an error, because a game's host may give the agency that decision point (rule 1). The finding names
-//! the request, the actor and the two ways to resolve it. This is the migration for content written before omen
-//! `dd0c9d9`, which sent such a request to the world as an opportunity.
+//! The check asks NEXUS, not a copy of its rule (guidance AA-007): the project's actor-entity identities are
+//! registered on a composition of NEXUS's own and every assigning scope is declared through `declare_operations`, so a
+//! scope NEXUS would refuse at session open (including two holders for one actor under its two names, AUTH-005) is an
+//! error at the scope in NEXUS's code and words; and whether a request is covered is read from that composition's
+//! authority map, as B6 reads it. A request that names an actor, is not covered, and that nothing in the project
+//! decides is reported at its beat (`NO_EXECUTION_AUTHORITY`): a narrative request reaches an actor's decision
+//! authority through a decision point the host gives the agency, which content cannot declare and a `scribe run` does
+//! not have. It is a warning, not an error, because a game's host may give the agency that decision point (rule 1).
+//! The finding names the request, the actor and the two ways to resolve it. This is the migration for content written
+//! before omen `dd0c9d9`, which sent such a request to the world as an opportunity.
 
 use crate::symbols::definition_path;
 use crate::workspace::{list, text, uses};
@@ -63,6 +70,14 @@ pub fn check(doc: &Value, vocab: &Vocabulary, registered: &[String]) -> Check {
     let Ok(mut composition) = Composition::new("scribe:validate", &slots, &[]) else {
         return out;
     };
+    // One actor, two names (`bindings` at session open): register each actor-entity pair before declaring scopes so
+    // NEXUS's `check_names_agree` catches two holders for one actor under its two names (AUTH-005, DUPLICATE_CONFLICT).
+    for a in list(doc, "actors") {
+        let (id, entity) = (text(a, "id"), text(a, "entity"));
+        if !id.is_empty() && !entity.is_empty() && id != entity {
+            let _ = composition.register_identity(id, entity);
+        }
+    }
     let mut error = |path: String, e: nexus::NexusError| {
         out.diagnostics.push(Diagnostic { severity: Severity::Error, source: "authority", path, message: format!("{}: {}", e.code.as_str(), e.message) });
     };

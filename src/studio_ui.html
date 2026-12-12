@@ -1600,7 +1600,7 @@ function narrativeField(fk, type, opts, value, set, g) {
   if (type === "oblig") return selectIn(fk, value || "", (g.obligations || []).map((o) => [o.id, label(o)]), (v) => set(v));
   if (type === "node") return selectIn(fk, value || "", (g.nodes || []).map((n) => [n.id, label(n) + "  ·  " + n.id]), (v) => set(v));
   if (type === "hostaction") return [textIn(fk, value, (v) => set(v), { class: "mono", list: fk + ".opts" }), h("datalist", { id: fk + ".opts" }, formIds("host_actions").map((o) => h("option", { value: o[0] }, o[1])))];
-  if (type === "command") return selectIn(fk, value || "", S.catalog.commands.map((c) => [c.command, c.command + "  ·  " + c.summary]), (v) => set(v));
+  if (type === "command") return selectIn(fk, value || "", D("world_actions").map((a) => [a.id, a.id + "  ·  " + label(a)]).concat((S.forms ? allCommands() : S.catalog.commands).map((c) => [c.command, c.command + "  ·  " + c.summary])), (v) => set(v));
   if (type === "event") return h("div", { class: "listrow", style: "margin:0;flex:1" }, selectIn(fk, value || "", allEventTypes(), (v) => set(v)),
     h("button", { title: "Declare a new shared event type and use it here. It appears in the world's Structure view too.", onclick: () => { const [id, extra] = declareEvent(); set(id, extra); } }, "+ New"));
   return textIn(fk, value, (v) => set(v), { class: "mono" });
@@ -1937,10 +1937,11 @@ function inspGraph(s) {
     executionAuthority(g),
     h("div", {}, removeButton("Remove progression"))];
 }
-// What a progression carries out itself (NEXUS 14), and the migration for content written before requests named
-// their actor (omen dd0c9d9), which sent such a request to the world.
+// What a progression carries out itself (NEXUS 14, ED-A020), and the migration for content written before requests
+// named their actor (omen dd0c9d9), which sent such a request to the world.
 const EXECUTION_HELP = "A request that asks the world to act in an actor's name is that actor's to decide: it goes to the actor's decision authority, and reaches the world only if accepted. "
-  + "What must happen whatever the actor decides is assigned here: this progression then carries those operations out itself for those actors, and its requests for them go straight to the world. "
+  + "What must happen whatever the actor decides is assigned here: this progression then carries those operations (built-in commands or authored world actions) out itself for those actors. "
+  + "At the world, the composition registers a disjoint operation partition and carries its fencing epoch, so the request commits past the actor's decision lease while the actor's decision authority still governs its other operations (and is fenced from the assigned ones while the assignment stands). "
   + "Migration: content written before requests named their actor sent them to the world, and now each is refused (NO_DECISION_HANDLER) unless it is assigned here or the game's host gives the agency a decision point that decides it.";
 // The assignments a progression holds (each an authority scope with authority execution and this progression as its
 // holder: one shape, the one NEXUS reads, also edited in the authority scope's own form), and each of its requests

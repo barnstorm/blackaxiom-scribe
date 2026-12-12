@@ -69,17 +69,25 @@ write one shape, NEXUS's: an `authority_scopes` entry `{"authority": "execution"
 "operations": [<action>...], "actors": [<actor>...]}`, `actors` left out for any actor (a request whose actor is a role
 needs that), an actor named by its agent id or its world entity. It is exported in the symbol file as it stands, and the
 host library's `Session::open` gives that file to NEXUS's `Composition::declare_operations`, so `scribe run` honours it
-(tested). The bundle carries the same symbol file; another host honours the assignment when it gives the vocabulary to
-`declare_operations` in the same way, and a GDScript host reads the same entry as data. `scribe validate` (and the studio) ask NEXUS itself: every
-assigning scope is declared through `declare_operations`, so what NEXUS would refuse at session open is an error at the
-scope in NEXUS's code (`INVALID_SCHEMA`, `UNKNOWN_REFERENCE`, `DUPLICATE_CONFLICT` for a second holder), and the export
-is refused with it. Two warnings at the beat: `NO_EXECUTION_AUTHORITY`, a request that names an actor, is not covered
-and that nothing in the project decides (only a decision point the host gives the agency takes up a narrative request,
-and a `scribe run` has none), naming the request, the actor and the two ways to resolve it; and `UNREGISTERED_ACTION`, a
+(tested). At the world, an assigned progression's request for a leased actor takes a disjoint operation partition
+(`core:register_decision_provider` with `operations`, ED-A020; nexus `9170fdf`, edict `727abad`) and carries that
+partition's fencing epoch on the intent (NEXUS 9, I-14): both built-in commands and authored world actions (registered
+by EDICT in `World::describe().schemas` since edict `9470558`, and offered directly in a beat's `request_world_action`
+control) commit past the actor's whole-actor decision lease across save and load, while the actor's decision authority
+still governs its other operations and is fenced (`NOT_AUTHORISED`) from committing the assigned one; releasing the
+authority revokes the partition (`core:revoke_decision_provider`) before the next commit. The bundle carries the same
+symbol file; another host honours the assignment when it gives the vocabulary to `declare_operations` in the same way,
+and a GDScript host reads the same entry as data. `scribe validate` (and the studio) ask NEXUS itself, with the
+project's actor-entity identities registered: every assigning scope is declared through `declare_operations`, so what
+NEXUS would refuse at session open is an error at the scope in NEXUS's code (`INVALID_SCHEMA`, `UNKNOWN_REFERENCE`,
+`DUPLICATE_CONFLICT` for a second holder, including across an actor's world entity and agent id), and the export is
+refused with it. Two warnings at the beat: `NO_EXECUTION_AUTHORITY`, a request that names an actor, is not covered and
+that nothing in the project decides (only a decision point the host gives the agency takes up a narrative request, and
+a `scribe run` has none), naming the request, the actor and the two ways to resolve it; and `UNREGISTERED_ACTION`, a
 request for an action the world does not register among the action schemas it declares (asked of EDICT's own
-descriptor), which the composition refuses `UNKNOWN_REFERENCE` before anyone is asked. A living run's report gives each
-request's routing outcome (`narrative_results[].outcome`, for example `refused:NO_DECISION_HANDLER`). Tests:
-`tests/execution_authority.rs`.
+descriptor, for example a `host_action` or an action meant for another world provider), which the composition refuses
+`UNKNOWN_REFERENCE` before anyone is asked. A living run's report gives each request's routing outcome
+(`narrative_results[].outcome`, for example `refused:NO_DECISION_HANDLER`). Tests: `tests/execution_authority.rs`.
 
 **Migration (GEN-06): content written before requests named their actor.** Before omen `dd0c9d9` (2026-12-06) a
 request's `actor_id` stayed inside its parameters, and the composition sent the request to the world as an opportunity.
@@ -87,10 +95,10 @@ Now it is put to the named actor's decision authority, and with nothing to decid
 `NO_DECISION_HANDLER` and its beat ends without the world acting (the Corvasse weekly gallows). For each request
 `scribe validate` reports as `NO_EXECUTION_AUTHORITY`, choose: if it must happen whatever the actor decides, assign its
 progression the execution authority (the **Assign** button, or an authority scope as above); if it is the actor's to
-decide, the game's host gives the agency a decision point that accepts or declines it. Separately, since nexus
-`45a6377` (2026-12-09) a request is taken only under an action schema the world registers, and EDICT registers its own
-commands and `core:emit`, not a world action a project defines: a request for one is reported `UNREGISTERED_ACTION`
-and does not reach EDICT until EDICT registers its world actions (an EDICT change, not content's).
+decide, the game's host gives the agency a decision point that accepts or declines it. Since edict `9470558`, nexus
+`9170fdf` and edict `727abad`, EDICT registers every authored world action among its action schemas and partitioned
+execution leases let an assigned progression commit those world actions for leased actors; `UNREGISTERED_ACTION` now
+fires only for requests naming an action the world does not register (such as a `host_action`).
 
 **Actor forms from the same catalogue.** The actors view's forms for sensor rules, inference rules, activities,
 routines and decision profiles (with their goal and plan stages), the fields the goal, action, actor and archetype

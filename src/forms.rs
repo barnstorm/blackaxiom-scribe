@@ -444,10 +444,10 @@ fn shared_kinds() -> Vec<Value> {
             Value::map([("label", s("New authority scope"))]),
             vec![
                 done(with(
-                    field("authority", "Assigns", "select", "Execution: its holder carries out these operations itself for these actors, whatever they decide (NEXUS 14). Empty: it assigns nothing, and is only a name."),
+                    field("authority", "Assigns", "select", "Execution: its holder carries out these operations itself for these actors, whatever they decide (NEXUS 14); the composition registers a disjoint operation partition at the world so those requests commit past the actor's decision lease while the actor keeps its other operations. Empty: it assigns nothing, and is only a name."),
                     vec![("options", options(&[("", "nothing: a name only"), ("execution", "execution authority")]))],
                 )),
-                done(with(field("holder", "Held by", "pick", "A progression, by its identifier: its requests for these operations naming these actors go straight to the world instead of to the actor's decision authority."), vec![("opts", s("graphs")), ("blank", true.into())])),
+                done(with(field("holder", "Held by", "pick", "A progression, by its identifier: its requests for these operations naming these actors go straight to the world under the partition's fencing epoch instead of to the actor's decision authority."), vec![("opts", s("graphs")), ("blank", true.into())])),
                 done(with(field("operations", "Operations", "list", "Comma-separated world actions (action symbols) it assigns."), vec![("blank", true.into())])),
                 done(with(field("actors", "For actors", "list", "Comma-separated actors, by actor or by world entity. Empty: any actor a request names."), vec![("blank", true.into())])),
             ],
