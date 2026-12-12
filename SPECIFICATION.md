@@ -436,8 +436,9 @@ All applicable acceptance tests shall pass. Publish the source schemas, CLI refe
 
 Added 2026-12-10 for BA-CAR-001 SC-03 under the owner's ruling D9 (`blackaxiom-nexus/ARCHITECTURE.md`), which puts
 every exit criterion of the list in scope. SC-03 is an enhancement (class E): it changes no runtime semantics. The
-text states the contract as built in `src/generate.rs` and tested in `tests/generation.rs`. The owner's approval of
-this text is recorded in the decisions record when given.
+text states the contract as built in `src/generate.rs` and tested in `tests/generation.rs`. Approved by the project
+owner on 2026-12-10 under D10 (`audit/ba-car-001/BA-CAR-001-decisions.md`; approved after implementation, as D10
+records).
 
 ### 31.1 Purpose and boundaries
 
