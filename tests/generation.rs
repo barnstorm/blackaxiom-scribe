@@ -923,3 +923,142 @@ fn entries_with_findings_never_leak_partial_or_dependent_changes() {
         assert!(p.changes.is_empty(), "conflicting sole graph must not leak modules/narrative: {:?}", p.changes);
     }
 }
+
+/// SC-03.T3 ("A user can review, accept or reject the proposed changes. Accepted content exports and runs without the
+/// generation tool") and SCRIBE 31 CG-003, CG-014, CG-017. Proves that:
+/// - every change referencing a generated predicate lists `predicates/<fact>` in `requires`, so partial acceptance
+///   omitting it is refused `MISSING_REQUIREMENT` (Probe P5) and never writes an unexportable project;
+/// - `apply_in` refuses newly introduced unresolved references (`build.unresolved`) under `VALIDATION_FAILED`;
+/// - all CG-014 refusals (`CONFLICT`, `UNSUPPORTED_CHANGE`, `NOT_A_PROJECT`) are enforced with the document unchanged;
+/// - CLI `scribe generate` exits 1 when the design has findings (CG-017) and exits 2 on refusals.
+#[test]
+fn partial_acceptance_enforces_predicate_requirements_and_exportability_and_all_cg014_refusals() {
+    let (base, design) = (base(), design());
+    let p = generate::propose(&base, &design);
+    assert_eq!(p.errors(), 0, "{:?}", p.diagnostics);
+
+    // Every change that references `occupied` must list `predicates/occupied` in `requires`.
+    let requires_of = |id: &str| -> Vec<String> {
+        let c = p.changes.iter().find(|c| text(c, "id") == id).unwrap_or_else(|| panic!("missing change {id}"));
+        list(c, "requires").iter().filter_map(Value::as_str).map(str::to_string).collect()
+    };
+    for consumer in [
+        "entity_types/example:warehouse",
+        "entities/warehouse:north",
+        "world_actions/example:break_in",
+        "actions/action:break_in",
+        "goals/goal:take_store",
+        "actors/agent:mara",
+    ] {
+        let reqs = requires_of(consumer);
+        assert!(
+            reqs.iter().any(|r| r == "predicates/occupied"),
+            "{consumer} must require predicates/occupied, got requires={reqs:?}"
+        );
+    }
+
+    // ---- Probe P5: partial acceptance omitting `predicates/occupied` is refused MISSING_REQUIREMENT.
+    let all_except_pred: Vec<String> = change_ids(&p).into_iter().filter(|id| id != "predicates/occupied").collect();
+    let refused = generate::apply_in(None, &base, &p, &Decision::Accept(all_except_pred.clone())).unwrap_err();
+    assert_eq!(text(&refused, "code"), "MISSING_REQUIREMENT", "{refused:?}");
+    assert!(list(&refused, "needs").iter().any(|n| n.as_str() == Some("predicates/occupied")), "{refused:?}");
+
+    // Accepting only entity_types/example:warehouse without predicates/occupied is also refused MISSING_REQUIREMENT.
+    let refused_et = generate::apply_in(None, &base, &p, &Decision::Accept(vec!["entity_types/example:warehouse".into()])).unwrap_err();
+    assert_eq!(text(&refused_et, "code"), "MISSING_REQUIREMENT", "{refused_et:?}");
+    assert!(list(&refused_et, "needs").iter().any(|n| n.as_str() == Some("predicates/occupied")), "{refused_et:?}");
+
+    // Through the real CLI: `--accept --only` omitting `predicates/occupied` exits 2 and leaves project.json unchanged.
+    let dir = temp("partial-p5");
+    std::fs::write(dir.join("project.json"), scribe::workspace::pretty(&base)).unwrap();
+    let prop_file = dir.join("proposal.json");
+    std::fs::write(&prop_file, scribe::workspace::pretty(&p.to_value())).unwrap();
+    let before_bytes = std::fs::read(dir.join("project.json")).unwrap();
+    let scribe_cli = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_scribe")).args(args).output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
+    };
+    let only_csv = all_except_pred.join(",");
+    let (code, _, err) = scribe_cli(&["generate", dir.to_str().unwrap(), "--accept", prop_file.to_str().unwrap(), "--only", &only_csv]);
+    assert_eq!(code, Some(2), "CLI must refuse partial acceptance missing predicates/occupied: {err}");
+    assert!(err.contains("MISSING_REQUIREMENT") && err.contains("predicates/occupied"), "{err}");
+    assert_eq!(std::fs::read(dir.join("project.json")).unwrap(), before_bytes, "refusal must leave project.json unchanged");
+
+    // ---- Even if `requires` were stripped from a resealed proposal, `apply_in` refuses newly introduced
+    // `build.unresolved` under `VALIDATION_FAILED` so no accepted project can fail `scribe export`.
+    let mut stripped = p.clone();
+    for c in &mut stripped.changes {
+        if let Value::Map(m) = c {
+            m.insert("requires".into(), Value::List(vec![]));
+        }
+    }
+    stripped.seal();
+    let refused_unres = generate::apply_in(Some(&dir), &base, &stripped, &Decision::Accept(all_except_pred)).unwrap_err();
+    assert_eq!(text(&refused_unres, "code"), "VALIDATION_FAILED", "{refused_unres:?}");
+    assert!(
+        list(&refused_unres, "diagnostics").iter().any(|d| text(d, "message").contains("occupied")),
+        "VALIDATION_FAILED diagnostics must name unresolved predicate `occupied`: {refused_unres:?}"
+    );
+
+    // Accepting the valid partial subset WITH predicates/occupied succeeds and exports cleanly.
+    let valid_partial = "entity_types/example:warehouse,predicates/occupied,resources/example:tools,entities/warehouse:north";
+    let (code, out, err) = scribe_cli(&["generate", dir.to_str().unwrap(), "--accept", prop_file.to_str().unwrap(), "--only", valid_partial]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    let (code, out, err) = scribe_cli(&["export", dir.to_str().unwrap()]);
+    assert_eq!(code, Some(0), "accepted partial project must export cleanly: {out}{err}");
+
+    // ---- CG-014 refusals: CONFLICT, UNSUPPORTED_CHANGE, NOT_A_PROJECT.
+    // CONFLICT: adding an entry whose id already exists in the section.
+    {
+        let mut conflict = p.clone();
+        conflict.changes = vec![parse(
+            r#"{"id": "entity_types/example:person", "op": "add", "section": "entity_types", "entry_id": "example:person",
+                "package": "world", "engine": "edict", "from": "nouns/0", "requires": [],
+                "entry": {"id": "example:person", "label": "Duplicate", "holds_resources": false, "attributes": []}}"#,
+        )];
+        conflict.seal();
+        let err = generate::apply_in(None, &base, &conflict, &Decision::AcceptAll).unwrap_err();
+        assert_eq!(text(&err, "code"), "CONFLICT", "{err:?}");
+    }
+    // CONFLICT: target section is not a map (`modules`) or `generated` is not a list.
+    {
+        let mut bad_generated = base.clone();
+        set(&mut bad_generated, &["generated"], Value::Str("not-a-list".into()));
+        let mut prop = generate::propose(&bad_generated, &design);
+        prop.seal();
+        let err = generate::apply_in(None, &bad_generated, &prop, &Decision::AcceptAll).unwrap_err();
+        assert_eq!(text(&err, "code"), "CONFLICT", "{err:?}");
+    }
+    // UNSUPPORTED_CHANGE: change op is neither "add" nor "set".
+    {
+        let mut unsupported = p.clone();
+        set(&mut unsupported.changes[0], &["op"], "delete".into());
+        unsupported.seal();
+        let err = generate::apply_in(None, &base, &unsupported, &Decision::AcceptAll).unwrap_err();
+        assert_eq!(text(&err, "code"), "UNSUPPORTED_CHANGE", "{err:?}");
+    }
+    // NOT_A_PROJECT: document is not a JSON object.
+    {
+        let not_project = Value::List(vec![]);
+        let mut prop = p.clone();
+        set(&mut prop.provenance, &["base", "doc_hash"], json::hash(&not_project).as_str().into());
+        prop.seal();
+        let err = generate::apply_in(None, &not_project, &prop, &Decision::AcceptAll).unwrap_err();
+        assert_eq!(text(&err, "code"), "NOT_A_PROJECT", "{err:?}");
+    }
+
+    // ---- CG-017: CLI `scribe generate` exits 1 when the design produces findings, leaving project.json untouched.
+    std::fs::write(dir.join("project.json"), &before_bytes).unwrap();
+    let bad_design = dir.join("bad_design.json");
+    let bad_prop = dir.join("bad_proposal.json");
+    let mut bad = design.clone();
+    push(&mut bad, "places", r#"{"name": "ghost_place", "noun": "nonexistent_noun", "facts": {}}"#);
+    std::fs::write(&bad_design, json::encode(&bad)).unwrap();
+    let (code, out, err) = scribe_cli(&["generate", dir.to_str().unwrap(), bad_design.to_str().unwrap(), "--out", bad_prop.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "CLI generate with findings must exit 1 (CG-017): out={out} err={err}");
+    assert!(out.contains("UNRESOLVED_REFERENCE"), "{out}");
+    assert!(bad_prop.exists(), "proposal file is still written on findings");
+    assert_eq!(std::fs::read(dir.join("project.json")).unwrap(), before_bytes, "proposing with findings leaves project.json unchanged");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
