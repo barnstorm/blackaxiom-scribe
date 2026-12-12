@@ -554,3 +554,191 @@ fn the_specification_section_names_every_format_key_diagnostic_and_refusal_the_g
         assert!(named(key), "section 31 names the provenance field `{key}`");
     }
 }
+
+/// SC-03.T1 ("A structured input produces linked definitions in at least two engine packages without duplicate symbol
+/// identities"), SCRIBE 31 CG-011, CG-019 ("In a project that imports packages, the generator shall resolve the
+/// design's names against what the imports define (section 4), and shall not propose an imported definition again"),
+/// and guidance AA-021/AA-022. Exercises `propose_in`, `apply_in`, and the `scribe generate` CLI against a project
+/// importing `shared:base` across every reference site (unit, entity type in places/actors/developments, resource,
+/// and events in actions/developments).
+#[test]
+fn imported_symbols_are_linked_as_import_without_duplicate_proposals() {
+    let dir = temp("imports-t1");
+    let base_src = dir.join("shared_base");
+    std::fs::create_dir_all(&base_src).unwrap();
+    let shared_base = parse(
+        r#"{
+  "format": "scribe.project", "format_version": 1,
+  "project": {"id": "shared:base", "version": "1.0.0", "label": "Shared Base", "world_id": "base", "seed": 1, "profile": "minimal"},
+  "modules": {"world": false, "narrative": false, "actors": false},
+  "units": [{"id": "sack", "label": "Sack"}],
+  "entity_types": [
+    {"id": "shared:holder", "label": "Holder", "holds_resources": true, "attributes": [{"key": "ready", "type": "bool"}]},
+    {"id": "shared:courier", "label": "Courier", "holds_resources": false, "attributes": []},
+    {"id": "shared:beacon", "label": "Beacon", "holds_resources": false, "attributes": []}
+  ],
+  "predicates": [{"id": "ready", "type": "bool"}],
+  "resources": [{"id": "shared:grain", "label": "Grain", "unit": "sack"}],
+  "event_types": [
+    {"id": "shared:arrived", "label": "Arrived", "fields": [{"name": "target", "kind": "entity"}]},
+    {"id": "shared:cleared", "label": "Cleared", "fields": []}
+  ]
+}"#,
+    );
+    std::fs::write(base_src.join("project.json"), scribe::workspace::pretty(&shared_base)).unwrap();
+    scribe::export(&base_src, &shared_base).unwrap();
+
+    // Project importing shared:base from packages/base and owning one local unit (`crate`).
+    let proj_dir = dir.join("port");
+    let pkg_dst = proj_dir.join("packages/base");
+    std::fs::create_dir_all(&pkg_dst).unwrap();
+    for e in std::fs::read_dir(base_src.join("dist")).unwrap() {
+        let e = e.unwrap();
+        std::fs::copy(e.path(), pkg_dst.join(e.file_name())).unwrap();
+    }
+    let proj_doc = parse(
+        r#"{
+  "format": "scribe.project", "format_version": 1,
+  "project": {"id": "local:port", "version": "0.1.0", "label": "Port", "world_id": "port", "seed": 2, "profile": "minimal"},
+  "modules": {"world": true, "narrative": false, "actors": false},
+  "imports": [{"package": "shared:base", "version": "1.0.0", "path": "packages/base"}],
+  "entity_types": [], "relationship_kinds": [],
+  "units": [{"id": "crate", "label": "Crate"}],
+  "resources": [], "predicates": [], "event_types": [],
+  "entities": [], "relationships": [], "rules": [], "checks": [], "scenarios": [], "world_actions": [],
+  "graphs": [], "trials": [], "needs": [], "goals": [], "actions": [], "archetypes": [], "actors": [], "actor_runs": [],
+  "perception": [], "living_runs": []
+}"#,
+    );
+    std::fs::write(proj_dir.join("project.json"), scribe::workspace::pretty(&proj_doc)).unwrap();
+
+    // Design referencing every imported symbol without restatement (each of the seven reference sites has its own
+    // imported symbol: unit, place entity_type, place resource, action event, actor entity_type, development event,
+    // development entity_type), plus the local unit `crate`.
+    let design = parse(
+        r#"{
+  "format": "scribe.design", "format_version": 1,
+  "source": {"title": "Port arrivals", "ref": "docs/port.md"},
+  "namespace": "port",
+  "resources": [
+    {"name": "tools", "label": "Tools", "unit": "sack"},
+    {"name": "parts", "label": "Parts", "unit": "crate"}
+  ],
+  "places": [
+    {"name": "depot", "noun": "shared:holder", "facts": {"ready": false}, "holds": {"shared:grain": 4, "tools": 1}}
+  ],
+  "actions": [
+    {"name": "receive", "label": "Receive", "event": "shared:arrived", "target": "shared:holder",
+     "requires": {"ready": false}, "sets": {"ready": true}}
+  ],
+  "actors": [
+    {"name": "keeper", "noun": "shared:courier", "archetype": "keeper", "believes": {"depot.ready": false}}
+  ],
+  "goals": [
+    {"name": "ready_depot", "label": "Ready the depot", "for": "keeper", "wants": {"depot.ready": true}, "urgency": 100}
+  ],
+  "developments": [
+    {"name": "delivery", "label": "Delivery",
+     "roles": [
+       {"name": "site", "noun": "shared:holder", "is": "depot"},
+       {"name": "signal", "noun": "shared:beacon"}
+     ],
+     "steps": [
+       {"name": "log_arrival", "label": "Log arrival", "when": {"event": "shared:arrived"}, "with": ["site"],
+        "request": {"event": "shared:cleared"}, "outcome": "logged"}
+     ]}
+  ]
+}"#,
+    );
+    let design_file = dir.join("design.json");
+    let proposal_file = dir.join("proposal.json");
+    std::fs::write(&design_file, json::encode(&design)).unwrap();
+
+    let p = generate::propose_in(Some(&proj_dir), &proj_doc, &design);
+    assert_eq!(p.errors(), 0, "{:?}", p.diagnostics);
+    let ids = change_ids(&p);
+    // No imported symbol is proposed again (CG-019).
+    for imported_change in [
+        "units/sack",
+        "entity_types/shared:holder",
+        "entity_types/shared:courier",
+        "entity_types/shared:beacon",
+        "predicates/ready",
+        "resources/shared:grain",
+        "event_types/shared:arrived",
+        "event_types/shared:cleared",
+    ] {
+        assert!(!ids.iter().any(|i| i == imported_change), "imported {imported_change} must not be re-proposed: {ids:?}");
+    }
+    let link = |kind: &str, id: &str| {
+        p.links
+            .iter()
+            .find(|l| text(l, "kind") == kind && text(l, "symbol") == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("no link for {kind} {id}: {:?}", p.links))
+    };
+    let strings = |v: &Value, k: &str| -> Vec<String> { list(v, k).iter().filter_map(Value::as_str).map(str::to_string).collect() };
+    for (kind, id) in [
+        ("unit", "sack"),
+        ("entity_type", "shared:holder"),
+        ("entity_type", "shared:courier"),
+        ("entity_type", "shared:beacon"),
+        ("resource", "shared:grain"),
+        ("event", "shared:arrived"),
+        ("event", "shared:cleared"),
+    ] {
+        let l = link(kind, id);
+        assert_eq!(text(&l, "defined_by"), "import", "{kind} {id} comes from shared:base import, not project: {l:?}");
+    }
+    assert!(strings(&link("entity_type", "shared:holder"), "used_by").iter().any(|u| u == "entities/holder:depot"));
+    assert!(strings(&link("entity_type", "shared:courier"), "used_by").iter().any(|u| u == "entities/courier:keeper"));
+    assert!(strings(&link("entity_type", "shared:beacon"), "used_by").iter().any(|u| u == "graphs/port:delivery"));
+    // Local project symbol still attributes to "project".
+    assert_eq!(text(&link("unit", "crate"), "defined_by"), "project");
+
+    // Review text distinguishes import vs project.
+    let review = p.review();
+    for line in [
+        "= unit sack is the import's",
+        "= entity_type shared:holder is the import's",
+        "= entity_type shared:courier is the import's",
+        "= entity_type shared:beacon is the import's",
+        "= resource shared:grain is the import's",
+        "= event shared:arrived is the import's",
+        "= event shared:cleared is the import's",
+        "= unit crate is the project's",
+    ] {
+        assert!(review.contains(line), "review missing {line:?}:\n{review}");
+    }
+
+    // CLI generate propose + accept + export through real binary.
+    let scribe_cli = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_scribe")).args(args).output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
+    };
+    let (code, out, err) = scribe_cli(&["generate", proj_dir.to_str().unwrap(), design_file.to_str().unwrap(), "--out", proposal_file.to_str().unwrap(), "--json"]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert_eq!(parse(&out), p.to_value(), "CLI proposal matches propose_in");
+
+    let applied = generate::apply_in(Some(&proj_dir), &proj_doc, &p, &Decision::AcceptAll).unwrap();
+    assert_eq!(duplicate_ids(&applied.doc), Vec::<String>::new());
+
+    let (code, out, err) = scribe_cli(&["generate", proj_dir.to_str().unwrap(), "--accept", proposal_file.to_str().unwrap()]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    let (code, out, err) = scribe_cli(&["export", proj_dir.to_str().unwrap()]);
+    assert_eq!(code, Some(0), "{out}{err}");
+
+    // Exported packages load standalone with NEXUS, EDICT, ANIMUS, OMEN without SCRIBE.
+    let dist = proj_dir.join("dist");
+    let read_dist = |f: &str| parse(&std::fs::read_to_string(dist.join(f)).unwrap());
+    let mut vocab = nexus::Vocabulary::new();
+    vocab.add_file(&read_dist("port.symbols.json")).unwrap();
+    assert_eq!(vocab.get(SymbolKind::Unit, "sack").unwrap().owner, "shared:base");
+    assert_eq!(vocab.get(SymbolKind::EntityType, "shared:holder").unwrap().owner, "shared:base");
+    assert_eq!(vocab.get(SymbolKind::Unit, "crate").unwrap().owner, "local:port");
+    edict::WorldPackage::from_value(&read_dist("port.edictpack.json")).unwrap().instantiate(false).unwrap();
+    animus::content::AgentPackage::from_value(&read_dist("port.animuspack.json")).unwrap().instantiate().unwrap();
+    omen::load::content_pack(&read_dist("port.cngpack.json")).unwrap();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -338,6 +338,16 @@ impl<'a> Gen<'a> {
         self.used.entry((kind.as_str(), id.to_string())).or_default().insert(by.to_string());
     }
 
+    /// Records that a change uses a shared symbol, attributing it to the change that defines it or its true
+    /// origin (`"import"` or `"project"`).
+    fn link_def(&mut self, kind: SymbolKind, section: &str, def: &Def, by: &str) {
+        let origin = self.origin(section, &def.id);
+        self.defined
+            .entry((kind.as_str(), def.id.clone()))
+            .or_insert_with(|| def.change.clone().unwrap_or_else(|| origin.to_string()));
+        self.link(kind, &def.id, by);
+    }
+
     /// Proposes an entry for a section, unless the project already has that id: exactly (linked) or differently
     /// (an incompatible assumption at `from`, and the project's stays).
     fn add(&mut self, section: &str, entry: Value, from: &str, requires: &[Option<String>]) -> Added {
@@ -680,8 +690,7 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
         match g.add("resources", entry, &at, &[unit_def.as_ref().and_then(|u| u.change.clone())]) {
             Added::Change(c) => {
                 if let Some(u) = &unit_def {
-                    g.defined.entry((SymbolKind::Unit.as_str(), u.id.clone())).or_insert_with(|| u.change.clone().unwrap_or_else(|| "project".into()));
-                    g.link(SymbolKind::Unit, &u.id, &c);
+                    g.link_def(SymbolKind::Unit, "units", u, &c);
                 }
                 resources.insert(name.to_string(), Def { id, change: Some(c) });
             }
@@ -768,11 +777,9 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
         let change = match g.add("entities", entry, &at, &needs) {
             Added::Change(c) => {
                 g.assume("entity_ids", "a place is given the id noun:name", &c);
-                g.defined.entry((SymbolKind::EntityType.as_str(), kind.def.id.clone())).or_insert_with(|| kind.def.change.clone().unwrap_or_else(|| "project".into()));
-                g.link(SymbolKind::EntityType, &kind.def.id, &c);
+                g.link_def(SymbolKind::EntityType, "entity_types", &kind.def, &c);
                 for r in &held_ids {
-                    g.defined.entry((SymbolKind::Resource.as_str(), r.id.clone())).or_insert_with(|| r.change.clone().unwrap_or_else(|| "project".into()));
-                    g.link(SymbolKind::Resource, &r.id, &c);
+                    g.link_def(SymbolKind::Resource, "resources", r, &c);
                 }
                 Some(c)
             }
@@ -856,8 +863,7 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
         let world_change = match g.add("world_actions", world_entry, &at, &[ev.def.change.clone(), kind.def.change.clone()]) {
             Added::Change(c) => {
                 g.assume("world_action", "an action reaches the world as the world action named for its event: the world emits the event when the required facts hold of the target, and sets the facts the action sets", &c);
-                g.defined.entry((SymbolKind::Event.as_str(), ev.def.id.clone())).or_insert_with(|| ev.def.change.clone().unwrap_or_else(|| "project".into()));
-                g.link(SymbolKind::Event, &ev.def.id, &c);
+                g.link_def(SymbolKind::Event, "event_types", &ev.def, &c);
                 Some(c)
             }
             Added::Linked => None,
@@ -877,7 +883,7 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
         ]);
         if let Added::Change(c) = g.add("actions", actor_entry, &at, &[world_change.clone(), module]) {
             g.assume("actor_action", "an actor finds a target for an action among the things it believes the action's first required fact of, and expects the action to set what the design says it sets", &c);
-            g.link(SymbolKind::Event, &ev.def.id, &c);
+            g.link_def(SymbolKind::Event, "event_types", &ev.def, &c);
             g.link(SymbolKind::Action, &ev.def.id, &c);
             if by.is_empty() {
                 g.assume("action_by", "an action that names no archetype may be taken by every archetype of the design", &c);
@@ -977,8 +983,7 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
                 let entry = Value::map([("id", id.as_str().into()), ("type", kind.def.id.as_str().into()), ("attrs", Value::Map(BTreeMap::new())), ("balances", Value::Map(BTreeMap::new()))]);
                 match g.add("entities", entry, &at, &[kind.def.change.clone()]) {
                     Added::Change(c) => {
-                        g.defined.entry((SymbolKind::EntityType.as_str(), kind.def.id.clone())).or_insert_with(|| kind.def.change.clone().unwrap_or_else(|| "project".into()));
-                        g.link(SymbolKind::EntityType, &kind.def.id, &c);
+                        g.link_def(SymbolKind::EntityType, "entity_types", &kind.def, &c);
                         Def { id, change: Some(c) }
                     }
                     Added::Linked => Def { id, change: None },
@@ -1217,12 +1222,10 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
                 g.assume("deadline", "an obligation that states no deadline has 20 ticks", &c);
             }
             for e in &uses_events {
-                g.defined.entry((SymbolKind::Event.as_str(), e.id.clone())).or_insert_with(|| e.change.clone().unwrap_or_else(|| "project".into()));
-                g.link(SymbolKind::Event, &e.id, &c);
+                g.link_def(SymbolKind::Event, "event_types", e, &c);
             }
             for t in &uses_types {
-                g.defined.entry((SymbolKind::EntityType.as_str(), t.id.clone())).or_insert_with(|| t.change.clone().unwrap_or_else(|| "project".into()));
-                g.link(SymbolKind::EntityType, &t.id, &c);
+                g.link_def(SymbolKind::EntityType, "entity_types", t, &c);
             }
         }
     }
