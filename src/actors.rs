@@ -242,7 +242,7 @@ fn package_value(doc: &Value) -> Value {
             }
         }
         if let Some(Value::Map(f)) = doc.get("fidelity") {
-            if !list(doc.get("fidelity").unwrap_or(&Value::Null), "rules").is_empty() || f.get("profiles").and_then(Value::as_map).map_or(false, |p| !p.is_empty()) {
+            if !f.is_empty() {
                 let mut policy = f.clone();
                 policy.insert("rules".into(), Value::List(list(doc.get("fidelity").unwrap_or(&Value::Null), "rules").iter().map(|r| crate::world::compile::without(r, &["label", "note"])).collect()));
                 m.insert("fidelity".into(), Value::Map(policy));
@@ -456,6 +456,19 @@ pub fn compile(doc: &Value) -> ActorsCompiled {
             }
         }
     }
+    if let Some(f) = doc.get("fidelity").filter(|x| **x != Value::Null) {
+        if !matches!(f, Value::Map(_)) {
+            push(Severity::Error, "editor", "fidelity".into(), "fidelity must be an object".into());
+        } else {
+            for key in ["hysteresis", "min_residence_ticks"] {
+                if let Some(x) = f.get(key).filter(|x| **x != Value::Null) {
+                    if !whole(x) {
+                        push(Severity::Error, "editor", format!("fidelity/{key}"), "must be a whole number".into());
+                    }
+                }
+            }
+        }
+    }
 
     // Rules for who becomes an actor during a run: one definition, the host's (blackaxiom_host::PromotionRule, the
     // data the session answers its promotion question from); SCRIBE validates the references: the roster must have
@@ -515,7 +528,8 @@ pub fn compile(doc: &Value) -> ActorsCompiled {
     }
 
     // The runtime parses and validates its own format.
-    let package = match AgentPackage::from_value(&package_value(doc)) {
+    let raw = package_value(doc);
+    let package = match AgentPackage::from_value(&raw) {
         Ok(p) => {
             for issue in p.validate() {
                 push(if issue.error { Severity::Error } else { Severity::Warning }, "runtime", doc_path(doc, &issue.path), issue.message);
@@ -524,7 +538,18 @@ pub fn compile(doc: &Value) -> ActorsCompiled {
         }
         // A load error names its place when the loader could (`details.path`, `inference_rules/0`): the author is taken there.
         Err(e) => {
-            let path = e.details.get("path").and_then(Value::as_str).map(|p| doc_path(doc, p)).unwrap_or_else(|| "actors".into());
+            let path = e
+                .details
+                .get("path")
+                .and_then(Value::as_str)
+                .map(|p| doc_path(doc, p))
+                .unwrap_or_else(|| {
+                    if raw.get("fidelity").is_some_and(|f| animus::FidelityPolicy::from_value(f).err().is_some_and(|fe| fe.message == e.message)) {
+                        "fidelity".into()
+                    } else {
+                        "actors".into()
+                    }
+                });
             push(Severity::Error, "runtime", path, e.message);
             None
         }

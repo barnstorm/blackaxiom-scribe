@@ -1975,3 +1975,165 @@ fn an_actors_only_project_defines_its_shared_names_in_the_actors_view_and_export
     assert_eq!(belief(&k, "cook:1", "cook:1", "insulted").map(|b| b.0), Some(Value::Bool(true)));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ----------------------------------------------------------------------------- SC-01.T1 & SC-01.T3 fidelity without rules/profiles
+
+/// SC-01.T1 ("Each approved capability has a tracked authoring fixture that creates, edits, validates, saves and
+/// exports its definition") and SC-01.T2 ("The corresponding engine loads the exported package without SCRIBE. The
+/// fixture demonstrates the expected runtime behavior") for fidelity settings authored with no rules and no per-profile
+/// overrides (ANIMUS 12.1). Setting `default`, `min_residence_ticks`, and `hysteresis` in the studio's Perception and
+/// detail form without adding any rule or ticking any profile checkbox must validate, save, export into
+/// `.animuspack.json`, and take effect on ANIMUS alone.
+#[test]
+fn fidelity_default_or_invalid_without_rules_or_profiles_t1_authors_exports_and_runs_on_animus() {
+    let (dir, mut studio) = studio_with_names("fidelity-defaults-only", &[], &[], &[], &[]);
+    let mut steps = archetype_steps("local:scout", "", &["scout:1"]);
+    steps.extend([
+        pick_life_settings(),
+        set("ls.def", "event_based"),
+        set("ls.res", "5"),
+        set("ls.hys", "150"),
+    ]);
+    drive(&mut studio, steps);
+
+    // Saved on disk, and validated/exported through both studio and CLI without losing fidelity.
+    let saved = Project::load(&dir).unwrap().doc;
+    let saved_fid = saved.get("fidelity").expect("project.json holds authored fidelity");
+    assert_eq!(text(saved_fid, "default"), "event_based");
+    assert_eq!(saved_fid.get("min_residence_ticks"), Some(&Value::Int(5)));
+    assert_eq!(saved_fid.get("hysteresis"), Some(&Value::Int(150)));
+    assert!(list(saved_fid, "rules").is_empty());
+
+    let (pkg, _) = validate_and_export(&mut studio);
+    let fidelity = pkg.fidelity.clone().expect("exported .animuspack.json must carry authored fidelity even with empty rules and profiles");
+    assert_eq!(fidelity.default_profile, animus::FidelityProfile::EventBased);
+    assert_eq!(fidelity.min_residence_ticks, 5);
+    assert_eq!(fidelity.hysteresis, 150);
+    assert!(fidelity.profiles.is_empty());
+    assert!(fidelity.rules.is_empty());
+
+    // CLI validate and export agree with the studio.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_scribe")).args(["validate", dir.to_str().unwrap()]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stdout));
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_scribe")).args(["export", dir.to_str().unwrap()]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let animus_file = std::fs::read_dir(dir.join("dist")).unwrap().map(|e| e.unwrap().path()).find(|p| p.to_string_lossy().ends_with(".animuspack.json")).expect("CLI export wrote .animuspack.json");
+    let exported = json::parse(&std::fs::read_to_string(&animus_file).unwrap()).unwrap();
+    let cli_pkg = AgentPackage::from_value(&exported).unwrap();
+    assert_eq!(cli_pkg.fidelity, Some(fidelity.clone()));
+
+    // ANIMUS alone: min_residence_ticks == 5 holds the actor at its starting profile for ticks 1..=4, then moves it
+    // to the authored default profile `event_based` at tick 5.
+    let mut k = pkg.instantiate().unwrap();
+    for tick in 1..=4 {
+        k.step(tick, 100).unwrap();
+        assert_eq!(k.agents["scout:1"].fidelity, animus::FidelityProfile::Individual, "min_residence_ticks=5 holds scout:1 at tick {tick}");
+    }
+    k.step(5, 100).unwrap();
+    assert_eq!(k.agents["scout:1"].fidelity, animus::FidelityProfile::EventBased, "actor adopts authored default fidelity profile once min_residence_ticks elapses");
+    assert_eq!(k.fidelity.min_residence_ticks, 5, "kernel applies authored min_residence_ticks");
+    assert_eq!(k.fidelity_policy.as_ref().unwrap().hysteresis, 150, "kernel holds authored hysteresis");
+
+    // Edit in the page: change default and residence ticks, re-export, verify ANIMUS reflects the edit.
+    drive(&mut studio, vec![view(ACTORS), pick_life_settings(), set("ls.def", "aggregate"), set("ls.res", "2")]);
+    let (pkg2, _) = validate_and_export(&mut studio);
+    let f2 = pkg2.fidelity.clone().expect("edited fidelity stays in export");
+    assert_eq!((f2.default_profile, f2.min_residence_ticks, f2.hysteresis), (animus::FidelityProfile::Aggregate, 2, 150));
+    let mut k2 = pkg2.instantiate().unwrap();
+    k2.step(1, 100).unwrap();
+    assert_eq!(k2.agents["scout:1"].fidelity, animus::FidelityProfile::Individual, "min_residence_ticks=2 holds scout:1 at tick 1");
+    k2.step(2, 100).unwrap();
+    assert_eq!(k2.agents["scout:1"].fidelity, animus::FidelityProfile::Aggregate, "actor moves to edited default at tick 2");
+    assert_eq!(k2.fidelity.min_residence_ticks, 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SC-01.T3 ("Invalid definitions produce actionable diagnostics. Save and reload preserve unedited fields and
+/// references") for invalid `fidelity` definitions authored with empty `rules` and `profiles` (ANIMUS 12.1; SCRIBE
+/// UX-009: "Show validation errors at the relevant definition and field"). ANIMUS's own loader/validator must judge
+/// any non-empty `fidelity` map, placing the runtime error at `fidelity` and refusing export in studio and CLI.
+#[test]
+fn fidelity_default_or_invalid_without_rules_or_profiles_t3_reports_at_fidelity_and_refuses_export() {
+    let cases = [
+        (
+            "unknown-default",
+            r#"{"default": "not_a_profile", "profiles": {}, "rules": []}"#,
+            "not_a_profile",
+        ),
+        (
+            "negative-residence",
+            r#"{"default": "individual", "min_residence_ticks": -5, "profiles": {}, "rules": []}"#,
+            "min_residence_ticks",
+        ),
+        (
+            "out-of-range-hysteresis",
+            r#"{"default": "individual", "hysteresis": 1500, "profiles": {}, "rules": []}"#,
+            "hysteresis",
+        ),
+        (
+            "unknown-default-and-negative-residence",
+            r#"{"default": "not_a_profile", "min_residence_ticks": -5, "profiles": {}, "rules": []}"#,
+            "not_a_profile",
+        ),
+    ];
+
+    for (tag, raw_fidelity, expected_substr) in cases {
+        let (dir, mut studio) = studio_with_names(&format!("fidelity-invalid-{tag}"), &[], &[], &[], &[]);
+        let mut doc = studio.project.doc.clone();
+        if let Value::Map(m) = &mut doc {
+            m.insert("fidelity".into(), v(raw_fidelity));
+        }
+        let (status, state) = studio.handle("POST", "/api/doc", &json::encode(&Value::map([("doc", doc)])));
+        assert_eq!(status, 200, "{tag}: {state:?}");
+        let (_, state) = studio.handle("GET", "/api/state", "");
+        let found: Vec<_> = list(&state, "diagnostics")
+            .iter()
+            .filter(|d| text(d, "severity") == "error" && text(d, "source") == "runtime" && text(d, "path") == "fidelity")
+            .map(|d| text(d, "message").to_string())
+            .collect();
+        assert!(
+            found.iter().any(|m| m.contains(expected_substr)),
+            "{tag}: expected runtime error at `fidelity` mentioning {expected_substr:?}, got {:?}",
+            list(&state, "diagnostics")
+        );
+        let (export_status, reply) = studio.handle("POST", "/api/export", "");
+        assert_eq!(export_status, 400, "{tag}: invalid fidelity must be refused on export: {reply:?}");
+        assert!(!dir.join("dist").exists(), "{tag}: no dist/ written on refused export");
+
+        // The studio page shows the diagnostic in the Perception and detail form (`diagList("fidelity")`).
+        let page_dir = temp_dir(&format!("fidelity-page-{tag}"));
+        std::fs::create_dir_all(&page_dir).unwrap();
+        let (sp, stp, op) = (page_dir.join("s.json"), page_dir.join("steps.json"), page_dir.join("o.json"));
+        std::fs::write(&sp, json::encode(&state)).unwrap();
+        std::fs::write(
+            &stp,
+            json::encode(&Value::List(vec![
+                view(ACTORS),
+                pick_life_settings(),
+                Value::map([("do", "see".into()), ("text", expected_substr.into())]),
+            ])),
+        )
+        .unwrap();
+        let root = env!("CARGO_MANIFEST_DIR");
+        let node = std::process::Command::new("node")
+            .arg(format!("{root}/tests/page/harness.js"))
+            .arg(format!("{root}/src/studio_ui.html"))
+            .args([&sp, &stp, &op])
+            .output()
+            .unwrap();
+        assert!(node.status.success(), "{tag}: page did not show diagnostic: {}", String::from_utf8_lossy(&node.stderr));
+        let _ = std::fs::remove_dir_all(&page_dir);
+
+        // CLI validate exits 1 with the diagnostic at fidelity, and CLI export exits 2 refusing export.
+        let val = std::process::Command::new(env!("CARGO_BIN_EXE_scribe")).args(["validate", dir.to_str().unwrap()]).output().unwrap();
+        let val_out = String::from_utf8_lossy(&val.stdout);
+        assert_eq!(val.status.code(), Some(1), "{tag}: scribe validate must fail: {val_out}");
+        assert!(val_out.contains("error [runtime] fidelity:") && val_out.contains(expected_substr), "{tag}: {val_out}");
+        let exp = std::process::Command::new(env!("CARGO_BIN_EXE_scribe")).args(["export", dir.to_str().unwrap()]).output().unwrap();
+        assert_eq!(exp.status.code(), Some(2), "{tag}: scribe export must refuse: {}", String::from_utf8_lossy(&exp.stderr));
+        assert!(!dir.join("dist").exists(), "{tag}: CLI export must not write dist/");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
