@@ -272,8 +272,12 @@ pub fn record(build: &Build, doc: &Value, spec: &Value, options: &Value) -> Resu
     let p = prepare(build, doc, spec, seed)?;
     let files = Value::Map(crate::imports::export_documents(build, doc)?.into_iter().collect());
     let (report, kept) = run_session(doc, spec, p.folder()?, &p.world_id, p.graphs.clone(), p.seed, p.until, p.packages.clone(), Plan { keep: Some(every), ..Plan::default() })?;
-    // What the stand-in host answers from: the project's declarations of who becomes an actor.
-    let host = Value::map([("promotions", Value::List(list(doc, "promotions").to_vec()))]);
+    // What the stand-in host answers from: the project's declarations of who becomes an actor, and whether actors
+    // perceive the world's setup before tick 1.
+    let host = Value::map([
+        ("promotions", Value::List(list(doc, "promotions").to_vec())),
+        ("perceive_setup", Value::Bool(doc.get("perceive_setup") == Some(&Value::Bool(true)))),
+    ]);
     Ok(record_value(&p.world_id, &p.graphs, spec, host, files, report, kept.ok_or("the run kept no record")?, Value::Null))
 }
 
@@ -537,11 +541,15 @@ pub(crate) fn read_state(s: &Session, q: &Value) -> Result<Value, String> {
         "fact" => world_value(s, nexus::SharedQuery::WorldFact { predicate: need("predicate")?.into(), subject: Some(need("subject")?.into()) }).unwrap_or(Value::Null),
         "balance" => {
             let who = if text(q, "account").is_empty() { need("entity")? } else { text(q, "account") };
+            let resource = need("resource")?;
             let world = s.edict_world().ok_or("the session has no EDICT world to read a balance from")?;
-            accounts_of(world, who).iter().map(|a| a.balance(need("resource").unwrap_or(""))).sum::<i64>().into()
+            accounts_of(world, who).iter().map(|a| a.balance(resource)).sum::<i64>().into()
         }
         "goal" => goals_of(s).remove(need("actor")?).unwrap_or(Value::Null),
-        "plan" => s.animus_kernel().and_then(|k| k.plans.get(need("actor").unwrap_or(""))).map_or(Value::Null, plan_value),
+        "plan" => {
+            let actor = need("actor")?;
+            s.animus_kernel().and_then(|k| k.plans.get(actor)).map_or(Value::Null, plan_value)
+        }
         "belief" => {
             let actor = need("actor")?;
             let split = animus::content::split_fact(need("fact")?);

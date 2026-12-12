@@ -948,3 +948,76 @@ fn selected_checkpoint_starts_separate_session_without_modifying_original() {
     assert_eq!(record, untouched);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// SC-04.T1 ("A user can inspect a recorded sequence, filter events and recover the associated state at a supported
+/// frontier"; README.md:310-325, GEN-06). Proves that:
+/// 1. Recording a run whose project sets `perceive_setup: true` (SCRIBE's own `examples/alife` `run:market`) carries
+///    `perceive_setup` in `record.host`, so `inspect::state_at(&record, 1, ...)` and CLI `scribe inspect ... state
+///    --tick 1` reproduce the tick-1 frontier from the export's beginning (`lineage_from.checkpoint == null`) with
+///    non-empty world lineage instead of failing `FRONTIER_NOT_REPRODUCED`;
+/// 2. Missing required query fields (`balance` without `resource` or `entity`/`account`, `plan` without `actor`)
+///    return `UNSUPPORTED_QUERY` rather than silently answering `0` or `null`.
+#[test]
+fn inspector_recovers_state_at_tick_1_with_perceive_setup_and_refuses_incomplete_queries() {
+    let alife_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/alife");
+    let proj = Project::load(&alife_dir).unwrap();
+    assert_eq!(proj.doc.get("perceive_setup"), Some(&Value::Bool(true)), "examples/alife sets perceive_setup: true");
+    let built = proj.build();
+    assert_eq!(built.errors(), 0, "{:?}", built.diagnostics());
+    let spec = list(&proj.doc, "living_runs").iter().find(|r| text(r, "id") == "run:market").cloned().expect("run:market in examples/alife");
+
+    let record = scribe::living::record(&built, &built.composed, &spec, &Value::map([])).unwrap();
+    assert_eq!(record.get("host").and_then(|h| h.get("perceive_setup")), Some(&Value::Bool(true)), "record.host carries perceive_setup");
+
+    // Tick 1 state recovery: EDICT refuses query_at_frontier on the loaded tick-1 checkpoint, so inspect::state_at
+    // falls back to living::rerun from the export's beginning (which must replay perceive_setup identically).
+    let queries = vec![
+        q(r#"{"kind": "attribute", "entity": "site:north", "key": "trouble"}"#),
+        q(r#"{"kind": "attribute", "entity": "individual:gil", "key": "alive"}"#),
+    ];
+    let st = inspect::state_at(&record, 1, &queries).expect("state_at at tick 1 must reproduce perceive_setup frontier");
+    assert_eq!(int(at(&st, &["recovered_from"]), "checkpoint"), 1);
+    assert_eq!(st.get("lineage_from"), Some(&q(r#"{"checkpoint": null, "replayed_ticks": 0}"#)), "tick 1 lineage replays from export beginning");
+    let answers = list(at(&st, &["state"]), "answers");
+    assert_eq!(answers.len(), 2);
+    assert_eq!(answers[0].get("value"), Some(&Value::Bool(true)), "site:north.trouble == true: {:?}", answers[0]);
+    assert!(!list(&answers[0], "lineage").is_empty(), "world lineage at tick 1 is non-empty for site:north: {:?}", answers[0]);
+
+    // Real CLI path: `scribe run examples/alife run:market --record ...` then `scribe inspect ... state --tick 1`.
+    let tmp = std::env::temp_dir().join(format!("scribe-inspector-alife-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let rec_file = tmp.join("market.record.json");
+    let (code, out, err) = scribe_cli(&["run", alife_dir.to_str().unwrap(), "run:market", "--record", rec_file.to_str().unwrap()]);
+    assert_eq!(code, Some(0), "recording run:market failed: {out}{err}");
+    let (code, out, err) = scribe_cli(&[
+        "inspect",
+        rec_file.to_str().unwrap(),
+        "state",
+        "--tick",
+        "1",
+        "--attribute",
+        "site:north=trouble",
+        "--attribute",
+        "individual:gil=alive",
+        "--json",
+    ]);
+    assert_eq!(code, Some(0), "CLI inspect state --tick 1 on perceive_setup run must succeed: {out}{err}");
+    let cli_st = q(&out);
+    assert_eq!(cli_st, st, "CLI inspect state matches library inspect::state_at");
+
+    // Incomplete state queries must be refused UNSUPPORTED_QUERY, never silently answered 0 or null.
+    let (_, _, inspected_record) = recorded("{}");
+    for bad in [
+        r#"{"kind": "balance", "entity": "store:1"}"#,
+        r#"{"kind": "balance", "entity": "store:1", "resource": ""}"#,
+        r#"{"kind": "balance", "resource": "example:coin"}"#,
+        r#"{"kind": "plan"}"#,
+        r#"{"kind": "plan", "actor": ""}"#,
+    ] {
+        let err = inspect::state_at(&inspected_record, 1, &[q(bad)]).unwrap_err();
+        assert_eq!(text(&err, "code"), "UNSUPPORTED_QUERY", "incomplete query {bad} must return UNSUPPORTED_QUERY, got {err:?}");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
