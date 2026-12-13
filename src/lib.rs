@@ -26,6 +26,8 @@ pub mod inspect;
 pub mod living;
 pub mod narrative;
 pub mod project;
+pub mod schema;
+pub mod source;
 pub mod studio;
 pub mod symbols;
 pub mod templates;
@@ -38,6 +40,23 @@ pub use analysis::{
 };
 pub use compiler::{CompileResult, Compiler, CompilerDiagnostic, PortablePackage, SchemaRegistry};
 pub use project::{AuthoringProject, EditCommand, LayoutDoc, ProjectManifest, SourceDocument};
+/// The narrative of a studio project as the authoring core's documents: one per progression, as the compiler reads them.
+pub fn project_of(doc: &nexus::Value) -> Result<AuthoringProject, String> {
+    let mut manifest = ProjectManifest::new("", "", "");
+    if let Some(p) = doc.get("project") {
+        manifest.pack_id = p.get("id").and_then(nexus::Value::as_str).unwrap_or("").to_string();
+        manifest.pack_version = p.get("version").and_then(nexus::Value::as_str).unwrap_or("").to_string();
+    }
+    let mut project = AuthoringProject::new(manifest);
+    for g in workspace::list(doc, "graphs") {
+        let id = workspace::text(g, "id").to_string();
+        let body = narrative::graph_body(g);
+        project
+            .add_document(SourceDocument { id, kind: "graph".into(), source_path: workspace::PROJECT_FILE.into(), schema_version: narrative::content_schema_version(&body), revision: 1, body })
+            .map_err(|e| e.message)?;
+    }
+    Ok(project)
+}
 pub use workspace::Project;
 
 use nexus::Value;
@@ -68,6 +87,8 @@ pub struct Build {
     /// The execution authority the vocabulary assigns, as NEXUS judges it, and the progressions' requests that name an
     /// actor read against it (NEXUS 14; `authority`).
     pub authority: authority::Check,
+    /// Fields and sections of the project document that nothing reads (`schema`): warnings, at the field.
+    pub unknown: Vec<world::Diagnostic>,
 }
 
 impl Build {
@@ -79,11 +100,40 @@ impl Build {
         out.extend(self.vocabulary.iter().cloned());
         out.extend(self.imports.diagnostics.iter().cloned());
         out.extend(self.authority.diagnostics.iter().cloned());
+        out.extend(self.unknown.iter().cloned());
         out
     }
 
     pub fn errors(&self) -> usize {
         self.diagnostics().iter().filter(|d| d.severity == world::Severity::Error).count()
+    }
+
+    /// Every diagnostic of every module, to be given its place in the document.
+    fn diagnostics_mut(&mut self) -> Vec<&mut world::Diagnostic> {
+        let mut all: Vec<&mut world::Diagnostic> = Vec::new();
+        if let Some(w) = self.world.as_mut() {
+            all.extend(w.diagnostics.iter_mut());
+        }
+        if let Some(n) = self.narrative.as_mut() {
+            all.extend(n.diagnostics.iter_mut());
+        }
+        if let Some(a) = self.actors.as_mut() {
+            all.extend(a.diagnostics.iter_mut());
+        }
+        all.extend(self.joins.iter_mut());
+        all.extend(self.vocabulary.iter_mut());
+        all.extend(self.unknown.iter_mut());
+        all.extend(self.imports.diagnostics.iter_mut());
+        all.extend(self.authority.diagnostics.iter_mut());
+        all
+    }
+}
+
+/// Gives every diagnostic its place in `project.json` and the profile it was judged against (`Diagnostic::locate`).
+fn locate(build: &mut Build, dir: Option<&Path>, local: &Value) {
+    let index = source::Index::of_project(dir, local);
+    for d in build.diagnostics_mut() {
+        d.locate(&index, local);
     }
 }
 
@@ -112,10 +162,9 @@ pub fn build_in(dir: Option<&Path>, local: &Value) -> Build {
     let mut record_unresolved = |source: &'static str, refs: Vec<nexus::Reference>| {
         for r in refs {
             vocabulary.push(world::Diagnostic {
-                severity: world::Severity::Warning,
-                source,
-                path: r.at.clone(),
-                message: format!("unresolved {} `{}`", r.kind.as_str(), r.id),
+                related: vec![format!("{}/{}", r.kind.as_str(), r.id)],
+                repair: Some(format!("define {} `{}` in the view that owns it, or import a package that defines it", r.kind.as_str(), r.id)),
+                ..world::Diagnostic::new(world::Severity::Warning, source, "UNRESOLVED_REFERENCE", r.at.clone(), format!("unresolved {} `{}`", r.kind.as_str(), r.id))
             });
             unresolved.push(r);
         }
@@ -145,19 +194,13 @@ pub fn build_in(dir: Option<&Path>, local: &Value) -> Build {
     // that names an actor read against it: one that nothing will carry out is reported at its beat.
     let registered = world.as_ref().map_or(&[][..], |w| &w.schemas[..]);
     let authority = authority::check(doc, &full_vocab, registered);
+    // What the document says that nothing reads (SCRIBE 5: nothing is silently dropped; a field no form and no engine
+    // reads is reported at the field).
+    let unknown = schema::unknown_fields(local);
 
-    Build {
-        world,
-        narrative,
-        actors,
-        joins,
-        vocabulary,
-        unresolved,
-        symbols: symbols::symbol_file(doc),
-        imports,
-        composed,
-        authority,
-    }
+    let mut build = Build { world, narrative, actors, joins, vocabulary, unresolved, symbols: symbols::symbol_file(doc), imports, composed, authority, unknown };
+    locate(&mut build, dir, local);
+    build
 }
 
 /// The name of a project's export files: its world id, or `project`.

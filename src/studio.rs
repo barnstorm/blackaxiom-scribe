@@ -16,6 +16,8 @@ const STUDIO_HTML: &str = include_str!("studio_ui.html");
 const UNDO_LIMIT: usize = 200;
 /// The recorded runs the studio holds for the page's inspector, the oldest dropped first.
 const RECORD_LIMIT: usize = 12;
+/// The states the structural reachability analysis may explore (its bound: past it, the answer is Unknown).
+const REACH_STATES: usize = 2000;
 
 pub struct StudioState {
     pub project: Project,
@@ -367,12 +369,15 @@ impl StudioState {
                     return err("the narrative does not compile");
                 };
                 let (graph, node) = (text(&req, "graph_id"), text(&req, "node_id"));
-                match crate::DebugAdapter::analyze_reachability(package, graph, node, 2000) {
+                match crate::DebugAdapter::analyze_reachability(package, graph, node, REACH_STATES) {
                     Ok(r) => (
                         200,
                         Value::map([
                             ("node", r.target_node.as_str().into()),
                             ("classification", format!("{:?}", r.classification).as_str().into()),
+                            // What the classification is over (SCRIBE 19: the model, its assumptions and its bounds).
+                            ("model", "structural: the graph's connections only; no condition, role or world answer is evaluated".into()),
+                            ("search_limit", (REACH_STATES as i64).into()),
                             ("witness_path", Value::List(r.witness_path.iter().map(|s| s.as_str().into()).collect())),
                             ("states_explored", (r.states_explored as i64).into()),
                         ]),

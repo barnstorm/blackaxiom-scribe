@@ -43,35 +43,35 @@ fn seeds(spec: &Value) -> Vec<u64> {
 /// What is wrong with the project's calibrations as written.
 pub fn check(doc: &Value) -> Vec<Diagnostic> {
     let mut out = Vec::new();
-    let mut push = |severity: Severity, path: String, message: String| out.push(Diagnostic { severity, source: "editor", path, message });
+    let mut push = |severity: Severity, code: &str, path: String, message: String| out.push(Diagnostic::new(severity, "editor", code, path, message));
     let mut seen = std::collections::BTreeSet::new();
     for c in list(doc, "calibrations") {
         let path = format!("calibrations/{}", text(c, "id"));
         if !text(c, "id").contains(':') {
-            push(Severity::Error, path.clone(), "identifier must look like namespace:name".into());
+            push(Severity::Error, "INVALID_IDENTIFIER", path.clone(), "identifier must look like namespace:name".into());
         }
         if !seen.insert(text(c, "id")) {
-            push(Severity::Error, path.clone(), format!("{} is defined more than once", text(c, "id")));
+            push(Severity::Error, "DUPLICATE_ID", path.clone(), format!("{} is defined more than once", text(c, "id")));
         }
         if !list(doc, "living_runs").iter().any(|r| text(r, "id") == text(c, "run")) {
-            push(Severity::Error, path.clone(), format!("living run {:?} does not exist", text(c, "run")));
+            push(Severity::Error, "UNKNOWN_REFERENCE", path.clone(), format!("living run {:?} does not exist", text(c, "run")));
         }
         if seeds(c).is_empty() {
-            push(Severity::Error, path.clone(), "give the seeds to run, or a seed count".into());
+            push(Severity::Error, "MISSING_FIELD", path.clone(), "give the seeds to run, or a seed count".into());
         }
         if list(c, "recorded").is_empty() && list(c, "recorded_records").is_empty() {
-            push(Severity::Warning, path.clone(), "no recorded outcomes are named, so there is nothing to compare with".into());
+            push(Severity::Warning, "NO_RECORDED", path.clone(), "no recorded outcomes are named, so there is nothing to compare with".into());
         }
         if list(c, "checks").is_empty() {
-            push(Severity::Warning, path.clone(), "no checks, so the calibration compares nothing".into());
+            push(Severity::Warning, "NO_CHECKS", path.clone(), "no checks, so the calibration compares nothing".into());
         }
         for k in list(c, "checks") {
             let kpath = format!("{path}/checks/{}", text(k, "id"));
             match CalibrationCheck::from_value(k) {
-                Err(e) => push(Severity::Error, kpath, e.message),
+                Err(e) => push(Severity::Error, "INVALID_CHECK", kpath, e.message),
                 Ok(k) => {
                     if !list(doc, "actions").iter().any(|a| text(a, "id") == k.action) {
-                        push(Severity::Warning, kpath, format!("action {:?} does not exist", k.action));
+                        push(Severity::Warning, "UNKNOWN_REFERENCE", kpath, format!("action {:?} does not exist", k.action));
                     }
                 }
             }

@@ -26,29 +26,105 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The issuer the leftover setup commands are submitted under (a world that restricts issuers must admit it).
 pub const SETUP_ISSUER: &str = "host:package_setup";
 
+/// The code of a runtime refusal that carries no code of its own.
+pub const ENGINE_REFUSED: &str = "ENGINE_REFUSED";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
     Error,
     Warning,
 }
 
+impl Severity {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+        }
+    }
+}
+
+/// A problem in the project, as the studio, the CLI and a host read it (SCRIBE 18: "machine-readable diagnostics
+/// with severity, code, definition ID, source URI, source range, related references, target profile, and suggested
+/// repair when available").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
     pub severity: Severity,
-    /// `runtime` or `editor`.
+    /// `runtime`: an engine refused the definition as it stands; `editor`: a check of what an engine would read
+    /// without a word, or of what joins the modules.
     pub source: &'static str,
+    /// Where in the document: `rules/<id>/condition`, `graphs/<id>/nodes/<id>/policy`.
     pub path: String,
+    /// A stable code a tool can act on (`UNKNOWN_FIELD`, `INVALID_SCHEMA`, an engine's own).
+    pub code: String,
     pub message: String,
+    /// The file the path is in (`project.json`), and the lines and columns of the field there (`crate::source`).
+    pub source_uri: Option<String>,
+    pub source_range: Option<crate::source::Range>,
+    /// What else the problem names, as paths or identifiers: both sides of a conflict, the reference refused.
+    pub related: Vec<String>,
+    /// The profile of the project the problem was found against (`project.profile`).
+    pub target_profile: Option<String>,
+    /// The edit that would fix it, when one can be said in a sentence.
+    pub repair: Option<String>,
+}
+
+impl Default for Diagnostic {
+    fn default() -> Self {
+        Diagnostic {
+            severity: Severity::Error,
+            source: "editor",
+            path: String::new(),
+            code: String::new(),
+            message: String::new(),
+            source_uri: None,
+            source_range: None,
+            related: Vec::new(),
+            target_profile: None,
+            repair: None,
+        }
+    }
 }
 
 impl Diagnostic {
+    /// A diagnostic of one severity, source, path and message, with its code.
+    pub fn new(severity: Severity, source: &'static str, code: &str, path: impl Into<String>, message: impl Into<String>) -> Self {
+        Diagnostic { severity, source, code: code.to_string(), path: path.into(), message: message.into(), ..Default::default() }
+    }
+
+    /// What the document and its file add: where the path is in `project.json`, and the profile it was judged
+    /// against. A path that names nothing the document has keeps the range of the nearest part it has.
+    pub fn locate(&mut self, index: &crate::source::Index, doc: &Value) {
+        self.source_uri = Some(index.uri.clone());
+        self.source_range = index.locate(doc, &self.path).map(|s| s.whole());
+        if self.target_profile.is_none() {
+            self.target_profile = doc.get("project").map(|p| crate::workspace::text(p, "profile")).filter(|p| !p.is_empty()).map(str::to_string);
+        }
+    }
+
     pub fn to_value(&self) -> Value {
         Value::map([
-            ("severity", if self.severity == Severity::Error { "error" } else { "warning" }.into()),
+            ("severity", self.severity.as_str().into()),
             ("source", self.source.into()),
             ("path", self.path.as_str().into()),
+            ("code", self.code.as_str().into()),
             ("message", self.message.as_str().into()),
+            ("source_uri", self.source_uri.as_ref().map_or(Value::Null, |u| u.as_str().into())),
+            ("source_range", self.source_range.as_ref().map_or(Value::Null, crate::source::Range::to_value)),
+            ("related_references", Value::List(self.related.iter().map(|r| r.as_str().into()).collect())),
+            ("target_profile", self.target_profile.as_ref().map_or(Value::Null, |p| p.as_str().into())),
+            ("repair", self.repair.as_ref().map_or(Value::Null, |r| r.as_str().into())),
         ])
+    }
+
+    /// One line, as the CLI prints it: severity, source, path, message, and where in the source file with its code.
+    pub fn render(&self) -> String {
+        let at = match (&self.source_uri, &self.source_range) {
+            (Some(uri), Some(r)) => format!(" ({uri}:{}:{} [{}])", r.start_line, r.start_column, self.code),
+            _ if !self.code.is_empty() => format!(" ([{}])", self.code),
+            _ => String::new(),
+        };
+        format!("{} [{}] {}: {}{at}", self.severity.as_str(), self.source, self.path, self.message)
     }
 }
 
@@ -75,17 +151,23 @@ impl Compiled {
 struct Diags(Vec<Diagnostic>);
 
 impl Diags {
-    fn push(&mut self, severity: Severity, source: &'static str, path: &str, message: impl Into<String>) {
-        self.0.push(Diagnostic { severity, source, path: path.to_string(), message: message.into() });
+    /// An editor check, by its code.
+    fn push(&mut self, severity: Severity, code: &str, path: &str, message: impl Into<String>) {
+        self.0.push(Diagnostic::new(severity, "editor", code, path, message));
     }
-    fn error(&mut self, path: &str, message: impl Into<String>) {
-        self.push(Severity::Error, "editor", path, message);
+    fn error(&mut self, code: &str, path: &str, message: impl Into<String>) {
+        self.push(Severity::Error, code, path, message);
     }
-    fn warn(&mut self, path: &str, message: impl Into<String>) {
-        self.push(Severity::Warning, "editor", path, message);
+    fn warn(&mut self, code: &str, path: &str, message: impl Into<String>) {
+        self.push(Severity::Warning, code, path, message);
     }
+    /// EDICT refused the definition as it stands, in words of its own.
     fn runtime(&mut self, path: &str, message: impl Into<String>) {
-        self.push(Severity::Error, "runtime", path, message);
+        self.0.push(Diagnostic::new(Severity::Error, "runtime", ENGINE_REFUSED, path, message));
+    }
+    /// EDICT refused it and named a code.
+    fn refused(&mut self, code: &str, path: &str, message: impl Into<String>) {
+        self.0.push(Diagnostic::new(Severity::Error, "runtime", code, path, message));
     }
     fn has_errors(&self) -> bool {
         self.0.iter().any(|d| d.severity == Severity::Error)
@@ -137,7 +219,7 @@ fn add_record(
             Some(key)
         }
         Err(e) => {
-            d.error(&path, e.message);
+            d.error("INVALID_PARAMS", &path, e.message);
             None
         }
     }
@@ -170,12 +252,12 @@ fn ids<'a>(doc: &'a Value, section: &str, d: &mut Diags) -> BTreeMap<&'a str, &'
         let bare_dimension_name = section == "relationship_kinds" && !id.is_empty() && !id.chars().any(char::is_whitespace);
         if let Err(e) = QualifiedId::parse(id) {
             if !bare_dimension_name {
-                d.error(&path, format!("identifier must look like namespace:name ({})", e.message));
+                d.error("INVALID_IDENTIFIER", &path, format!("identifier must look like namespace:name ({})", e.message));
                 continue;
             }
         }
         if out.insert(id, v).is_some() {
-            d.error(&path, format!("{id} is defined more than once"));
+            d.error("DUPLICATE_ID", &path, format!("{id} is defined more than once"));
         }
     }
     out
@@ -187,11 +269,11 @@ pub fn compile(doc: &Value) -> Compiled {
     let profile_name = text(&pkg, "profile");
     let profile = DomainProfile::parse(profile_name);
     if profile.is_none() {
-        d.error("project/profile", format!("unknown domain profile {profile_name:?}"));
+        d.error("INVALID_FIELD", "project/profile", format!("unknown domain profile {profile_name:?}"));
     }
     let seed = pkg.get("seed").and_then(Value::as_int).filter(|s| *s >= 0);
     if seed.is_none() {
-        d.error("project/seed", "seed must be a non-negative integer");
+        d.error("INVALID_FIELD", "project/seed", "seed must be a non-negative integer");
     }
     let package = match WorldPackage::new(
         text(&pkg, "id"),
@@ -242,7 +324,7 @@ pub fn compile(doc: &Value) -> Compiled {
     check_types(doc, &ix, &mut d);
     for (id, e) in &ix.events {
         if schema::event(id).is_some() {
-            d.error(&format!("event_types/{id}"), "this event type belongs to the engine and cannot be redefined");
+            d.error("RESERVED_NAME", &format!("event_types/{id}"), "this event type belongs to the engine and cannot be redefined");
         }
         field_names(e, "fields", "name", &format!("event_types/{id}"), &mut d);
     }
@@ -274,7 +356,7 @@ pub fn compile(doc: &Value) -> Compiled {
         let attrs = e.get("attrs").and_then(Value::as_map).cloned().unwrap_or_default();
         let attrs: BTreeMap<String, Value> = attrs.into_iter().filter(|(_, v)| *v != Value::Null).collect();
         match ix.types.get(ty) {
-            None => d.error(&format!("{path}/type"), format!("entity type {ty:?} is not defined")),
+            None => d.error("UNKNOWN_REFERENCE", &format!("{path}/type"), format!("entity type {ty:?} is not defined")),
             Some(t) => check_attrs(t, &attrs, &path, &mut d),
         }
         add_record(&mut records, &mut record_paths, &mut d, "entities", Value::map([("id", id.into()), ("type", ty.into()), ("attrs", Value::Map(attrs))]), path.clone());
@@ -287,11 +369,11 @@ pub fn compile(doc: &Value) -> Compiled {
             for (res, q) in balances {
                 let bpath = format!("{path}/balances/{res}");
                 if !ix.resources.contains(res.as_str()) {
-                    d.error(&bpath, format!("resource {res:?} is not defined"));
+                    d.error("UNKNOWN_REFERENCE", &bpath, format!("resource {res:?} is not defined"));
                 }
                 match q {
                     Value::Int(q) if q > 0 => opening.push((res, q.into())),
-                    _ => d.error(&bpath, "an opening balance must be a non-negative whole number"),
+                    _ => d.error("INVALID_FIELD", &bpath, "an opening balance must be a non-negative whole number"),
                 }
             }
             let mut account = vec![("id", acct.as_str().into()), ("owner", id.into())];
@@ -304,7 +386,7 @@ pub fn compile(doc: &Value) -> Compiled {
                 }
             }
         } else if !balances.is_empty() {
-            d.error(&format!("{path}/balances"), format!("{ty} does not hold resources, so {id} cannot have opening balances"));
+            d.error("INVALID_FIELD", &format!("{path}/balances"), format!("{ty} does not hold resources, so {id} cannot have opening balances"));
         }
     }
     for r in list(doc, "relationships") {
@@ -315,12 +397,12 @@ pub fn compile(doc: &Value) -> Compiled {
         let path = format!("relationships/{id}");
         let (kind, from, to) = (text(r, "kind"), text(r, "from"), text(r, "to"));
         match ix.rel_kinds.get(kind) {
-            None => d.error(&format!("{path}/kind"), format!("relationship kind {kind:?} is not defined")),
+            None => d.error("UNKNOWN_REFERENCE", &format!("{path}/kind"), format!("relationship kind {kind:?} is not defined")),
             Some(k) => {
                 for (end, ent) in [("from", from), ("to", to)] {
                     match ix.entities.get(ent) {
-                        None => d.error(&format!("{path}/{end}"), format!("entity {ent:?} is not defined")),
-                        Some(e) if text(e, "type") != text(k, end) => d.error(
+                        None => d.error("UNKNOWN_REFERENCE", &format!("{path}/{end}"), format!("entity {ent:?} is not defined")),
+                        Some(e) if text(e, "type") != text(k, end) => d.error("TYPE_MISMATCH", 
                             &format!("{path}/{end}"),
                             format!("{kind} runs {} → {}, but {ent} is a {}", text(k, "from"), text(k, "to"), text(e, "type")),
                         ),
@@ -347,12 +429,12 @@ pub fn compile(doc: &Value) -> Compiled {
         let params = entry.get("params").cloned().unwrap_or(Value::Map(BTreeMap::new()));
         if edict::domain::is_command(command) {
             if let Err(e) = edict::domain::check(command, &params) {
-                d.error(&path, e.message);
+                d.error("INVALID_PARAMS", &path, e.message);
                 continue;
             }
         } else if let Err(e) = edict::ops::Op::parse(command, &params) {
             // A core command (an attribute, a resource) shaped by its own parser.
-            d.error(&path, e.message);
+            d.error("INVALID_PARAMS", &path, e.message);
             continue;
         }
         match INITIAL_COLLECTIONS.iter().find(|c| c.command == command) {
@@ -360,7 +442,7 @@ pub fn compile(doc: &Value) -> Compiled {
                 add_record(&mut records, &mut record_paths, &mut d, c.collection, params, path);
             }
             Some(c) => {
-                d.warn(&path, format!("{} names no {}, so it is written as a command, not as a record", command, c.key.join(" and ")));
+                d.warn("NOT_A_RECORD", &path, format!("{} names no {}, so it is written as a command, not as a record", command, c.key.join(" and ")));
                 setup.push((intent(&format!("setup:society:{id}"), command, params), path));
             }
             None => setup.push((intent(&format!("setup:society:{id}"), command, params), path)),
@@ -381,11 +463,11 @@ pub fn compile(doc: &Value) -> Compiled {
         }
         let params = Value::map(params);
         if let Err(e) = edict::domain::check("core:offer_work", &params) {
-            d.error(&path, e.message);
+            d.error("INVALID_PARAMS", &path, e.message);
             continue;
         }
         if !list(doc, "world_actions").iter().any(|a| text(a, "id") == text(o, "action")) {
-            d.warn(&path, format!("{:?} is not a world action, so nothing is limited by this offer", text(o, "action")));
+            d.warn("UNKNOWN_REFERENCE", &path, format!("{:?} is not a world action, so nothing is limited by this offer", text(o, "action")));
         }
         add_record(&mut records, &mut record_paths, &mut d, "offers", params, path);
     }
@@ -402,11 +484,11 @@ pub fn compile(doc: &Value) -> Compiled {
         }
         let params = Value::map(params);
         if let Err(e) = edict::domain::check("core:place_hold", &params) {
-            d.error(&path, e.message);
+            d.error("INVALID_PARAMS", &path, e.message);
             continue;
         }
         if list(h, "refuses").is_empty() {
-            d.error(&path, "a hold refuses at least one operation, or \"*\" for all");
+            d.error("INVALID_FIELD", &path, "a hold refuses at least one operation, or \"*\" for all");
             continue;
         }
         add_record(&mut records, &mut record_paths, &mut d, "holds", params, path);
@@ -443,7 +525,7 @@ pub fn compile(doc: &Value) -> Compiled {
         match doc.get("intent_order").and_then(Value::as_str) {
             None | Some("stable") => {}
             Some("rotating") => p.content.rotating_intent_order = true,
-            Some(other) => d.error("intent_order", format!("intent_order is stable or rotating, not {other:?}")),
+            Some(other) => d.error("INVALID_FIELD", "intent_order", format!("intent_order is stable or rotating, not {other:?}")),
         }
         // Derived values and end-of-week conditions, evaluated by the world in phase 9, in this order. They read
         // the committed state and no event, so what they name must resolve, as a check's must: the world would read
@@ -481,7 +563,7 @@ pub fn compile(doc: &Value) -> Compiled {
                 Some(t) if ix.events.contains_key(t) || schema::event(t).is_some() => {
                     p.content.witnessed_events.insert(t.to_string());
                 }
-                _ => d.error("witnessed_events", format!("{} is not an event type", json::encode(t))),
+                _ => d.error("UNKNOWN_REFERENCE", "witnessed_events", format!("{} is not an event type", json::encode(t))),
             }
         }
         // How events read as news.
@@ -492,7 +574,7 @@ pub fn compile(doc: &Value) -> Compiled {
                 Ok(()) => {
                     let ty = text(x, "event_type");
                     if !ix.events.contains_key(ty) && schema::event(ty).is_none() {
-                        d.warn(&path, format!("event type {ty:?} is not declared, so this report never appears"));
+                        d.warn("UNKNOWN_REFERENCE", &path, format!("event type {ty:?} is not declared, so this report never appears"));
                     }
                 }
             }
@@ -526,7 +608,7 @@ pub fn compile(doc: &Value) -> Compiled {
                         schemas = nexus::Provider::describe(&w).schemas;
                         out_package = Some(p)
                     }
-                    Err(e) => d.runtime(&invariant_path(&e.message, &resources), format!("initial state violates an engine invariant: {}", e.message)),
+                    Err(e) => d.refused("INVARIANT_VIOLATION", &invariant_path(&e.message, &resources), format!("initial state violates an engine invariant: {}", e.message)),
                 },
                 Err(e) => {
                     // A setup unit EDICT's transaction manager refuses because it would break a resource's
@@ -564,11 +646,11 @@ fn general_state(doc: &Value, p: &mut WorldPackage, ix: &Index, d: &mut Diags) {
             continue;
         }
         for m in list(x, "members").iter().filter_map(Value::as_str).filter(|m| !is_type(m)) {
-            d.error(&format!("{path}/members"), format!("{m:?} is no entity type, so nothing could ever be a member"));
+            d.error("UNKNOWN_REFERENCE", &format!("{path}/members"), format!("{m:?} is no entity type, so nothing could ever be a member"));
         }
         let vis = text(x, "visibility");
         if !vis.is_empty() && !policies.contains(vis) {
-            d.warn(&format!("{path}/visibility"), format!("observer policy {vis:?} is not declared, so nobody holds it and nobody but the world reads the collection in full"));
+            d.warn("UNKNOWN_REFERENCE", &format!("{path}/visibility"), format!("observer policy {vis:?} is not declared, so nobody holds it and nobody but the world reads the collection in full"));
         }
     }
     for x in list(doc, "procedures") {
@@ -597,7 +679,7 @@ fn general_state(doc: &Value, p: &mut WorldPackage, ix: &Index, d: &mut Diags) {
         }
         let ty = text(x, "entity_type");
         if !is_type(ty) {
-            d.error(&format!("{path}/entity_type"), format!("{ty:?} is no entity type, so the rule is evaluated for nothing"));
+            d.error("UNKNOWN_REFERENCE", &format!("{path}/entity_type"), format!("{ty:?} is no entity type, so the rule is evaluated for nothing"));
         }
         let rule = p.content.stabilization.iter().find(|r| r.id == text(x, "id")).expect("rule just added").clone();
         check_expr(&rule.condition, &for_entity, ix, &format!("{path}/condition"), d);
@@ -611,7 +693,7 @@ fn general_state(doc: &Value, p: &mut WorldPackage, ix: &Index, d: &mut Diags) {
         }
         let ty = text(x, "entity_type");
         if !ty.is_empty() && !is_type(ty) {
-            d.error(&format!("{path}/entity_type"), format!("{ty:?} is no entity type, so the invariant is checked for nothing"));
+            d.error("UNKNOWN_REFERENCE", &format!("{path}/entity_type"), format!("{ty:?} is no entity type, so the invariant is checked for nothing"));
         }
         let inv = p.content.invariants.iter().find(|i| i.id == text(x, "id")).expect("invariant just added").clone();
         check_expr(&inv.condition, if ty.is_empty() { &state_only } else { &for_entity }, ix, &format!("{path}/condition"), d);
@@ -668,9 +750,9 @@ fn field_names(v: &Value, list_key: &str, name_key: &str, path: &str, d: &mut Di
     for f in list(v, list_key) {
         let n = text(f, name_key);
         if n.is_empty() || n.chars().any(char::is_whitespace) {
-            d.error(path, format!("{list_key} need a name without spaces"));
+            d.error("INVALID_IDENTIFIER", path, format!("{list_key} need a name without spaces"));
         } else if !seen.insert(n) {
-            d.error(path, format!("{n} is declared more than once"));
+            d.error("DUPLICATE_ID", path, format!("{n} is declared more than once"));
         }
     }
 }
@@ -685,7 +767,7 @@ fn check_types(doc: &Value, ix: &Index, d: &mut Diags) {
         field_names(t, "attributes", "key", &path, d);
         for a in list(t, "attributes") {
             if !matches!(text(a, "type"), "string" | "int" | "bool") {
-                d.error(&path, format!("attribute {} must be a string, int or bool", text(a, "key")));
+                d.error("INVALID_FIELD", &path, format!("attribute {} must be a string, int or bool", text(a, "key")));
             }
         }
     }
@@ -694,7 +776,7 @@ fn check_types(doc: &Value, ix: &Index, d: &mut Diags) {
         for end in ["from", "to"] {
             let ty = text(k, end);
             if !ix.types.contains_key(ty) && !vocab.contains(nexus::SymbolKind::EntityType, ty) {
-                d.error(&format!("relationship_kinds/{id}/{end}"), format!("entity type {ty:?} is defined neither in this project nor by an engine"));
+                d.error("UNKNOWN_REFERENCE", &format!("relationship_kinds/{id}/{end}"), format!("entity type {ty:?} is defined neither in this project nor by an engine"));
             }
         }
     }
@@ -706,11 +788,11 @@ fn check_attrs(ty: &Value, attrs: &BTreeMap<String, Value>, path: &str, d: &mut 
         let apath = format!("{path}/attrs/{k}");
         match declared.get(k.as_str()) {
             // The runtime stores any attribute; the type schema is an authoring contract.
-            None => d.warn(&apath, format!("{} does not declare an attribute {k:?}", text(ty, "id"))),
+            None => d.warn("UNKNOWN_REFERENCE", &apath, format!("{} does not declare an attribute {k:?}", text(ty, "id"))),
             Some(t) => {
                 let ok = matches!((*t, v), ("string", Value::Str(_)) | ("int", Value::Int(_)) | ("bool", Value::Bool(_)));
                 if !ok {
-                    d.error(&apath, format!("{k} must be {}", if *t == "int" { "a whole number" } else if *t == "bool" { "true or false" } else { "text" }));
+                    d.error("INVALID_FIELD", &apath, format!("{k} must be {}", if *t == "int" { "a whole number" } else if *t == "bool" { "true or false" } else { "text" }));
                 }
             }
         }
@@ -736,16 +818,16 @@ fn check_expr(e: &Expr, cx: &ExprCtx, ix: &Index, path: &str, d: &mut Diags) {
     let unresolved = |d: &mut Diags, what: &str, id: &str| {
         let msg = format!("{what} {id:?} is not defined in this package");
         if cx.strict {
-            d.error(path, msg)
+            d.error("UNKNOWN_FIELD", path, msg)
         } else {
-            d.warn(path, msg)
+            d.warn("UNKNOWN_FIELD", path, msg)
         }
     };
     match e {
         Expr::Lit(_) | Expr::Rand(..) => {}
         Expr::EventField(p) => {
             if !cx.in_event {
-                d.error(path, "an event field can only be read where an event triggers the evaluation");
+                d.error("INVALID_FIELD", path, "an event field can only be read where an event triggers the evaluation");
             } else if let Some(fields) = &cx.fields {
                 let head = p[0].as_str();
                 if !head.starts_with('$') && !fields.contains(head) {
@@ -753,12 +835,12 @@ fn check_expr(e: &Expr, cx: &ExprCtx, ix: &Index, path: &str, d: &mut Diags) {
                     // entity), a field outside them is a mistake, not an event of another shape.
                     let msg = format!("the triggering event has no field {head:?}; this reads as unknown");
                     if cx.strict {
-                        d.error(path, msg)
+                        d.error("UNRESOLVED_REFERENCE", path, msg)
                     } else {
-                        d.warn(path, msg)
+                        d.warn("UNRESOLVED_REFERENCE", path, msg)
                     }
                 } else if head.starts_with('$') && !schema::EVENT_METADATA.iter().any(|(n, _)| *n == head) {
-                    d.warn(path, format!("{head} is not event metadata; this reads as unknown"));
+                    d.warn("INVALID_FIELD", path, format!("{head} is not event metadata; this reads as unknown"));
                 }
             }
         }
@@ -773,7 +855,7 @@ fn check_expr(e: &Expr, cx: &ExprCtx, ix: &Index, path: &str, d: &mut Diags) {
                     Some(en) => {
                         let declared = ix.types.get(text(en, "type")).map_or(false, |t| list(t, "attributes").iter().any(|a| text(a, "key") == key));
                         if !declared {
-                            d.warn(path, format!("{} does not declare an attribute {key:?}; this reads as unknown", text(en, "type")));
+                            d.warn("UNKNOWN_REFERENCE", path, format!("{} does not declare an attribute {key:?}; this reads as unknown", text(en, "type")));
                         }
                     }
                 }
@@ -783,7 +865,7 @@ fn check_expr(e: &Expr, cx: &ExprCtx, ix: &Index, path: &str, d: &mut Diags) {
             check_expr(acct, cx, ix, path, d);
             // The runtime reads the balance of an undefined resource as 0, so this must be caught here.
             if !ix.resources.contains(res.as_str()) {
-                d.error(path, format!("resource {res:?} is not defined; the runtime would read its balance as 0"));
+                d.error("UNKNOWN_REFERENCE", path, format!("resource {res:?} is not defined; the runtime would read its balance as 0"));
             }
             if let Some(id) = literal(acct) {
                 if !ix.accounts.contains(id) {
@@ -814,7 +896,7 @@ fn check_rule(rule: &Rule, ix: &Index, path: &str, d: &mut Diags) {
         RuleTrigger::Event(t) | RuleTrigger::StateTransition { event_type: t } => {
             let f = event_fields(t, ix);
             if f.is_none() {
-                d.warn(&format!("{path}/trigger"), format!("no event type {t:?} is declared; this rule only runs if something emits it"));
+                d.warn("UNKNOWN_REFERENCE", &format!("{path}/trigger"), format!("no event type {t:?} is declared; this rule only runs if something emits it"));
             }
             f
         }
@@ -838,12 +920,12 @@ fn check_world_action(a: &edict::ActionDef, doc: &Value, ix: &Index, path: &str,
         f
     });
     if fields.is_none() {
-        d.warn(&format!("{path}/inputs"), "list the parameters an intent supplies, so their use can be checked");
+        d.warn("MISSING_FIELD", &format!("{path}/inputs"), "list the parameters an intent supplies, so their use can be checked");
     }
     // EDICT reads a score term that is not a whole number as 0 (EDICT 14.3's score), so it is caught here.
     for (term, _, _) in crate::forms::SCORE_TERMS {
         if let Some(v) = doc.get(term).filter(|v| !matches!(v, Value::Int(_) | Value::Null)) {
-            d.error(&format!("{path}/{term}"), format!("{term} must be a whole number, not {}; the world would read it as 0", json::encode(v)));
+            d.error("INVALID_FIELD", &format!("{path}/{term}"), format!("{term} must be a whole number, not {}; the world would read it as 0", json::encode(v)));
         }
     }
     let cx = ExprCtx { fields, in_event: true, strict: false };
@@ -855,7 +937,7 @@ fn check_world_action(a: &edict::ActionDef, doc: &Value, ix: &Index, path: &str,
     }
     check_effects(&a.effects, &cx, ix, path, d);
     if a.precondition.is_none() {
-        d.warn(&format!("{path}/precondition"), "with no precondition the world never refuses this action");
+        d.warn("NO_PRECONDITION", &format!("{path}/precondition"), "with no precondition the world never refuses this action");
     }
 }
 
@@ -869,20 +951,20 @@ fn check_effects(effects: &[edict::rules::Effect], cx: &ExprCtx, ix: &Index, pat
         let Some(spec) = schema::command(&f.op_type) else { continue };
         for p in spec.params.iter().filter(|p| p.required) {
             if !f.args.contains_key(p.name) {
-                d.error(&epath, format!("{} needs {:?}", f.op_type, p.name));
+                d.error("MISSING_FIELD", &epath, format!("{} needs {:?}", f.op_type, p.name));
             }
         }
         for (name, x) in &f.args {
             let Some(p) = spec.params.iter().find(|p| p.name == name) else {
-                d.warn(&epath, format!("{} has no parameter {name:?}", f.op_type));
+                d.warn("UNKNOWN_REFERENCE", &epath, format!("{} has no parameter {name:?}", f.op_type));
                 continue;
             };
             let Some(lit) = literal(x) else { continue };
             match p.kind {
-                "resource" if !ix.resources.contains(lit) => d.error(&epath, format!("resource {lit:?} is not defined")),
-                "account" if !ix.accounts.contains(lit) => d.warn(&epath, format!("account {lit:?} is not part of the initial state")),
-                "entity" if !ix.entities.contains_key(lit) => d.warn(&epath, format!("entity {lit:?} is not part of the initial state")),
-                "event_type" if event_fields(lit, ix).is_none() => d.warn(&epath, format!("event type {lit:?} is not declared in this package")),
+                "resource" if !ix.resources.contains(lit) => d.error("UNKNOWN_REFERENCE", &epath, format!("resource {lit:?} is not defined")),
+                "account" if !ix.accounts.contains(lit) => d.warn("UNKNOWN_REFERENCE", &epath, format!("account {lit:?} is not part of the initial state")),
+                "entity" if !ix.entities.contains_key(lit) => d.warn("UNKNOWN_REFERENCE", &epath, format!("entity {lit:?} is not part of the initial state")),
+                "event_type" if event_fields(lit, ix).is_none() => d.warn("UNKNOWN_REFERENCE", &epath, format!("event type {lit:?} is not declared in this package")),
                 _ => {}
             }
         }
@@ -894,44 +976,44 @@ fn check_scenarios(doc: &Value, ix: &Index, profile: DomainProfile, d: &mut Diag
         let spath = format!("scenarios/{}", text(s, "id"));
         let until = s.get("until").and_then(Value::as_int).unwrap_or(0);
         if until < 1 {
-            d.error(&spath, "a scenario must run to tick 1 or later");
+            d.error("INVALID_FIELD", &spath, "a scenario must run to tick 1 or later");
         }
         let mut seen = BTreeSet::new();
         for st in list(s, "steps") {
             let sid = text(st, "id");
             let path = format!("{spath}/steps/{sid}");
             if sid.is_empty() || !seen.insert(sid) {
-                d.error(&path, "each step needs its own id");
+                d.error("MISSING_FIELD", &path, "each step needs its own id");
             }
-            // Tick 1 is where the package's own setup commands run.
+
             match st.get("tick").and_then(Value::as_int) {
                 Some(t) if t >= 2 && t <= until => {}
-                Some(t) if t > until => d.error(&path, format!("this step is at tick {t} but the scenario stops at tick {until}")),
-                _ => d.error(&path, "a step runs at tick 2 or later; tick 1 is the initial state"),
+                Some(t) if t > until => d.error("INVALID_FIELD", &path, format!("this step is at tick {t} but the scenario stops at tick {until}")),
+                _ => d.error("INVALID_FIELD", &path, "a step runs at tick 2 or later; tick 1 is the initial state"),
             }
             if text(st, "kind") == "host_trigger" {
                 if text(st, "name").is_empty() {
-                    d.error(&path, "a host trigger needs a name");
+                    d.error("MISSING_FIELD", &path, "a host trigger needs a name");
                 }
                 continue;
             }
             let cmd = text(st, "command");
             let params = st.get("params").cloned().unwrap_or(Value::Map(BTreeMap::new()));
             if edict::domain::is_command(cmd) && !profile.supports_society() {
-                d.warn(&path, format!("profile {} does not activate {cmd}; the runtime will reject it", profile.as_str()));
+                d.warn("UNSUPPORTED_COMMAND", &path, format!("profile {} does not activate {cmd}; the runtime will reject it", profile.as_str()));
             }
             // A step may be meant to be refused, so unresolved references are warnings, never errors.
             if let Err(e) = edict::ops::Op::parse(cmd, &params) {
-                d.warn(&path, format!("the runtime will reject this as written: {}", e.message));
+                d.warn("ENGINE_REFUSED", &path, format!("the runtime will reject this as written: {}", e.message));
                 continue;
             }
             let Some(spec) = schema::command(cmd) else { continue };
             for p in spec.params {
                 let Some(v) = params.get(p.name).and_then(Value::as_str) else { continue };
                 match p.kind {
-                    "resource" if !ix.resources.contains(v) => d.warn(&path, format!("resource {v:?} is not defined")),
-                    "account" if !ix.accounts.contains(v) => d.warn(&path, format!("account {v:?} is not part of the initial state")),
-                    "entity" if !ix.entities.contains_key(v) => d.warn(&path, format!("entity {v:?} is not part of the initial state")),
+                    "resource" if !ix.resources.contains(v) => d.warn("UNKNOWN_REFERENCE", &path, format!("resource {v:?} is not defined")),
+                    "account" if !ix.accounts.contains(v) => d.warn("UNKNOWN_REFERENCE", &path, format!("account {v:?} is not part of the initial state")),
+                    "entity" if !ix.entities.contains_key(v) => d.warn("UNKNOWN_REFERENCE", &path, format!("entity {v:?} is not part of the initial state")),
                     _ => {}
                 }
             }

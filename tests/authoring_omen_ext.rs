@@ -393,9 +393,9 @@ fn node_policy_cost_exclusion_visibility_order_repeat_timeout_failure_and_invali
     let (dir, mut studio) = names_studio("nodes");
     let mut steps = new_graph("story:court");
     steps.extend([click("g.addRole"), set("role.0.id", "story:petitioner"), set("role.0.type", "individual")]);
-    // Repeated per instance: at most twice, two ticks apart; a directed beat.
+    // Repeated per instance: at most twice, two ticks apart; a hybrid beat.
     steps.extend(new_beat("story:rumour", "narrative"));
-    steps.extend([set("b.policy", "directed"), set("b.rep", "1"), set("b.rep.max", "2"), set("b.rep.cool", "2")]);
+    steps.extend([set("b.policy", "hybrid"), set("b.rep", "1"), set("b.rep.max", "2"), set("b.rep.cool", "2")]);
     // Repeated per binding: once per petitioner, counted when it ends.
     steps.extend(new_beat("story:petition", "narrative"));
     steps.extend([set("b.role.story:petitioner", "1"), set("b.rep", "1"), set("b.rep.scope", "binding"), set("b.rep.roles", "story:petitioner"), set("b.rep.max", "1"), set("b.rep.onselect", "")]);
@@ -440,7 +440,7 @@ fn node_policy_cost_exclusion_visibility_order_repeat_timeout_failure_and_invali
     let saved = Project::load(&dir).unwrap().doc;
     let g = graph_of(&saved, "story:court");
     let node = |id: &str| part(g, "nodes", id).clone();
-    assert_eq!(node("story:rumour").get("policy"), Some(&"directed".into()));
+    assert_eq!(node("story:rumour").get("policy"), Some(&"hybrid".into()));
     assert_eq!(node("story:rumour").get("repeat"), Some(&v(r#"{"scope": "instance", "max_count": 2, "cooldown_ticks": 2, "count_on_select": true}"#)));
     assert_eq!(node("story:petition").get("repeat"), Some(&v(r#"{"scope": "binding", "key_roles": ["story:petitioner"], "max_count": 1, "cooldown_ticks": 0, "count_on_select": false}"#)));
     assert_eq!((node("story:accuse").get("cost"), node("story:accuse").get("exclusion_keys")), (Some(&5.into()), Some(&v(r#"["story:verdict"]"#))));
@@ -453,7 +453,7 @@ fn node_policy_cost_exclusion_visibility_order_repeat_timeout_failure_and_invali
 
     let (pack, _) = exported_pack(&mut studio);
     let gd = &pack.graphs["story:court"];
-    assert_eq!(format!("{:?}", gd.nodes["story:rumour"].policy), "Directed");
+    assert_eq!(format!("{:?}", gd.nodes["story:rumour"].policy), "Hybrid");
     assert_eq!((gd.nodes["story:accuse"].cost, gd.nodes["story:pardon"].cost), (5, 1));
     assert_eq!(gd.nodes["story:verdict_read"].visibility_policy, "story:sealed");
 
@@ -705,8 +705,8 @@ fn every_effect_type_is_made_in_the_page_and_applied_by_omen_alone() {
     steps.extend(effect("o.0.fx", 0, "establish_assertion", &[("proposition", "story:old"), ("perspective", "story:town")]));
     steps.extend(effect("o.0.fx", 1, "open_obligation", &[("obligation", "story:debt")]));
     steps.extend(effect("o.0.fx", 2, "set_gate", &[("gate", "story:g")]));
-    // The second beat waits a tick, so what the first did is seen before it is undone.
-    steps.extend(new_beat("story:undo", "narrative"));
+    // The second beat waits a tick, so what the first did is seen before it is undone (a world_action node so its outcome may request external effects, OMEN 8.1).
+    steps.extend(new_beat("story:undo", "world_action"));
     steps.extend(cond("b.when", "all", &[]));
     steps.extend([click("b.when.add")]);
     steps.extend(cond("b.when.0", "outcome_is", &[("node", "story:act"), ("outcome", "done")]));
@@ -1029,11 +1029,14 @@ fn graph_project(name: &str, graph: &str) -> (std::path::PathBuf, StudioState) {
 #[test]
 fn invalid_omen_definitions_are_reported_at_the_definition_and_shown_in_its_form() {
     // What the loader refuses, one project each, reported at the part and, for a condition, at the field.
-    let cases: [(&str, &str, &str, &str); 6] = [
+    let cases: [(&str, &str, &str, &str); 9] = [
         (r#"{"id": "g:a", "roles": [{"id": "g:r", "mode": "sideways"}], "nodes": []}"#, "graphs/g:a/roles/g:r", "unknown role mode", "role"),
-        (r#"{"id": "g:a", "nodes": [{"id": "g:n", "failure_policy": "substitute", "outcomes": [{"id": "done"}]}]}"#, "graphs/g:a/nodes/g:n", "substitute", "beat"),
+        (r#"{"id": "g:a", "nodes": [{"id": "g:n", "policy": "sneaky", "outcomes": [{"id": "done"}]}]}"#, "graphs/g:a/nodes/g:n", "unknown control policy", "beat"),
+        (r#"{"id": "g:a", "nodes": [{"id": "g:n", "repeat": {"max_count": 0}, "outcomes": [{"id": "done"}]}]}"#, "graphs/g:a/nodes/g:n", "max_count must be >= 1", "beat"),
+        (r#"{"id": "g:a", "nodes": [{"id": "g:n", "failure_policy": "magic", "outcomes": [{"id": "done"}]}]}"#, "graphs/g:a/nodes/g:n", "is not fail, retry, resolve, suspend, substitute or invalidate", "beat"),
         (r#"{"id": "g:a", "nodes": [{"id": "g:n", "timeout_outcome": "done", "outcomes": [{"id": "done"}]}]}"#, "graphs/g:a/nodes/g:n", "needs timeout_ticks", "beat"),
         (r#"{"id": "g:a", "nodes": [{"id": "g:n", "eligibility": {"op": "event_matched", "event_type": "story:clue", "scope": "global", "role": "g:r"}, "outcomes": [{"id": "done"}]}]}"#, "graphs/g:a/nodes/g:n/eligibility", "the role scope names its role", "beat"),
+        (r#"{"id": "g:a", "nodes": [{"id": "g:n", "outcomes": [{"id": "done", "effects": [{"type": "dispose_obligation", "obligation": "g:o", "disposition": "paid", "status": "lost"}]}]}]}"#, "graphs/g:a/nodes/g:n/outcomes/done/effects/0", "invalid terminal obligation status", "beat"),
         (r#"{"id": "g:a", "nodes": [{"id": "g:n", "outcomes": [{"id": "done"}]}], "obligations": [{"id": "g:o", "open_on": "g:n", "permitted_dispositions": ["x"], "deadline_disposition": {"disposition": "x", "status": "open"}}]}"#, "graphs/g:a/obligations/g:o", "not a terminal obligation status", "oblig"),
         (r#"{"id": "g:a", "nodes": [{"id": "g:n", "outcomes": [{"id": "done", "effects": [{"type": "adjust_urgency", "node": "g:n"}]}]}]}"#, "graphs/g:a/nodes/g:n/outcomes/done/effects/0", "delta", "beat"),
     ];
@@ -1056,8 +1059,8 @@ fn invalid_omen_definitions_are_reported_at_the_definition_and_shown_in_its_form
         r#"{"id": "g:a", "roles": [{"id": "g:r", "mode": "inherited", "from_node": "g:nowhere", "from_role": "g:r"}, {"id": "g:s", "distinct_from": ["g:ghost"]},
                                    {"id": "g:crowd", "max_cardinality": 3}, {"id": "g:heir", "mode": "inherited", "from_node": "g:n", "from_role": "g:crowd"}],
             "nodes": [
-              {"id": "g:n", "roles": ["g:nobody"], "policy": "sneaky", "repeat": {"scope": "binding", "key_roles": ["g:s"], "max_count": 0}, "timeout_ticks": 2, "timeout_outcome": "g:lost",
-               "outcomes": [{"id": "done", "effects": [{"type": "dispose_obligation", "obligation": "g:o", "disposition": "paid", "status": "lost"}]}]},
+              {"id": "g:n", "roles": ["g:nobody"], "policy": "directed", "repeat": {"scope": "binding", "key_roles": ["g:s"], "max_count": 1}, "timeout_ticks": 2, "timeout_outcome": "g:lost",
+               "outcomes": [{"id": "done", "effects": [{"type": "dispose_obligation", "obligation": "g:o", "disposition": "paid", "status": "fulfilled"}]}]},
               {"id": "g:watch", "policy": "observational", "start_effects": [{"type": "request_world_action", "action": "core:emit"}], "outcomes": [{"id": "done"}],
                "eligibility": {"op": "all", "args": [{"op": "outcome_is", "node": "g:gone", "outcome": "done"}, {"op": "event_matched", "event_type": "story:clue", "scope": "role", "role": "g:stranger"}]}}
             ],
@@ -1081,9 +1084,7 @@ fn invalid_omen_definitions_are_reported_at_the_definition_and_shown_in_its_form
             ("graphs/g:a/edges/g:e", "error", "runtime", "unknown node"),
             ("graphs/g:a/edges/g:f", "error", "runtime", "names no obligation in its token"),
             ("graphs/g:a/activation_triggers/g:t", "error", "runtime", "must declare event_type or condition"),
-            ("graphs/g:a/nodes/g:n/policy", "error", "editor", "sneaky"),
-            ("graphs/g:a/nodes/g:n/repeat/max_count", "error", "editor", "at least 1"),
-            ("graphs/g:a/nodes/g:n/outcomes/done/effects/0/status", "error", "editor", "lost"),
+            ("graphs/g:a/nodes/g:n", "error", "runtime", "UNSUPPORTED: node g:n: control policy Directed is not supported"),
             ("graphs/g:a/nodes/g:watch/eligibility", "error", "editor", "g:gone"),
             ("graphs/g:a/nodes/g:watch/eligibility", "error", "editor", "g:stranger"),
             ("graphs/g:a/obligations/g:o/escalation/g:esc", "error", "editor", "g:vanished"),
@@ -1104,8 +1105,7 @@ fn invalid_omen_definitions_are_reported_at_the_definition_and_shown_in_its_form
             see("at least 2 and at most 1"),
             see("must declare event_type or condition"),
             pick("beat", "g:n"),
-            see("sneaky"),
-            see("lost"),
+            see("Directed is not supported"),
             pick("oblig", "g:o"),
             see("g:vanished"),
             pick("edge", "g:e"),
@@ -1616,8 +1616,8 @@ fn reads(block: &str) -> Vec<(String, String)> {
         if let Some(before) = code.strip_suffix(".get(") {
             // A chain may put `.get(` on the line after its receiver.
             out.push((ident(before.trim_end()), key.clone()));
-        } else if let Some((_, args)) = code.rsplit_once("req_str(").or_else(|| code.rsplit_once("req_int(")) {
-            if let Some(x) = args.strip_suffix(", ").filter(|x| x.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
+        } else if let Some((_, args)) = code.rsplit_once("req_str(").or_else(|| code.rsplit_once("req_int(")).or_else(|| code.rsplit_once("str_list(")).or_else(|| code.strip_prefix("), ").map(|rest| ("", rest))) {
+            if let Some(x) = args.strip_suffix(", ").and_then(|s| s.rsplit(", ").next()).filter(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
                 out.push((x.to_string(), key.clone()));
             }
         } else if ["count(", "flag(", "text("].iter().any(|f| code.ends_with(f)) {
@@ -1741,9 +1741,9 @@ fn the_narrative_forms_write_every_key_omens_loader_reads() {
         &format!(r#"{{{NAMES}, "entity_types": [{{"id": "story:person", "label": "Person", "holds_resources": false, "attributes": []}}], "entities": [{{"id": "person:x", "type": "story:person", "attrs": {{}}}}]}}"#),
     );
     let mut s = new_graph("story:all");
-    s.extend([set("g.version", "2"), set("g.arcs", "main, side"), click("g.done.add")]);
+    s.extend([set("g.version", "2"), set("g.arcs", "main, side"), set("g.policy", "hybrid"), set("g.partial", "1"), set("g.late", "set_gate"), set("g.late.gate", "story:late_gate"), click("g.done.add")]);
     s.extend([click("g.addTrigger"), set("trg.0.event", "story:begin"), click("trg.0.when.add"), set("trg.0.ctx", "who=$subject"), set("trg.0.max", "2"), set("trg.0.cool", "1"), set("trg.0.dedup", "who"), set("trg.0.pri", "3")]);
-    s.extend([click("g.addRole"), set("role.0.id", "story:who"), set("role.0.mode", "context"), set("role.0.ctx", "who")]);
+    s.extend([click("g.addRole"), set("role.0.id", "story:who"), set("role.0.mode", "context"), set("role.0.ctx", "who"), set("role.0.scope", "arc")]);
     s.extend([click("g.addRole"), set("role.1.id", "story:fixed"), set("role.1.type", "story:person"), set("role.1.mode", "fixed"), set("role.1.entity", "person:x")]);
     s.extend([
         click("g.addRole"),
@@ -1762,7 +1762,10 @@ fn the_narrative_forms_write_every_key_omens_loader_reads() {
     s.extend([
         set("b.arc", "side"),
         set("b.role.story:many", "1"),
-        set("b.policy", "directed"),
+        set("b.policy", "hybrid"),
+        set("b.late", "establish_assertion"),
+        set("b.late.prop", "story:late_prop"),
+        set("b.late.persp", "story:narr"),
         set("b.pri", "5"),
         set("b.cost", "1"),
         set("b.excl", "story:k"),
@@ -1792,6 +1795,9 @@ fn the_narrative_forms_write_every_key_omens_loader_reads() {
     s.extend(effect("b.start", 0, "request_host_task", &[("task", "story:hearing")]));
     s.extend([set("b.fail", "resolve"), set("b.fail.outcome", "done"), click("o.0.when.add")]);
     s.extend(cond("o.0.when", "request_result_is", &[("value", "completed")]));
+    s.extend(new_beat("story:d", "host_task"));
+    s.extend(effect("b.start", 0, "request_host_task", &[("task", "story:hearing")]));
+    s.extend([set("b.role.story:who", "1"), set("b.fail", "substitute"), set("b.fail.role", "story:who"), set("b.fail.subs", "2")]);
     // The inherited role, now that its beat is there.
     s.extend([pick("graph", "story:all"), click("g.addRole"), set("role.3.id", "story:heir"), set("role.3.mode", "inherited"), set("role.3.from_node", "story:a"), set("role.3.from_role", "story:many"), set("role.3.max", "2")]);
     // Connections: one that resolves the obligation, one that escalates.

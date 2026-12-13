@@ -21,8 +21,12 @@ pub fn readable_narrative(build: &Build) -> Option<(Value, Vec<String>)> {
         .map(|(id, d)| (id.clone(), d.clone()))
         .collect();
     let graphs = defs.keys().cloned().collect();
+    // The pack says what it is and which schema it is written in (SCRIBE 17, AUT-005: "portable, versioned packages";
+    // BA-CAR-002 SC-R01.T5): a reader that never saw SCRIBE can tell a version 1 pack from a version 2 one.
+    let version = crate::narrative::pack_schema_version(defs.values().cloned());
     Some((
         Value::map([
+            ("schema_version", version.into()),
             ("pack_id", pkg.pack_id.as_str().into()),
             ("version", pkg.pack_version.as_str().into()),
             ("required_capabilities", Value::List(pkg.required_capabilities.iter().map(|c| c.as_str().into()).collect())),
@@ -31,6 +35,9 @@ pub fn readable_narrative(build: &Build) -> Option<(Value, Vec<String>)> {
         graphs,
     ))
 }
+
+/// The name of the readable narrative package's format, as its `format` key says (`omen::load::content_pack` reads it).
+pub const CONTENT_PACK_FORMAT: &str = "omen.content_pack";
 
 /// The project's promotion rules as the bundle and a host read them: each rule as declared, without what only the
 /// author reads (its label and note). Data only: a host gives a rule its meaning.

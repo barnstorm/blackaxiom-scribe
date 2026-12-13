@@ -23,7 +23,6 @@
 //! scribe catalog                                print the EDICT command and event catalog
 
 use scribe::workspace::{list, pretty, text, Project, PROJECT_FILE};
-use scribe::world::Severity;
 use nexus::Value;
 use std::path::Path;
 
@@ -31,10 +30,10 @@ fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
 }
 
+/// Each diagnostic as one line: where in `project.json` (line and column), its severity, code, path and message.
 fn print_diagnostics(diagnostics: &[scribe::world::Diagnostic]) {
     for d in diagnostics {
-        let sev = if d.severity == Severity::Error { "error" } else { "warning" };
-        println!("{sev} [{}] {}: {}", d.source, d.path, d.message);
+        println!("{}", d.render());
     }
 }
 
@@ -48,21 +47,46 @@ fn run() -> Result<bool, String> {
             println!("created {}", p.dir.join(PROJECT_FILE).display());
             Ok(true)
         }
+        // `scribe validate <dir> [--json]`: every diagnostic with its code, its field and its place in project.json
+        // (SCRIBE 18). Without --json one line each; with it, the same as data: {ok, errors, warnings, diagnostics,
+        // modules}. Exit 0 with no error, 1 with one.
         "validate" => {
             let p = Project::load(&dir()?)?;
             let b = p.build();
-            print_diagnostics(&b.diagnostics());
-            if let Some(pkg) = b.world.as_ref().and_then(|w| w.package.as_ref()) {
-                println!("world valid, package {}", pkg.package_hash());
-            }
-            if let Some(pkg) = b.narrative.as_ref().and_then(|n| n.package.as_ref()) {
-                println!("narrative valid, package {}", pkg.package_hash);
-            }
-            if let Some(pkg) = b.actors.as_ref().and_then(|a| a.package.as_ref()) {
-                println!("actors valid, package {}", pkg.package_hash());
-            }
-            if b.errors() > 0 {
-                println!("{} error(s)", b.errors());
+            let diagnostics = b.diagnostics();
+            if args.iter().any(|a| a == "--json") {
+                let module = |compiled: bool, hash: Option<String>| Value::map([("compiled", compiled.into()), ("package_hash", hash.map_or(Value::Null, |h| h.as_str().into()))]);
+                let world = b.world.as_ref().and_then(|w| w.package.as_ref());
+                let narrative = b.narrative.as_ref().and_then(|n| n.package.as_ref());
+                let actors = b.actors.as_ref().and_then(|a| a.package.as_ref());
+                print!(
+                    "{}",
+                    pretty(&Value::map([
+                        ("ok", (b.errors() == 0).into()),
+                        ("errors", (b.errors() as i64).into()),
+                        ("warnings", ((diagnostics.len() - b.errors()) as i64).into()),
+                        ("diagnostics", Value::List(diagnostics.iter().map(|d| d.to_value()).collect())),
+                        ("modules", Value::map([
+                            ("world", module(world.is_some(), world.map(|p| p.package_hash().to_string()))),
+                            ("narrative", module(narrative.is_some(), narrative.map(|p| p.package_hash.clone()))),
+                            ("actors", module(actors.is_some(), actors.map(|p| p.package_hash().to_string()))),
+                        ])),
+                    ]))
+                );
+            } else {
+                print_diagnostics(&diagnostics);
+                if let Some(pkg) = b.world.as_ref().and_then(|w| w.package.as_ref()) {
+                    println!("world valid, package {}", pkg.package_hash());
+                }
+                if let Some(pkg) = b.narrative.as_ref().and_then(|n| n.package.as_ref()) {
+                    println!("narrative valid, package {}", pkg.package_hash);
+                }
+                if let Some(pkg) = b.actors.as_ref().and_then(|a| a.package.as_ref()) {
+                    println!("actors valid, package {}", pkg.package_hash());
+                }
+                if b.errors() > 0 {
+                    println!("{} error(s)", b.errors());
+                }
             }
             Ok(b.errors() == 0)
         }

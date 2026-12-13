@@ -53,98 +53,183 @@ fn strings(v: &Value, key: &str) -> Value {
     Value::List(list(v, key).iter().filter(|x| x.as_str().is_some()).cloned().collect())
 }
 
-/// The agent package in the runtime's own format, built from the project's actor sections.
-fn package_value(doc: &Value) -> Value {
+/// How a field of a definition is read into the agent package: as it is when it is of its kind, as the default
+/// when it is absent, and as the default with a diagnostic at the field when it is there and of another kind (a
+/// number where text is wanted): never read as something else without a word (BA-CAR-002 SC-R01.T2).
+struct Read<'a> {
+    path: String,
+    diagnostics: &'a mut Vec<Diagnostic>,
+}
+
+impl<'a> Read<'a> {
+    fn wrong(&mut self, key: &str, wanted: &str, found: &Value, default: &str) {
+        self.diagnostics.push(Diagnostic::new(
+            Severity::Error,
+            "editor",
+            "INVALID_FIELD",
+            format!("{}/{key}", self.path),
+            format!("{key} must be {wanted}, not {}; the agent package would carry {default}", nexus::json::encode(found)),
+        ));
+    }
+    fn int(&mut self, v: &Value, key: &str, default: i64) -> Value {
+        match v.get(key) {
+            None | Some(Value::Null) => default.into(),
+            Some(x @ Value::Int(_)) => x.clone(),
+            Some(other) => {
+                self.wrong(key, "a whole number", other, &default.to_string());
+                default.into()
+            }
+        }
+    }
+    fn word(&mut self, v: &Value, key: &str) -> Value {
+        match v.get(key) {
+            None | Some(Value::Null) => Value::Null,
+            Some(x @ Value::Str(_)) => x.clone(),
+            Some(other) => {
+                self.wrong(key, "text", other, "nothing");
+                Value::Null
+            }
+        }
+    }
+    fn words(&mut self, v: &Value, key: &str) -> Value {
+        match v.get(key) {
+            None | Some(Value::Null) => Value::List(Vec::new()),
+            Some(Value::List(l)) => match l.iter().find(|x| x.as_str().is_none()) {
+                None => Value::List(l.clone()),
+                Some(other) => {
+                    self.wrong(key, "a list of names", other, "no names");
+                    Value::List(Vec::new())
+                }
+            },
+            Some(other) => {
+                self.wrong(key, "a list of names", other, "no names");
+                Value::List(Vec::new())
+            }
+        }
+    }
+    fn map(&mut self, v: &Value, key: &str) -> Value {
+        match v.get(key) {
+            None | Some(Value::Null) => Value::Map(BTreeMap::new()),
+            Some(x @ Value::Map(_)) => x.clone(),
+            Some(other) => {
+                self.wrong(key, "an object", other, "nothing");
+                Value::Map(BTreeMap::new())
+            }
+        }
+    }
+    fn flag(&mut self, v: &Value, key: &str) -> Value {
+        match v.get(key) {
+            None | Some(Value::Null) => Value::Bool(true),
+            Some(x @ Value::Bool(_)) => x.clone(),
+            Some(other) => {
+                self.wrong(key, "true or false", other, "true");
+                Value::Bool(true)
+            }
+        }
+    }
+}
+
+/// The agent package in the runtime's own format, built from the project's actor sections. A field of the wrong
+/// kind is reported at the field and read as its default, so the package that is built is the one ANIMUS is shown.
+fn package_value(doc: &Value, diagnostics: &mut Vec<Diagnostic>) -> Value {
     let project = doc.get("project").cloned().unwrap_or(Value::Null);
-    let need_rules = list(doc, "needs").iter().map(|n| Value::map([("need", text(n, "id").into()), ("rate_per_tick", int(n, "rate_per_tick", 0)), ("threshold", int(n, "threshold", 0))])).collect();
+    let at = |section: &str, v: &Value| format!("{section}/{}", text(v, "id"));
+    let need_rules = list(doc, "needs")
+        .iter()
+        .map(|n| {
+            let mut r = Read { path: at("needs", n), diagnostics };
+            Value::map([("need", text(n, "id").into()), ("rate_per_tick", r.int(n, "rate_per_tick", 0)), ("threshold", r.int(n, "threshold", 0))])
+        })
+        .collect();
     let goals = list(doc, "goals")
         .iter()
         .map(|g| {
-            let trigger = if text(g, "need").is_empty() { Value::Null } else { Value::map([("need", text(g, "need").into()), ("min", int(g, "need_min", 0))]) };
+            let weights = list(g, "weights");
+            let gpath = at("goals", g);
+            let terms = weights
+                .iter()
+                .enumerate()
+                .map(|(i, w)| {
+                    let mut rw = Read { path: format!("{gpath}/weights/{i}"), diagnostics };
+                    let input = ["need", "preference", "belief"].iter().find(|k| w.get(**k).is_some()).map_or(Value::Null, |k| Value::map([(*k, w.get(*k).cloned().unwrap_or(Value::Null))]));
+                    Value::map([("input", input), ("weight", rw.int(w, "weight", 0))])
+                })
+                .collect::<Vec<_>>();
+            let mut r = Read { path: gpath.clone(), diagnostics };
+            let trigger = if text(g, "need").is_empty() { Value::Null } else { Value::map([("need", text(g, "need").into()), ("min", r.int(g, "need_min", 0))]) };
             Value::map([
                 ("id", text(g, "id").into()),
-                ("priority_class", int(g, "priority_class", 0)),
-                ("urgency", int(g, "urgency", 0)),
-                ("preference", int(g, "preference", 0)),
-                ("obligation", int(g, "obligation", 0)),
-                ("expected_benefit", int(g, "expected_benefit", 0)),
-                ("estimated_cost", int(g, "estimated_cost", 0)),
-                ("risk", int(g, "risk", 0)),
-                ("desired_state", map_of(g, "wants")),
-                ("min_commitment_ticks", int(g, "min_commitment_ticks", 0)),
-                ("interruptible", g.get("interruptible").cloned().unwrap_or(Value::Bool(true))),
+                ("priority_class", r.int(g, "priority_class", 0)),
+                ("urgency", r.int(g, "urgency", 0)),
+                ("preference", r.int(g, "preference", 0)),
+                ("obligation", r.int(g, "obligation", 0)),
+                ("expected_benefit", r.int(g, "expected_benefit", 0)),
+                ("estimated_cost", r.int(g, "estimated_cost", 0)),
+                ("risk", r.int(g, "risk", 0)),
+                ("desired_state", r.map(g, "wants")),
+                ("min_commitment_ticks", r.int(g, "min_commitment_ticks", 0)),
+                ("interruptible", r.flag(g, "interruptible")),
                 ("need_trigger", trigger),
                 // A goal pursued only while these beliefs hold (spec 9.2 eligibility).
-                ("eligibility", map_of(g, "only_if")),
+                ("eligibility", r.map(g, "only_if")),
                 // Weighted inputs to its appeal: [{"need"|"preference"|"belief": name, "weight": n}].
-                (
-                    "terms",
-                    Value::List(
-                        list(g, "weights")
-                            .iter()
-                            .map(|w| {
-                                let input = ["need", "preference", "belief"]
-                                    .iter()
-                                    .find(|k| w.get(**k).is_some())
-                                    .map_or(Value::Null, |k| Value::map([(*k, w.get(*k).cloned().unwrap_or(Value::Null))]));
-                                Value::map([("input", input), ("weight", int(w, "weight", 0))])
-                            })
-                            .collect(),
-                    ),
-                ),
+                ("terms", Value::List(terms)),
             ])
         })
         .collect();
     let actions = list(doc, "actions")
         .iter()
         .map(|a| {
+            let targets = list(a, "targets");
+            let apath = at("actions", a);
+            let parameters = targets
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    let mut rt = Read { path: format!("{apath}/targets/{i}"), diagnostics };
+                    let mut m = vec![("name", rt.word(t, "name")), ("believed", rt.word(t, "believed"))];
+                    if let Some(e) = t.get("equals") {
+                        m.push(("equals", e.clone()));
+                    }
+                    if !text(t, "rank_by").is_empty() {
+                        m.push(("rank_by", text(t, "rank_by").into()));
+                    }
+                    // Further beliefs the target must match: {predicate: value}; "$location" is where the actor is.
+                    if let Some(also @ Value::Map(a)) = t.get("also") {
+                        if !a.is_empty() {
+                            m.push(("also", also.clone()));
+                        }
+                    }
+                    Value::map(m)
+                })
+                .collect::<Vec<_>>();
+            let mut r = Read { path: apath.clone(), diagnostics };
             Value::map([
                 ("id", text(a, "id").into()),
-                ("preconditions", map_of(a, "requires")),
-                ("predicted_effects", map_of(a, "produces")),
-                ("cost", int(a, "cost", 1)),
-                ("duration_ticks", int(a, "duration_ticks", 1)),
-                ("required_capabilities", strings(a, "capabilities")),
+                ("preconditions", r.map(a, "requires")),
+                ("predicted_effects", r.map(a, "produces")),
+                ("cost", r.int(a, "cost", 1)),
+                ("duration_ticks", r.int(a, "duration_ticks", 1)),
+                ("required_capabilities", r.words(a, "capabilities")),
                 // What the action holds while it is under way, acquired as one bundle (spec 10.1, 11.3).
-                ("required_reservations", strings(a, "reservations")),
-                ("interruptible", a.get("interruptible").cloned().unwrap_or(Value::Bool(true))),
+                ("required_reservations", r.words(a, "reservations")),
+                ("interruptible", r.flag(a, "interruptible")),
                 // What the action is aimed at, chosen from what the actor believes (spec 10.2).
-                (
-                    "parameters",
-                    Value::List(
-                        list(a, "targets")
-                            .iter()
-                            .map(|t| {
-                                let mut m = vec![("name", text(t, "name").into()), ("believed", text(t, "believed").into())];
-                                if let Some(e) = t.get("equals") {
-                                    m.push(("equals", e.clone()));
-                                }
-                                if !text(t, "rank_by").is_empty() {
-                                    m.push(("rank_by", text(t, "rank_by").into()));
-                                }
-                                // Further beliefs the target must match: {predicate: value}; "$location" is where the actor is.
-                                if let Some(also @ Value::Map(a)) = t.get("also") {
-                                    if !a.is_empty() {
-                                        m.push(("also", also.clone()));
-                                    }
-                                }
-                                Value::map(m)
-                            })
-                            .collect(),
-                    ),
-                ),
+                ("parameters", Value::List(parameters)),
             ])
         })
         .collect();
     let agents = list(doc, "actors")
         .iter()
         .map(|actor| {
+            let mut r = Read { path: at("actors", actor), diagnostics };
             let archetype = list(doc, "archetypes").iter().find(|a| text(a, "id") == text(actor, "archetype")).cloned().unwrap_or(Value::Null);
             let mut needs = map_of(&archetype, "needs").as_map().cloned().unwrap_or_default();
-            needs.extend(map_of(actor, "needs").as_map().cloned().unwrap_or_default());
+            needs.extend(r.map(actor, "needs").as_map().cloned().unwrap_or_default());
             let mut preferences = map_of(&archetype, "preferences").as_map().cloned().unwrap_or_default();
-            preferences.extend(map_of(actor, "preferences").as_map().cloned().unwrap_or_default());
-            let beliefs = map_of(actor, "knows")
+            preferences.extend(r.map(actor, "preferences").as_map().cloned().unwrap_or_default());
+            let knows = r.map(actor, "knows");
+            let beliefs = knows
                 .as_map()
                 .into_iter()
                 .flatten()
@@ -152,11 +237,11 @@ fn package_value(doc: &Value) -> Value {
                 .collect();
             Value::map([
                 ("id", text(actor, "id").into()),
-                ("archetype", text(actor, "archetype").into()),
-                ("location", actor.get("location").filter(|l| l.as_str().is_some_and(|s| !s.is_empty())).cloned().unwrap_or(Value::Null)),
+                ("archetype", r.word(actor, "archetype")),
+                ("location", r.word(actor, "location")),
                 ("needs", Value::Map(needs)),
                 ("capabilities", strings(&archetype, "capabilities")),
-                ("memberships", strings(actor, "groups")),
+                ("memberships", r.words(actor, "groups")),
                 ("preferences", Value::Map(preferences)),
                 ("beliefs", Value::List(beliefs)),
             ])
@@ -300,14 +385,14 @@ fn doc_path(doc: &Value, runtime_path: &str) -> String {
 
 pub fn compile(doc: &Value) -> ActorsCompiled {
     let mut diagnostics = Vec::new();
-    let mut push = |severity: Severity, source: &'static str, path: String, message: String| diagnostics.push(Diagnostic { severity, source, path, message });
+    let mut push = |severity: Severity, source: &'static str, code: &str, path: String, message: String| diagnostics.push(Diagnostic::new(severity, source, code, path, message));
     let defined = |section: &str, id: &str| list(doc, section).iter().any(|d| text(d, "id") == id);
 
     // Editor-level contracts: things the runtime has no notion of.
     for section in ["needs", "goals", "actions", "archetypes", "actors"] {
         for d in list(doc, section) {
             if !text(d, "id").contains(':') {
-                push(Severity::Error, "editor", format!("{section}/{}", text(d, "id")), "identifier must look like namespace:name".into());
+                push(Severity::Error, "editor", "INVALID_IDENTIFIER", format!("{section}/{}", text(d, "id")), "identifier must look like namespace:name".into());
             }
         }
     }
@@ -315,28 +400,28 @@ pub fn compile(doc: &Value) -> ActorsCompiled {
         let path = format!("archetypes/{}", text(a, "id"));
         let ty = text(a, "entity_type");
         if !ty.is_empty() && !defined("entity_types", ty) {
-            push(Severity::Warning, "editor", path.clone(), format!("entity type {ty:?} is not declared in Shared symbols"));
+            push(Severity::Warning, "editor", "UNKNOWN_REFERENCE", path.clone(), format!("entity type {ty:?} is not declared in Shared symbols"));
         }
         for need in map_of(a, "needs").as_map().into_iter().flatten().map(|(k, _)| k) {
             if !defined("needs", need) {
-                push(Severity::Warning, "editor", path.clone(), format!("starting level for {need:?}, which is not a defined need"));
+                push(Severity::Warning, "editor", "UNKNOWN_REFERENCE", path.clone(), format!("starting level for {need:?}, which is not a defined need"));
             }
         }
     }
     for actor in list(doc, "actors") {
         let path = format!("actors/{}", text(actor, "id"));
         if !defined("archetypes", text(actor, "archetype")) {
-            push(Severity::Error, "editor", path.clone(), format!("archetype {:?} does not exist", text(actor, "archetype")));
+            push(Severity::Error, "editor", "UNKNOWN_REFERENCE", path.clone(), format!("archetype {:?} does not exist", text(actor, "archetype")));
         }
         let entity = text(actor, "entity");
         // An actor's world body may be an entity, or an individual (or other record) the world's society creates.
         let in_society = list(doc, "society").iter().any(|e| e.get("params").map_or(false, |p| text(p, "id") == entity));
         if !entity.is_empty() && uses(doc, "world") && !defined("entities", entity) && !in_society {
-            push(Severity::Warning, "editor", path.clone(), format!("{entity:?} is not an instance in the world's initial state"));
+            push(Severity::Warning, "editor", "UNKNOWN_REFERENCE", path.clone(), format!("{entity:?} is not an instance in the world's initial state"));
         }
         for fact in map_of(actor, "knows").as_map().into_iter().flatten().map(|(k, _)| k) {
             if split_fact(fact).is_none() {
-                push(Severity::Error, "editor", format!("{path}/knows"), format!("fact {fact:?} must look like subject.predicate"));
+                push(Severity::Error, "editor", "INVALID_FIELD", format!("{path}/knows"), format!("fact {fact:?} must look like subject.predicate"));
             }
         }
     }
@@ -344,23 +429,23 @@ pub fn compile(doc: &Value) -> ActorsCompiled {
         let path = format!("actions/{}", text(a, "id"));
         if let Some(s) = a.get("satisfies").filter(|s| !text(s, "need").is_empty()) {
             if !defined("needs", text(s, "need")) {
-                push(Severity::Warning, "editor", format!("{path}/satisfies"), format!("need {:?} is not defined", text(s, "need")));
+                push(Severity::Warning, "editor", "UNKNOWN_REFERENCE", format!("{path}/satisfies"), format!("need {:?} is not defined", text(s, "need")));
             }
         }
         if let Some(p) = a.get("performs").filter(|p| !text(p, "command").is_empty()) {
             let command = text(p, "command");
             if !uses(doc, "world") {
-                push(Severity::Warning, "editor", format!("{path}/performs"), "the project does not use the world module, so the command is not run; the action simply succeeds".into());
+                push(Severity::Warning, "editor", "NOT_RUN", format!("{path}/performs"), "the project does not use the world module, so the command is not run; the action simply succeeds".into());
             } else if let Some(spec) = edict::schema::command(command) {
                 for param in spec.params.iter().filter(|p| p.required) {
                     if p.get("params").and_then(|x| x.get(param.name)).is_none() {
-                        push(Severity::Warning, "editor", format!("{path}/performs"), format!("{command} needs {:?}", param.name));
+                        push(Severity::Warning, "editor", "MISSING_FIELD", format!("{path}/performs"), format!("{command} needs {:?}", param.name));
                     }
                 }
             } else if list(doc, "world_actions").iter().any(|w| text(w, "id") == command) {
                 // A world action: the world checks its precondition when the intent resolves.
             } else if !edict::ops::COMMAND_TYPES.contains(&command) {
-                push(Severity::Error, "editor", format!("{path}/performs"), format!("{command:?} is not a world command"));
+                push(Severity::Error, "editor", "UNKNOWN_REFERENCE", format!("{path}/performs"), format!("{command:?} is not a world command"));
             }
         }
     }
@@ -371,44 +456,44 @@ pub fn compile(doc: &Value) -> ActorsCompiled {
         let path = format!("goals/{}", text(g, "id"));
         for fact in map_of(g, "only_if").as_map().into_iter().flatten().map(|(k, _)| k) {
             if split_fact(fact).is_none() {
-                push(Severity::Error, "editor", format!("{path}/only_if"), format!("fact {fact:?} must look like subject.predicate"));
+                push(Severity::Error, "editor", "INVALID_FIELD", format!("{path}/only_if"), format!("fact {fact:?} must look like subject.predicate"));
             }
         }
         for w in list(g, "weights") {
             if let Some(n) = w.get("need").and_then(Value::as_str).filter(|n| !defined("needs", n)) {
-                push(Severity::Warning, "editor", format!("{path}/weights"), format!("need {n:?} is not defined, so the term adds nothing"));
+                push(Severity::Warning, "editor", "UNKNOWN_REFERENCE", format!("{path}/weights"), format!("need {n:?} is not defined, so the term adds nothing"));
             }
             if let Some(b) = w.get("belief").and_then(Value::as_str).filter(|b| split_fact(b).is_none()) {
-                push(Severity::Error, "editor", format!("{path}/weights"), format!("belief {b:?} must look like subject.predicate"));
+                push(Severity::Error, "editor", "INVALID_FIELD", format!("{path}/weights"), format!("belief {b:?} must look like subject.predicate"));
             }
             if w.get("weight").is_some_and(|x| !whole(x)) {
-                push(Severity::Error, "editor", format!("{path}/weights"), "a weight is a whole number".into());
+                push(Severity::Error, "editor", "INVALID_FIELD", format!("{path}/weights"), "a weight is a whole number".into());
             }
         }
         // The execution window the host sets (ANIMUS `TemporalConstraint`, whose `feasible` refuses every plan when
         // the window opens after its deadline).
         for key in ["earliest_tick", "deadline_tick"] {
             if g.get(key).filter(|x| **x != Value::Null).is_some_and(|x| x.as_int().map_or(true, |t| t < 0)) {
-                push(Severity::Error, "editor", format!("{path}/{key}"), "a tick is a whole number, 0 or more".into());
+                push(Severity::Error, "editor", "INVALID_FIELD", format!("{path}/{key}"), "a tick is a whole number, 0 or more".into());
             }
         }
         if let (Some(e), Some(d)) = (g.get("earliest_tick").and_then(Value::as_int), g.get("deadline_tick").and_then(Value::as_int)) {
             if e > d {
-                push(Severity::Error, "editor", format!("{path}/deadline_tick"), format!("the deadline, tick {d}, is before the window opens at tick {e}, so no plan can meet it"));
+                push(Severity::Error, "editor", "INVALID_FIELD", format!("{path}/deadline_tick"), format!("the deadline, tick {d}, is before the window opens at tick {e}, so no plan can meet it"));
             }
         }
     }
     for a in list(doc, "actions") {
         if let Some(r) = a.get("retry_after") {
             if r.as_int().map_or(true, |t| t < 0) {
-                push(Severity::Error, "editor", format!("actions/{}/retry_after", text(a, "id")), "the retry is a whole number of ticks, 0 or more".into());
+                push(Severity::Error, "editor", "INVALID_FIELD", format!("actions/{}/retry_after", text(a, "id")), "the retry is a whole number of ticks, 0 or more".into());
             }
         }
     }
-    let int_map_check = |push: &mut dyn FnMut(Severity, &'static str, String, String), def: &Value, key: &str, path: &str| {
+    let int_map_check = |push: &mut dyn FnMut(Severity, &'static str, &str, String, String), def: &Value, key: &str, path: &str| {
         for (name, x) in map_of(def, key).as_map().into_iter().flatten() {
             if !whole(x) {
-                push(Severity::Error, "editor", format!("{path}/{key}"), format!("{name} must be a whole number"));
+                push(Severity::Error, "editor", "INVALID_FIELD", format!("{path}/{key}"), format!("{name} must be a whole number"));
             }
         }
     };
@@ -425,25 +510,25 @@ pub fn compile(doc: &Value) -> ActorsCompiled {
         int_map_check(&mut push, actor, "preferences", &path);
         for need in map_of(actor, "needs").as_map().into_iter().flatten().map(|(k, _)| k) {
             if !defined("needs", need) {
-                push(Severity::Warning, "editor", format!("{path}/needs"), format!("starting level for {need:?}, which is not a defined need"));
+                push(Severity::Warning, "editor", "UNKNOWN_REFERENCE", format!("{path}/needs"), format!("starting level for {need:?}, which is not a defined need"));
             }
         }
         let place = text(actor, "location");
         let places = list(doc, "society").iter().any(|e| text(e, "command") == "core:create_place" && e.get("params").map_or(false, |p| text(p, "id") == place));
         if !place.is_empty() && uses(doc, "world") && !places && !defined("entities", place) {
-            push(Severity::Warning, "editor", format!("{path}/location"), format!("{place:?} is not a place the world's society creates"));
+            push(Severity::Warning, "editor", "UNKNOWN_REFERENCE", format!("{path}/location"), format!("{place:?} is not a place the world's society creates"));
         }
         // A visibility policy is a shared name (NEXUS 8, 15): declared in Shared symbols or one of NEXUS's own.
         for p in list(actor, "sees").iter().filter_map(Value::as_str) {
             if !vocab.as_ref().is_some_and(|v| v.contains(nexus::SymbolKind::ObserverPolicy, p)) {
-                push(Severity::Warning, "editor", format!("{path}/sees"), format!("{p:?} is not a declared observer policy"));
+                push(Severity::Warning, "editor", "UNKNOWN_REFERENCE", format!("{path}/sees"), format!("{p:?} is not a declared observer policy"));
             }
         }
     }
     for p in list(doc, "perception") {
         let ty = text(p, "event_type");
         if !ty.is_empty() && uses(doc, "world") && !defined("event_types", ty) && edict::schema::event(ty).is_none() {
-            push(Severity::Warning, "editor", format!("perception/{}", text(p, "id")), format!("event type {ty:?} is not declared, so only a host can publish it"));
+            push(Severity::Warning, "editor", "UNKNOWN_REFERENCE", format!("perception/{}", text(p, "id")), format!("event type {ty:?} is not declared, so only a host can publish it"));
         }
     }
     if let Some(settings) = doc.get("actor_settings") {
@@ -451,19 +536,19 @@ pub fn compile(doc: &Value) -> ActorsCompiled {
             let least = if key == "max_planning_expansions" { 1 } else { 0 };
             if let Some(x) = settings.get(key).filter(|x| **x != Value::Null) {
                 if x.as_int().map_or(true, |n| n < least) {
-                    push(Severity::Error, "editor", format!("actor_settings/{key}"), format!("must be a whole number, {least} or more"));
+                    push(Severity::Error, "editor", "INVALID_FIELD", format!("actor_settings/{key}"), format!("must be a whole number, {least} or more"));
                 }
             }
         }
     }
     if let Some(f) = doc.get("fidelity").filter(|x| **x != Value::Null) {
         if !matches!(f, Value::Map(_)) {
-            push(Severity::Error, "editor", "fidelity".into(), "fidelity must be an object".into());
+            push(Severity::Error, "editor", "INVALID_FIELD", "fidelity".into(), "fidelity must be an object".into());
         } else {
             for key in ["hysteresis", "min_residence_ticks"] {
                 if let Some(x) = f.get(key).filter(|x| **x != Value::Null) {
                     if !whole(x) {
-                        push(Severity::Error, "editor", format!("fidelity/{key}"), "must be a whole number".into());
+                        push(Severity::Error, "editor", "INVALID_FIELD", format!("fidelity/{key}"), "must be a whole number".into());
                     }
                 }
             }
@@ -477,21 +562,21 @@ pub fn compile(doc: &Value) -> ActorsCompiled {
     for p in list(doc, "promotions") {
         let path = format!("promotions/{}", text(p, "id"));
         if !seen_promotions.insert(text(p, "id")) {
-            push(Severity::Error, "editor", path.clone(), format!("{} is defined more than once", text(p, "id")));
+            push(Severity::Error, "editor", "DUPLICATE_ID", path.clone(), format!("{} is defined more than once", text(p, "id")));
         }
         match PromotionRule::from_value(p) {
-            Err(e) => push(Severity::Error, "runtime", path.clone(), e.message),
+            Err(e) => push(Severity::Error, "runtime", e.code.as_str(), path.clone(), e.message),
             Ok(rule) => {
                 if !defined("archetypes", &rule.archetype) {
-                    push(Severity::Error, "editor", path.clone(), format!("archetype {:?} does not exist", rule.archetype));
+                    push(Severity::Error, "editor", "UNKNOWN_REFERENCE", path.clone(), format!("archetype {:?} does not exist", rule.archetype));
                 }
                 if !uses(doc, "world") {
-                    push(Severity::Warning, "editor", path.clone(), "the project does not use the world module, so nobody is ever promoted".into());
+                    push(Severity::Warning, "editor", "NOT_RUN", path.clone(), "the project does not use the world module, so nobody is ever promoted".into());
                 } else if !defined("event_types", &rule.event_type) && edict::schema::event(&rule.event_type).is_none() {
-                    push(Severity::Warning, "editor", path.clone(), format!("event type {:?} is not declared", rule.event_type));
+                    push(Severity::Warning, "editor", "UNKNOWN_REFERENCE", path.clone(), format!("event type {:?} is not declared", rule.event_type));
                 }
                 for need in rule.needs.keys().filter(|n| !defined("needs", n)) {
-                    push(Severity::Warning, "editor", path.clone(), format!("starting level for {need:?}, which is not a defined need"));
+                    push(Severity::Warning, "editor", "UNKNOWN_REFERENCE", path.clone(), format!("starting level for {need:?}, which is not a defined need"));
                 }
             }
         }
@@ -500,15 +585,15 @@ pub fn compile(doc: &Value) -> ActorsCompiled {
         let path = format!("collectives/{}", text(c, "id"));
         let leader = text(c, "speaks_for");
         if !leader.is_empty() && !defined("actors", leader) {
-            push(Severity::Warning, "editor", path.clone(), format!("{leader:?} is not an actor in the roster (it may be promoted during a run)"));
+            push(Severity::Warning, "editor", "UNKNOWN_REFERENCE", path.clone(), format!("{leader:?} is not an actor in the roster (it may be promoted during a run)"));
         }
         if !list(doc, "actors").iter().any(|a| list(a, "groups").iter().any(|g| g.as_str() == Some(text(c, "group")))) {
-            push(Severity::Warning, "editor", path, format!("no actor in the roster is in the group {:?}", text(c, "group")));
+            push(Severity::Warning, "editor", "UNKNOWN_REFERENCE", path, format!("no actor in the roster is in the group {:?}", text(c, "group")));
         }
     }
     for preset in list(doc, "perception_presets") {
         if preset.as_str() != Some("affordances") {
-            push(Severity::Error, "editor", "perception_presets".into(), format!("unknown perception preset {}; the only one is \"affordances\"", nexus::json::encode(preset)));
+            push(Severity::Error, "editor", "INVALID_FIELD", "perception_presets".into(), format!("unknown perception preset {}; the only one is \"affordances\"", nexus::json::encode(preset)));
         }
     }
     for run in list(doc, "actor_runs") {
@@ -516,23 +601,27 @@ pub fn compile(doc: &Value) -> ActorsCompiled {
             let path = format!("actor_runs/{}/steps/{}", text(run, "id"), text(st, "id"));
             let to = text(st, "to");
             if !to.is_empty() && to != "*" && !defined("actors", to) {
-                push(Severity::Warning, "editor", path.clone(), format!("actor {to:?} does not exist"));
+                push(Severity::Warning, "editor", "UNKNOWN_REFERENCE", path.clone(), format!("actor {to:?} does not exist"));
             }
             if text(st, "kind") == "fail" && !defined("actions", text(st, "action")) {
-                push(Severity::Warning, "editor", path.clone(), format!("action {:?} does not exist", text(st, "action")));
+                push(Severity::Warning, "editor", "UNKNOWN_REFERENCE", path.clone(), format!("action {:?} does not exist", text(st, "action")));
             }
             if text(st, "kind") != "fail" && split_fact(text(st, "fact")).is_none() {
-                push(Severity::Warning, "editor", path, format!("fact {:?} must look like subject.predicate", text(st, "fact")));
+                push(Severity::Warning, "editor", "INVALID_FIELD", path, format!("fact {:?} must look like subject.predicate", text(st, "fact")));
             }
         }
     }
 
     // The runtime parses and validates its own format.
-    let raw = package_value(doc);
+    let mut read = Vec::new();
+    let raw = package_value(doc, &mut read);
+    for d in read {
+        push(d.severity, d.source, &d.code, d.path.clone(), d.message.clone());
+    }
     let package = match AgentPackage::from_value(&raw) {
         Ok(p) => {
             for issue in p.validate() {
-                push(if issue.error { Severity::Error } else { Severity::Warning }, "runtime", doc_path(doc, &issue.path), issue.message);
+                push(if issue.error { Severity::Error } else { Severity::Warning }, "runtime", "ACTOR_PACKAGE_INVALID", doc_path(doc, &issue.path), issue.message);
             }
             Some(p)
         }
@@ -550,7 +639,7 @@ pub fn compile(doc: &Value) -> ActorsCompiled {
                         "actors".into()
                     }
                 });
-            push(Severity::Error, "runtime", path, e.message);
+            push(Severity::Error, "runtime", e.code.as_str(), path, e.message);
             None
         }
     };
@@ -559,7 +648,7 @@ pub fn compile(doc: &Value) -> ActorsCompiled {
     let package = package.filter(|_| ok).and_then(|p| match p.instantiate() {
         Ok(_) => Some(p),
         Err(e) => {
-            diagnostics.push(Diagnostic { severity: Severity::Error, source: "runtime", path: "actors".into(), message: e.message });
+            diagnostics.push(Diagnostic::new(Severity::Error, "runtime", "ACTOR_PACKAGE_REFUSED", "actors", e.message));
             None
         }
     });
@@ -885,6 +974,7 @@ pub fn run(package: &AgentPackage, doc: &Value, scenario: &Value, world_package:
             }
             let goal = agent.current_goal.as_ref().and_then(|g| kernel.goals.iter().find(|x| &x.id == g));
             let waiting = pending.iter().any(|p| &p.actor == id);
+
             let has_step = kernel.plans.get(id).is_some_and(|p| p.valid && p.goal_id == goal.map_or("", |g| g.id.as_str()) && !p.is_complete());
             let blocked = match goal {
                 Some(g) if g.eligible(agent, &kernel.beliefs[id]) && !waiting && !has_step => explain_no_plan(&kernel, id, g),

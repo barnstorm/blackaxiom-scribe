@@ -32,7 +32,7 @@ impl SchemaRegistry {
             ]),
             extensions: BTreeSet::new(),
             entity_types: BTreeSet::from(["individual".into(), "place".into(), "institution".into(), "generic".into()]),
-            resource_types: BTreeSet::from(["sim:food".into(), "sim:timber".into(), "sim:ore".into(), "sim:currency".into()]),
+            resource_types: BTreeSet::new(),
             event_types: BTreeSet::new(),
             action_schemas: BTreeSet::new(),
         }
@@ -186,6 +186,7 @@ impl PortablePackage {
     /// Lowers this portable package into an executable `omen::ContentPack` (S-17, S-18).
     pub fn lower_to_omen(&self) -> Result<ContentPack> {
         let mut pack = ContentPack::new(&self.pack_id, &self.pack_version);
+        pack.schema_version = crate::narrative::pack_schema_version(self.definitions.values().cloned());
         pack.required_capabilities = self.required_capabilities.clone();
         for (id, def) in &self.definitions {
             if def.get("doc_kind").and_then(Value::as_str) == Some("graph") || def.get("nodes").is_some() {

@@ -32,23 +32,62 @@ impl NarrativeCompiled {
 
 fn strip(v: &Value, keys: &[&str]) -> Value {
     match v {
-        Value::Map(m) => Value::Map(m.iter().filter(|(k, _)| !keys.contains(&k.as_str())).map(|(k, x)| (k.clone(), x.clone())).collect()),
+        Value::Map(m) => Value::Map(
+            m.iter()
+                .filter(|(k, _)| !keys.contains(&k.as_str()) && !crate::schema::is_extension(k))
+                .map(|(k, x)| (k.clone(), x.clone()))
+                .collect(),
+        ),
         other => other.clone(),
     }
 }
 
-/// The graph body the compiler and runtime see: authoring labels and notes are removed from the graph and
-/// from each of its definitions. Nothing inside a definition (for example request parameters) is touched.
+fn strip_list(m: &mut BTreeMap<String, Value>, key: &str, nested: &[&str]) {
+    if let Some(Value::List(items)) = m.get_mut(key) {
+        for item in items.iter_mut() {
+            *item = strip(item, nested);
+        }
+    }
+}
+
+fn strip_field(m: &mut BTreeMap<String, Value>, key: &str) {
+    if let Some(v) = m.get_mut(key) {
+        *v = strip(v, &[]);
+    }
+}
+
+/// The graph body the compiler and runtime see: authoring labels, notes, and `x_*` extension fields (SCRIBE 5:
+/// kept in `project.json`, not passed to OMEN's strict loader) are removed from the graph and from each of its
+/// definitions. Nothing inside request `parameters`, `payload_equals`, or `context_map` is touched.
 pub fn graph_body(graph: &Value) -> Value {
     let mut body = strip(graph, &["id", "label", "note"]);
     if let Value::Map(m) = &mut body {
         for section in PARTS {
             if let Some(Value::List(items)) = m.get_mut(section) {
                 for item in items.iter_mut() {
-                    *item = strip(item, &["label", "note"]);
+                    let mut cleaned = strip(item, &["label", "note"]);
+                    if let Value::Map(im) = &mut cleaned {
+                        match section {
+                            "roles" => strip_field(im, "hold"),
+                            "nodes" => {
+                                for k in ["repeat", "failure_policy", "invalidation", "late_result_policy"] {
+                                    strip_field(im, k);
+                                }
+                                strip_list(im, "outcomes", &["label", "note"]);
+                            }
+                            "obligations" => {
+                                strip_field(im, "deadline_disposition");
+                                strip_list(im, "escalation", &["label", "note"]);
+                            }
+                            "outcome_groups" => strip_list(im, "members", &[]),
+                            _ => {}
+                        }
+                    }
+                    *item = cleaned;
                 }
             }
         }
+        strip_field(m, "late_result_policy");
     }
     body
 }
@@ -67,6 +106,25 @@ fn capabilities(doc: &Value) -> BTreeSet<String> {
         caps.insert(nexus::cap::PRESENTATION_DISCLOSE.into());
     }
     caps
+}
+
+/// The content schema version a progression needs, as OMEN's loader judges it (`omen::load::content_pack`): 2 when
+/// it uses a part version 2 adds (activation triggers; an obligation's deadline disposition or priority), else 1. The
+/// source document, the exported content pack and the manifest all state it (`tests/authoring_omen_ext.rs` holds it to
+/// the loader: a pack that declares 1 for such a progression is refused INCOMPATIBLE_VERSION).
+pub fn content_schema_version(graph: &Value) -> i64 {
+    let triggers = list(graph, "activation_triggers").iter().any(|_| true);
+    let obligations = |key: &str| list(graph, "obligations").iter().any(|o| o.get(key).map_or(false, |x| *x != Value::Null));
+    if triggers || obligations("deadline_disposition") || obligations("priority") {
+        2
+    } else {
+        1
+    }
+}
+
+/// The content schema version of a pack: the highest its progressions need.
+pub fn pack_schema_version(graphs: impl Iterator<Item = Value>) -> i64 {
+    graphs.map(|g| content_schema_version(&g)).max().unwrap_or(1)
 }
 
 /// Where a compiler diagnostic belongs: the graph, or the part inside a graph (a beat, a role, a constraint, a
@@ -97,12 +155,13 @@ pub fn compile(doc: &Value) -> NarrativeCompiled {
         let id = text(g, "id");
         let path = format!("graphs/{id}");
         if !seen.insert(id) {
-            diagnostics.push(Diagnostic { severity: Severity::Error, source: "editor", path, message: format!("{id} is defined more than once") });
+            diagnostics.push(Diagnostic::new(Severity::Error, "editor", "DUPLICATE_ID", path, format!("{id} is defined more than once")));
             continue;
         }
-        let source = SourceDocument { id: id.into(), kind: "graph".into(), source_path: "project.json".into(), schema_version: 1, revision: 1, body: graph_body(g) };
+        let body = graph_body(g);
+        let source = SourceDocument { id: id.to_string(), kind: "graph".into(), source_path: crate::workspace::PROJECT_FILE.into(), schema_version: content_schema_version(&body), revision: 1, body };
         if let Err(e) = authoring.add_document(source) {
-            diagnostics.push(Diagnostic { severity: Severity::Error, source: "editor", path, message: format!("identifier must look like namespace:name ({})", e.message) });
+            diagnostics.push(Diagnostic::new(Severity::Error, "editor", "INVALID_IDENTIFIER", path, format!("identifier must look like namespace:name ({})", e.message)));
         }
     }
     let result = Compiler::compile(&authoring, &SchemaRegistry::reference_default());
@@ -112,7 +171,9 @@ pub fn compile(doc: &Value) -> NarrativeCompiled {
         let path = graph.and_then(|g| loader_part(&d.definition_id, g, &d.message)).unwrap_or_else(|| path_of(doc, &d.definition_id));
         // Each finding carries OMEN's code, whether its loader or its content validation gave it (UX-009).
         let message = if d.code.is_empty() { d.message } else { format!("{}: {}", d.code, d.message) };
-        diagnostics.push(Diagnostic { severity: if d.severity == "error" { Severity::Error } else { Severity::Warning }, source: "runtime", path, message });
+        // The code is OMEN's own, kept as a field and not only in the text (SCRIBE 18).
+        let code = if d.code.is_empty() { "OMEN_REFUSED" } else { d.code.as_str() };
+        diagnostics.push(Diagnostic { related: vec![d.definition_id.clone()], ..Diagnostic::new(if d.severity == "error" { Severity::Error } else { Severity::Warning }, "runtime", code, path, message) });
     }
     diagnostics.extend(reference_checks(doc));
     let mut package = if diagnostics.iter().any(|d| d.severity == Severity::Error) { None } else { result.package };
@@ -135,7 +196,7 @@ pub fn compile(doc: &Value) -> NarrativeCompiled {
                                 same.severity = Severity::Error;
                             }
                         }
-                        None => diagnostics.push(Diagnostic { severity, source: "runtime", path, message }),
+                        None => diagnostics.push(Diagnostic { related: vec![d.definition_id.clone()], ..Diagnostic::new(severity, "runtime", &d.code, path, message) }),
                     }
                 }
                 if !report.valid {
@@ -143,7 +204,7 @@ pub fn compile(doc: &Value) -> NarrativeCompiled {
                 }
             }
             Err(e) => {
-                diagnostics.push(Diagnostic { severity: Severity::Error, source: "runtime", path: "graphs".into(), message: format!("the pack does not lower to the runtime's content: {}", e.message) });
+                diagnostics.push(Diagnostic::new(Severity::Error, "runtime", "CONTENT_REFUSED", "graphs", format!("the pack does not lower to the runtime's content: {}", e.message)));
                 package = None;
             }
         }
@@ -189,6 +250,16 @@ fn loader_part(gid: &str, g: &Value, message: &str) -> Option<String> {
 /// The condition or effect of a beat the loader refuses: its eligibility, its invalidation's condition, an outcome's
 /// condition, or one effect (each effect is read in a copy of the beat that has only it).
 fn node_part(n: &Value, cond_refused: &dyn Fn(Option<&Value>) -> bool, refuses: &dyn Fn(Value) -> bool) -> Option<String> {
+    let bare = {
+        let mut m = n.as_map().cloned().unwrap_or_default();
+        for k in ["eligibility", "invalidation", "start_effects", "outcomes"] {
+            m.remove(k);
+        }
+        Value::Map(m)
+    };
+    if refuses(bare) {
+        return None;
+    }
     if cond_refused(n.get("eligibility")) {
         return Some("eligibility".into());
     }
@@ -221,8 +292,11 @@ fn node_part(n: &Value, cond_refused: &dyn Fn(Option<&Value>) -> bool, refuses: 
     None
 }
 
-/// The control policies OMEN knows (`omen::load`: any other name is read as hybrid).
+/// The control policies OMEN's loader knows (`omen::load`: any other name is read as hybrid).
 const POLICIES: [&str; 5] = ["observational", "emergent", "directed", "scripted", "hybrid"];
+/// The ones its runtime acts on, and so the ones the studio's form offers: observational (`validate_content` refuses a
+/// world-changing request from such a beat) and hybrid, the default.
+pub const ENFORCED_POLICIES: [&str; 2] = ["observational", "hybrid"];
 /// The states a closing sets (`omen::load` reads any other as fulfilled).
 const TERMINAL: [&str; 4] = ["fulfilled", "broken", "waived", "invalidated"];
 /// The states an obligation can be in, and an instance.
@@ -233,10 +307,17 @@ const INSTANCE_STATES: [&str; 6] = ["created", "running", "suspended", "resolved
 /// progression that is not there (OMEN's validation does not look inside these): each at the field.
 fn editor_checks(doc: &Value) -> Vec<Diagnostic> {
     let mut out = Vec::new();
-    let mut put = |severity: Severity, path: String, message: String| out.push(Diagnostic { severity, source: "editor", path, message });
+    let mut put = |severity: Severity, code: &str, path: String, message: String| out.push(Diagnostic::new(severity, "editor", code, path, message));
     for g in list(doc, "graphs") {
         let gid = text(g, "id");
         let base = format!("graphs/{gid}");
+        if let Some(p) = g.get("default_policy").and_then(Value::as_str) {
+            if !POLICIES.contains(&p) {
+                put(Severity::Error, "INVALID_FIELD", format!("{base}/default_policy"), format!("{p:?} is not a control policy OMEN knows ({})", POLICIES.join(", ")));
+            } else if !ENFORCED_POLICIES.contains(&p) && !matches!(p, "directed" | "scripted") {
+                put(Severity::Warning, "UNENFORCED_POLICY", format!("{base}/default_policy"), format!("{p:?} is read by OMEN's loader and nothing in its runtime acts on it, so beats inheriting it behave as hybrid; the studio offers {} (OMEN acts on those)", ENFORCED_POLICIES.join(" and ")));
+            }
+        }
         let has = |section: &str, id: &str| list(g, section).iter().any(|x| text(x, "id") == id);
         let outcome_of = |node: &str, outcome: &str| list(g, "nodes").iter().any(|n| text(n, "id") == node && list(n, "outcomes").iter().any(|o| text(o, "id") == outcome));
         // A condition's references to the graph's own beats, obligations and roles.
@@ -255,12 +336,15 @@ fn editor_checks(doc: &Value) -> Vec<Diagnostic> {
             conds.extend(n.get("invalidation").and_then(|i| i.get("when")).map(|c| (format!("{at}/invalidation/when"), c)));
             if let Some(p) = n.get("policy").and_then(Value::as_str) {
                 if !POLICIES.contains(&p) {
-                    put(Severity::Error, format!("{at}/policy"), format!("{p:?} is not a control policy OMEN knows ({}); it would be read as hybrid", POLICIES.join(", ")));
+                    put(Severity::Error, "INVALID_FIELD", format!("{at}/policy"), format!("{p:?} is not a control policy OMEN knows ({})", POLICIES.join(", ")));
+                } else if !ENFORCED_POLICIES.contains(&p) && !matches!(p, "directed" | "scripted") {
+                    // Read by the loader, and nothing in OMEN's runtime acts on it: the studio does not offer it (SC-R01).
+                    put(Severity::Warning, "UNENFORCED_POLICY", format!("{at}/policy"), format!("{p:?} is read by OMEN's loader and nothing in its runtime acts on it, so the beat behaves as hybrid; the studio offers {} (OMEN acts on those)", ENFORCED_POLICIES.join(" and ")));
                 }
             }
             if let Some(m) = n.get("repeat").and_then(|r| r.get("max_count")).and_then(Value::as_int) {
                 if m < 1 {
-                    put(Severity::Error, format!("{at}/repeat/max_count"), format!("a beat that repeats happens at least 1 time; OMEN would read {m} as 1"));
+                    put(Severity::Error, "INVALID_FIELD", format!("{at}/repeat/max_count"), format!("a beat that repeats happens at least 1 time; OMEN would read {m} as 1"));
                 }
             }
             let mut effects: Vec<(String, &Value)> = list(n, "start_effects").iter().enumerate().map(|(i, f)| (format!("{at}/start_effects/{i}"), f)).collect();
@@ -274,12 +358,12 @@ fn editor_checks(doc: &Value) -> Vec<Diagnostic> {
                     "dispose_obligation" => {
                         if let Some(s) = f.get("status").and_then(Value::as_str) {
                             if !TERMINAL.contains(&s) {
-                                put(Severity::Error, format!("{path}/status"), format!("{s:?} is not a state a closing sets ({}); OMEN would read it as fulfilled", TERMINAL.join(", ")));
+                                put(Severity::Error, "INVALID_FIELD", format!("{path}/status"), format!("{s:?} is not a state a closing sets ({}); OMEN would read it as fulfilled", TERMINAL.join(", ")));
                             }
                         }
                     }
                     "adjust_urgency" if !text(f, "node").is_empty() && !has("nodes", text(f, "node")) => {
-                        put(Severity::Error, path, format!("{} is not a beat of {gid}", text(f, "node")));
+                        put(Severity::Error, "UNKNOWN_REFERENCE", path, format!("{} is not a beat of {gid}", text(f, "node")));
                     }
                     _ => {}
                 }
@@ -289,15 +373,15 @@ fn editor_checks(doc: &Value) -> Vec<Diagnostic> {
             walk_cond(c, &mut |c| {
                 let (op, node, ob, role) = (text(c, "op"), text(c, "node"), text(c, "obligation"), text(c, "role"));
                 if op == "outcome_is" && !has("nodes", node) {
-                    put(Severity::Error, path.clone(), format!("{node} is not a beat of {gid}"));
+                    put(Severity::Error, "UNKNOWN_REFERENCE", path.clone(), format!("{node} is not a beat of {gid}"));
                 } else if op == "outcome_is" && !outcome_of(node, text(c, "outcome")) {
-                    put(Severity::Error, path.clone(), format!("{node} has no outcome {}", text(c, "outcome")));
+                    put(Severity::Error, "UNKNOWN_REFERENCE", path.clone(), format!("{node} has no outcome {}", text(c, "outcome")));
                 }
                 if (op == "obligation_is" || op == "latest_obligation_is") && !has("obligations", ob) {
-                    put(Severity::Error, path.clone(), format!("{ob} is not an obligation of {gid}"));
+                    put(Severity::Error, "UNKNOWN_REFERENCE", path.clone(), format!("{ob} is not an obligation of {gid}"));
                 }
                 if op == "event_matched" && !role.is_empty() && !has("roles", role) {
-                    put(Severity::Error, path.clone(), format!("{role} is not a role of {gid}"));
+                    put(Severity::Error, "UNKNOWN_REFERENCE", path.clone(), format!("{role} is not a role of {gid}"));
                 }
             });
         }
@@ -305,25 +389,25 @@ fn editor_checks(doc: &Value) -> Vec<Diagnostic> {
             for e in list(o, "escalation") {
                 let t = text(e, "target_node");
                 if !t.is_empty() && !has("nodes", t) {
-                    put(Severity::Error, format!("{base}/obligations/{}/escalation/{}", text(o, "id"), text(e, "id")), format!("it raises the urgency of {t}, which is not a beat of {gid}"));
+                    put(Severity::Error, "UNKNOWN_REFERENCE", format!("{base}/obligations/{}/escalation/{}", text(o, "id"), text(e, "id")), format!("it raises the urgency of {t}, which is not a beat of {gid}"));
                 }
             }
         }
         for c in list(g, "constraints") {
             let t = text(c, "target_node");
             if !has("nodes", t) {
-                put(Severity::Error, format!("{base}/constraints/{}/target_node", text(c, "id")), format!("{t:?} is not a beat of {gid}"));
+                put(Severity::Error, "UNKNOWN_REFERENCE", format!("{base}/constraints/{}/target_node", text(c, "id")), format!("{t:?} is not a beat of {gid}"));
             }
         }
         for og in list(g, "outcome_groups") {
             let at = format!("{base}/outcome_groups/{}", text(og, "id"));
             let (min, max) = (og.get("min_count").and_then(Value::as_int).unwrap_or(1), og.get("max_count").and_then(Value::as_int).unwrap_or(1));
             if min > max {
-                put(Severity::Error, at.clone(), format!("at least {min} and at most {max}: no count satisfies both, so the progression could never be done"));
+                put(Severity::Error, "INVALID_FIELD", at.clone(), format!("at least {min} and at most {max}: no count satisfies both, so the progression could never be done"));
             }
             for m in list(og, "members") {
                 if !outcome_of(text(m, "node"), text(m, "outcome")) {
-                    put(Severity::Error, at.clone(), format!("{} {} is not an outcome of a beat of {gid}; OMEN never counts it", text(m, "node"), text(m, "outcome")));
+                    put(Severity::Error, "UNKNOWN_REFERENCE", at.clone(), format!("{} {} is not an outcome of a beat of {gid}; OMEN never counts it", text(m, "node"), text(m, "outcome")));
                 }
             }
         }
@@ -331,7 +415,7 @@ fn editor_checks(doc: &Value) -> Vec<Diagnostic> {
             let keys = t.get("context_map").and_then(Value::as_map);
             for k in list(t, "dedup_key").iter().filter_map(Value::as_str) {
                 if !keys.map_or(false, |m| m.contains_key(k)) {
-                    put(Severity::Warning, format!("{base}/activation_triggers/{}", text(t, "id")), format!("it counts starts by {k}, which is not a key of its start context, so every start counts the same"));
+                    put(Severity::Warning, "UNKNOWN_REFERENCE", format!("{base}/activation_triggers/{}", text(t, "id")), format!("it counts starts by {k}, which is not a key of its start context, so every start counts the same"));
                 }
             }
         }
@@ -353,7 +437,7 @@ fn editor_checks(doc: &Value) -> Vec<Diagnostic> {
                 _ => None,
             };
             if let Some(m) = problem {
-                put(Severity::Error, path, m);
+                put(Severity::Error, "INVALID_EXPECTATION", path, m);
             }
         }
     }
@@ -375,7 +459,7 @@ fn walk_cond<'a>(c: &'a Value, f: &mut dyn FnMut(&'a Value)) {
 fn reference_checks(doc: &Value) -> Vec<Diagnostic> {
     let defined = |section: &str, id: &str| list(doc, section).iter().any(|d| text(d, "id") == id);
     let mut out = Vec::new();
-    let mut warn = |u: &Use, message: String| out.push(Diagnostic { severity: Severity::Warning, source: "editor", path: u.path.clone(), message });
+    let mut warn = |u: &Use, message: String| out.push(Diagnostic { related: vec![u.id.clone()], ..Diagnostic::new(Severity::Warning, "editor", "UNKNOWN_REFERENCE", u.path.clone(), message) });
     for u in symbols::narrative_uses(doc) {
         // Shared symbol kinds (event, entity_type, predicate, attribute, relationship, action, observer_policy)
         // are checked by OMEN's `ContentPack::check_vocabulary`. Only single-entity instance ids are checked here.

@@ -934,7 +934,7 @@ function intIn(fk, value, onchange, attrs) {
 }
 function selectIn(fk, value, options, onchange, attrs) {
   const opts = options.map((o) => (typeof o === "string" ? [o, o] : o));
-  if (value !== undefined && value !== null && value !== "" && !opts.some((o) => o[0] === value)) opts.push([value, value + "  (not defined)"]);
+  if (value !== undefined && value !== null && value !== "" && !opts.some((o) => o[0] === value)) opts.push([value, (attrs && attrs.missing ? attrs.missing(value) : value + "  (not defined)")]);
   return h("select", Object.assign({ "data-fk": fk, onchange: (e) => onchange(e.target.value) }, attrs || {}), opts.map((o) => h("option", { value: o[0], selected: o[0] === value }, o[1])));
 }
 function diagList(prefix) { return diagsFor(prefix).map((d) => h("div", { class: "diag " + d.severity, title: "Reported by the " + d.source }, d.message, h("span", { class: "muted" }, "  · " + d.source))); }
@@ -1491,8 +1491,33 @@ const NEGATIVE_EDGES = ["excludes", "invalidates", "suspends"];
 // what a failed request does, the states an occurrence can be invalidated from, an instance's states.
 const OBLIGATION_STATUSES = ["open", "suspended", "fulfilled", "broken", "waived", "invalidated"];
 const TERMINAL_STATUSES = ["fulfilled", "broken", "waived", "invalidated"];
-const POLICIES = [["", "hybrid (default)"], ["observational", "observational: notices, never acts on the world"], ["emergent", "emergent"], ["directed", "directed"], ["scripted", "scripted"], ["hybrid", "hybrid"]];
-const FAILURES = [["", "the beat fails (default)"], ["fail", "the beat fails"], ["retry", "ask again"], ["resolve", "end with an outcome"], ["suspend", "suspend the beat"], ["invalidate", "invalidate the beat"]];
+// The control policies the studio offers are the ones OMEN's runtime acts on: observational (its validator refuses a
+// world-changing request from such a beat) and hybrid, the default. OMEN's loader also reads emergent, directed and
+// scripted, and nothing in its runtime does anything with them (BA-CAR-002 SC-R01: "Do not create an authoring form for a
+// runtime feature that is not supported"); a beat that carries one keeps it and is marked so below.
+const POLICIES = [["", "hybrid (default)"], ["observational", "observational: notices, never acts on the world"], ["hybrid", "hybrid"]];
+const FAILURES = [["", "the beat fails (default)"], ["fail", "the beat fails"], ["retry", "ask again"], ["resolve", "end with an outcome"], ["substitute", "replace unavailable role"], ["suspend", "suspend the beat"], ["invalidate", "invalidate the beat"]];
+const LATE_RESULTS = [["", "domain default"], ["journal_only", "record in journal only"], ["set_gate", "activate a gate"], ["establish_assertion", "establish an assertion"], ["compensate", "send a compensating request"]];
+function lateResultEditor(fk, v, set) {
+  const kind = typeof v === "string" ? v : v && typeof v === "object" ? v.kind || "" : "";
+  const base = v && typeof v === "object" ? v : {};
+  const put = (fn) => { const c = Object.assign({}, base); fn(c); set(c); };
+  return [field("When a request answers after its deadline", selectIn(fk, kind, LATE_RESULTS, (nk) => {
+      if (!nk) set(undefined);
+      else if (nk === "journal_only") set(Object.keys(base).some((k) => k !== "kind") ? Object.assign({}, base, { kind: nk }) : nk);
+      else if (nk === "set_gate") set(Object.assign({}, base, { kind: nk, gate: base.gate || base.gate_id || "" }));
+      else if (nk === "establish_assertion") set(Object.assign({}, base, { kind: nk, proposition: base.proposition || "", perspective: base.perspective || "narrator" }));
+      else if (nk === "compensate") set(Object.assign({}, base, { kind: nk, target_adapter: base.target_adapter || "world", action: base.action || "", parameters: base.parameters || {} }));
+    })),
+    kind === "set_gate" ? field("Gate", textIn(fk + ".gate", base.gate || base.gate_id || "", (x) => put((c) => { c.gate = x; delete c.gate_id; }), { class: "mono" })) : null,
+    kind === "establish_assertion" ? h("div", { class: "two" },
+      field("Proposition", textIn(fk + ".prop", base.proposition || "", (x) => put((c) => { c.proposition = x; }), { class: "mono" })),
+      field("Perspective", textIn(fk + ".persp", base.perspective || "", (x) => put((c) => { if (x) c.perspective = x; else delete c.perspective; }), { class: "mono" }))) : null,
+    kind === "compensate" ? [h("div", { class: "two" },
+      field("Target", selectIn(fk + ".target", base.target_adapter || "world", ["world", "host", "disclosure"], (x) => put((c) => { c.target_adapter = x; }))),
+      field("Action", textIn(fk + ".action", base.action || "", (x) => put((c) => { c.action = x; }), { class: "mono" }))),
+      field("Parameters (JSON)", jsonIn(fk + ".params", base.parameters || {}, (x) => put((c) => { c.parameters = x || {}; })))] : null];
+}
 const INVALIDATION_STATES = ["selected", "active", "suspended"];
 const INSTANCE_STATUSES = ["created", "running", "suspended", "resolved", "failed", "cancelled"];
 const COND = {
@@ -1645,7 +1670,9 @@ function effectsEditor(fk, list, onChange, g) {
     const put = (next) => onChange(list.map((y, j) => (j === i ? next : y)));
     return h("div", { class: "expr" }, h("div", { class: "top" },
         selectIn(fk + "." + i + ".type", f.type, Object.entries(EFFECTS).map(([k, v]) => [k, v.label]), (t) => {
-          const next = { type: t };
+          // What the old effect said that its type did not show is kept; its own fields go.
+          const rest = Object.fromEntries(Object.entries(f).filter(([k]) => k !== "type" && !((EFFECTS[f.type] || { fields: [] }).fields || []).some(([fk2]) => fk2 === k)));
+          const next = Object.assign({}, rest, { type: t });
           for (const [key, type, opts] of EFFECTS[t].fields) next[key] = type === "enum" ? opts[0] : type === "json" ? {} : type === "int" ? 0 : type === "oblig" ? ((g.obligations || [])[0] || {}).id || ""
             : type === "node" ? ((g.nodes || [])[0] || {}).id || "" : "";
           if (t === "request_world_action") delete next.actor;
@@ -1864,6 +1891,7 @@ function inspGraph(s) {
       field("Its role", selectIn("role." + i + ".from_role", r.from_role || "", roles.map((y) => [y.id, y.id]), (v) => setRole(i, (x) => { x.from_role = v; })), "Whom that beat's latest occurrence bound to it.")) : null,
     h("div", { class: "two" }, field("At least", intIn("role." + i + ".min", r.min_cardinality, (v) => setRole(i, (x) => putOpt(x, "min_cardinality", v)), { min: 0 })),
       field("At most", intIn("role." + i + ".max", r.max_cardinality, (v) => setRole(i, (x) => putOpt(x, "max_cardinality", v)), { min: 1 }), "Entities. Empty: one.")),
+    field("Scope", selectIn("role." + i + ".scope", r.binding_scope || "", [["", "instance (default)"], ["occurrence", "occurrence"], ["arc", "arc"], ["instance", "instance"]], (v) => setRole(i, (x) => putOpt(x, "binding_scope", v))), "How long a binding stays fixed (OMEN 11)."),
     field("Not the same entity as", textIn("role." + i + ".distinct", listText(r.distinct_from), (v) => setRole(i, (x) => putOpt(x, "distinct_from", listOf(v))), { class: "mono" }), "Comma-separated roles."),
     field("Only an entity that knows", textIn("role." + i + ".fact", r.required_fact, (v) => setRole(i, (x) => putOpt(x, "required_fact", v)), { class: "mono", list: "role." + i + ".facts" }),
       "A shared predicate the entity must know. Empty: anyone."),
@@ -1917,6 +1945,9 @@ function inspGraph(s) {
     nestedId(g, D("graphs"), "graph"),
     h("div", { class: "two" }, field("Version", intIn("g.version", g.version, (v) => editGraph((x) => putOpt(x, "version", v)), { min: 1 })),
       field("Arcs", textIn("g.arcs", listText(g.arcs), (v) => editGraph((x) => { x.arcs = listOf(v); }), { class: "mono" }), "Comma-separated. Each beat belongs to one.")),
+    field("Default control", selectIn("g.policy", g.default_policy || "", POLICIES, (v) => editGraph((x) => putOpt(x, "default_policy", v)), { missing: (v) => v + "  (not enforced by OMEN; behaves as hybrid or is refused)" }), "Inherited by beats that declare no policy of their own."),
+    checkIn("g.partial", !!g.allow_partial_binding_search, (on) => editGraph((x) => { if (on) x.allow_partial_binding_search = true; else delete x.allow_partial_binding_search; }), "Allow partial binding search when candidate combinations reach the search limit (OMEN 11.1)"),
+    lateResultEditor("g.late", g.late_result_policy, (v) => editGraph((x) => { if (v === undefined) delete x.late_result_policy; else x.late_result_policy = v; })),
     h("h4", {}, "Done when"),
     done ? [condEditor("g.done", done, (c, extra) => editGraph((x, doc) => { x.completion_condition = c; if (extra) extra(doc); }), g),
         h("button", { class: "ghost", "data-fk": "g.done.remove", onclick: () => editGraph((x) => { delete x.completion_condition; }) }, "remove: OMEN's default")]
@@ -2005,7 +2036,8 @@ function inspBeat(s) {
     condEditor("b.when", n.eligibility, (c, extra) => up((x, doc) => { x.eligibility = c; if (extra) extra(doc); }), g),
     st && st.leaves && st.leaves.length ? h("div", { class: "help", style: "margin-bottom:8px" }, "At the end of the last trial: ", st.leaves.map((l) => h("div", { class: "mono" }, (l.value === "true" ? "✓ " : l.value === "false" ? "✕ " : "? ") + l.predicate + (l.reason ? " — " + l.reason : "")))) : null,
     h("h4", {}, "Selection"),
-    h("div", { class: "two" }, field("Control", selectIn("b.policy", n.policy || "", POLICIES, (v) => up((x) => putOpt(x, "policy", v)))),
+    h("div", { class: "two" }, field("Control", selectIn("b.policy", n.policy || "", POLICIES, (v) => up((x) => putOpt(x, "policy", v)), { missing: (v) => v + "  (read by OMEN's loader; nothing in its runtime acts on it)" }),
+      "OMEN acts on observational (a beat that may not ask the world to act) and on hybrid, the default. A beat that names another policy keeps it, and behaves as hybrid."),
       field("Priority", intIn("b.pri", n.priority === undefined ? 0 : n.priority, (v) => up((x) => { x.priority = v || 0; })), "Higher is chosen first when several beats are possible.")),
     h("div", { class: "two" }, field("Cost", intIn("b.cost", n.cost, (v) => up((x) => putOpt(x, "cost", v)), { min: 0 }), "Taken from its rank: of two beats that want one key, the cheaper is chosen."),
       field("Exclusion keys", textIn("b.excl", listText(n.exclusion_keys), (v) => up((x) => putOpt(x, "exclusion_keys", listOf(v))), { class: "mono" }), "Comma-separated. One beat holds a key at a time.")),
@@ -2024,10 +2056,21 @@ function inspBeat(s) {
     field("Then it ends with", selectIn("b.timeout.outcome", n.timeout_outcome || "", [["", "no outcome: it expires"]].concat(outcomeIds), (v) => up((x) => putOpt(x, "timeout_outcome", v)))),
     h("h4", {}, "When its request fails"),
     h("div", { class: "two" }, field("Then", selectIn("b.fail", failKind, FAILURES, (v) => up((x) => {
-        if (!v) delete x.failure_policy; else if (v === "retry") x.failure_policy = { kind: v, max_attempts: 2 }; else if (v === "resolve") x.failure_policy = { kind: v, outcome: (outcomeIds[0] || [""])[0] }; else x.failure_policy = v;
+        // What the policy already says and this form does not show is kept (a key of the author's own, or a field a
+        // later form adds): only the kind is changed.
+        const was = x.failure_policy, base = was && typeof was === "object" ? was : {};
+        if (!v) delete x.failure_policy;
+        else if (v === "retry") x.failure_policy = Object.assign({}, base, { kind: v, max_attempts: base.max_attempts === undefined ? 2 : base.max_attempts });
+        else if (v === "resolve") x.failure_policy = Object.assign({}, base, { kind: v, outcome: base.outcome === undefined ? (outcomeIds[0] || [""])[0] : base.outcome });
+        else if (v === "substitute") x.failure_policy = Object.assign({}, base, { kind: v, role: base.role === undefined ? "" : base.role, max_substitutions: base.max_substitutions === undefined ? 1 : base.max_substitutions });
+        else x.failure_policy = Object.keys(base).some((k) => k !== "kind") ? Object.assign({}, base, { kind: v }) : v;
       }))),
       failKind === "retry" ? field("Attempts in all", intIn("b.fail.attempts", fail.max_attempts, (v) => setFail((f) => { f.max_attempts = v === null ? 1 : v; }), { min: 1 }))
-        : failKind === "resolve" ? field("With outcome", selectIn("b.fail.outcome", fail.outcome || "", outcomeIds, (v) => setFail((f) => { f.outcome = v; }))) : h("span")),
+        : failKind === "resolve" ? field("With outcome", selectIn("b.fail.outcome", fail.outcome || "", outcomeIds, (v) => setFail((f) => { f.outcome = v; })))
+        : failKind === "substitute" ? [field("Role", selectIn("b.fail.role", fail.role || "", [["", "any role"]].concat((g.roles || []).map((r) => [r.id, r.id])), (v) => setFail((f) => { if (v) f.role = v; else delete f.role; }))),
+            field("At most (substitutions)", intIn("b.fail.subs", fail.max_substitutions, (v) => setFail((f) => { f.max_substitutions = v === null ? 1 : v; }), { min: 1 }))]
+        : h("span")),
+    lateResultEditor("b.late", n.late_result_policy, (v) => up((x) => { if (v === undefined) delete x.late_result_policy; else x.late_result_policy = v; })),
     h("h4", {}, "Invalidated"),
     inval ? h("div", { class: "sect" }, h("div", { class: "lbl" }, "when"), condEditor("b.inval", inval.when, (c, extra) => up((x, doc) => { x.invalidation.when = c; if (extra) extra(doc); }), g),
         h("div", { class: "lbl" }, "while it is"), INVALIDATION_STATES.map((one) => checkIn("b.inval.states." + one, !inval.states || inval.states.includes(one),
@@ -2054,9 +2097,13 @@ function inspBeat(s) {
     (g.edges || []).filter((e) => e.source === n.id || e.target === n.id).map((e) => h("div", {}, h("span", { class: "lnk mono", onclick: () => select({ kind: "edge", id: e.id }) }, e.source + " " + e.kind + " " + e.target))),
     h("button", { "data-fk": "b.addEdge", onclick: () => addEdge(n.id) }, "+ Connection from this beat"),
     h("h4", {}, "Analysis"),
-    h("button", { onclick: async () => { try { UI.reach = Object.assign(await api("/api/reach", { graph_id: g.id, node_id: n.id }), { for: n.id }); } catch (e) { toast(e.message); } renderInspector(); } }, "Can this beat be reached?"),
-    UI.reach && UI.reach.for === n.id ? h("div", { class: "help" }, { WitnessedReachable: "Yes. A path to it exists" + (UI.reach.witness_path.length ? ": " + UI.reach.witness_path.join(" → ") : "") + ".", StructurallyUnreachable: "No. Nothing in the graph can lead to it.",
-      ProvenUnreachable: "No. Every path to it is ruled out.", NotObserved: "No path was found within the search limit.", Unknown: "Could not be decided." }[UI.reach.classification] || UI.reach.classification, " (" + UI.reach.states_explored + " states explored by OMEN)") : null,
+    h("button", { onclick: async () => { try { UI.reach = Object.assign(await api("/api/reach", { graph_id: g.id, node_id: n.id }), { for: n.id }); } catch (e) { toast(e.message); } renderInspector(); } }, "Can this beat be reached? (structural analysis)"),
+    UI.reach && UI.reach.for === n.id ? h("div", { class: "help" }, { // What OMEN's analysis is: structural (spec 25.2). It says whether the connections of the graph can lead to the beat, never that it will: no condition, role or world answer is evaluated here (SCRIBE 19: "Do not conflate structural reachability with world feasibility").
+      WitnessedReachable: "Structurally reachable: a path of connections leads to it" + (UI.reach.witness_path.length ? " (" + UI.reach.witness_path.join(" → ") + ")" : "") + ". That is not a witness that it can happen: no condition, role or world answer was evaluated.",
+      StructurallyUnreachable: "Structurally unreachable: nothing in the graph's connections can lead to it.",
+      ProvenUnreachable: "Proven unreachable: every path to it is ruled out.",
+      NotObserved: "No path was found within the search limit.",
+      Unknown: "Could not be decided." }[UI.reach.classification] || UI.reach.classification, " (" + UI.reach.states_explored + " states explored by OMEN's structural analysis; assumptions: the graph's connections only, no world state, no search horizon beyond the limit)") : null,
     h("div", {}, removeButton("Remove beat"))];
 }
 function inspEdge(s) {
@@ -2090,8 +2137,9 @@ function inspOblig(s) {
     field("Priority", intIn("ob.pri", o.priority, (v) => up((x) => putOpt(x, "priority", v))),
       "While it is open, added to the rank of each beat that can close it (OMEN 17; 15.1, obligation_adjustment): of two beats that want one key, the one closing the weightier obligation is chosen. Empty: 0."),
     field("Ways it can close", textIn("ob.disp", (o.permitted_dispositions || []).join(", "), (v) => up((x) => { x.permitted_dispositions = listOf(v); })), "Comma-separated names, for example: restocked, escalated"),
-    h("div", { class: "two" }, field("At its deadline it closes as", selectIn("ob.dd", dd ? dd.disposition : "", [["", "nothing: it is broken"]].concat((o.permitted_dispositions || []).map((d) => [d, d])),
-        (v) => up((x) => { if (v) x.deadline_disposition = { disposition: v, status: (x.deadline_disposition || {}).status || "broken" }; else delete x.deadline_disposition; }))),
+    h("div", { class: "two" }, field("At its deadline it closes as", selectIn("ob.dd", dd ? dd.disposition : "", [["", "nothing: it stays open past its deadline"]].concat((o.permitted_dispositions || []).map((d) => [d, d])),
+        (v) => up((x) => { if (v) x.deadline_disposition = Object.assign({}, x.deadline_disposition, { disposition: v, status: (x.deadline_disposition || {}).status || "broken" }); else delete x.deadline_disposition; })),
+      "An obligation with no disposition here stays open past its deadline (OMEN 17); the validation warns when nothing escalates it."),
       dd ? field("With status", selectIn("ob.dd.status", dd.status || "broken", TERMINAL_STATUSES.map((t) => [t, t]), (v) => up((x) => { x.deadline_disposition.status = v; }))) : h("span")),
     h("h4", {}, "Escalation"), h("p", { class: "muted" }, "What happens while it stays open."),
     (o.escalation || []).map((x, i) => {
@@ -2572,7 +2620,9 @@ function inspGoal(s) {
 function inspAction(s) {
   const a = byId("actions", s.id); if (!a) return null;
   const up = (fn) => editDef("actions", a.id, fn);
-  const spec = a.performs && cmdSpec(a.performs.command);
+  // What the command takes: a core command by its catalogue signature, an authored world action by its inputs.
+  const performed = a.performs && D("world_actions").find((w) => w.id === a.performs.command);
+  const spec = performed ? { params: (performed.inputs || []).map((name) => ({ name, kind: "value", required: true })) } : a.performs && cmdSpec(a.performs.command);
   const setParam = (name, v) => up((x) => { x.performs.params = x.performs.params || {}; if (v === "" || v === null) delete x.performs.params[name]; else x.performs.params[name] = v; });
   return [h("h3", {}, "Action"), h("p", { class: "sub" }, "Something an actor can do. The planner chains actions: what one is expected to produce is what the next one requires."),
     factList(), diagList("actions/" + a.id),
@@ -2590,10 +2640,10 @@ function inspAction(s) {
     lifeFields("a", a, S.forms.actor_fields.action, (key, v) => up((x) => lifeSet(x, key, v))),
     h("h4", {}, "When it is really carried out"),
     h("p", { class: "help" }, "The kernel only predicts. What actually happens is up to the host; this is what the studio's stand-in host does, and what is exported for a real host."),
-    h("div", { class: "two" }, field("Eases this need", selectIn("a.sat", (a.satisfies || {}).need || "", [["", "none"]].concat(D("needs").map((n) => [n.id, label(n)])), (v) => up((x) => { if (v) x.satisfies = { need: v, amount: (x.satisfies || {}).amount || 300 }; else delete x.satisfies; }))),
+    h("div", { class: "two" }, field("Eases this need", selectIn("a.sat", (a.satisfies || {}).need || "", [["", "none"]].concat(D("needs").map((n) => [n.id, label(n)])), (v) => up((x) => { if (v) x.satisfies = Object.assign({}, x.satisfies, { need: v, amount: (x.satisfies || {}).amount === undefined ? 300 : x.satisfies.amount }); else delete x.satisfies; }))),
       a.satisfies ? field("By", intIn("a.amt", a.satisfies.amount, (v) => up((x) => { x.satisfies.amount = Math.max(0, v || 0); }), { min: 0 })) : null),
-    uses("world") ? [field("Does this in the world", selectIn("a.cmd", (a.performs || {}).command || "", [["", "nothing"]].concat(S.catalog.commands.map((c) => [c.command, c.command.replace("core:", "") + "  ·  " + c.summary])), (v) => up((x) => { if (v) x.performs = { command: v, params: {} }; else delete x.performs; })),
-        "A command on the EDICT world. If the world refuses it, the action fails and the actor replans."),
+    uses("world") ? [field("Does this in the world", selectIn("a.cmd", (a.performs || {}).command || "", [["", "nothing"]].concat(S.catalog.commands.map((c) => [c.command, c.command.replace("core:", "") + "  ·  " + c.summary])).concat(D("world_actions").map((w) => [w.id, w.id + "  ·  world action" + ((w.inputs || []).length ? " (" + w.inputs.join(", ") + ")" : "")])), (v) => up((x) => { if (v) x.performs = Object.assign({}, x.performs, { command: v }); else delete x.performs; })),
+        "A command on the EDICT world, or a world action of this project (with the parameters an intent gives it). If the world refuses it, the action fails and the actor replans."),
       spec ? [h("datalist", { id: "wparams" }, ["$account", "$actor"].concat(holders().map((e) => accountOf(e.id)), D("resources").map((r) => r.id), D("entities").map((e) => e.id)).map((o) => h("option", { value: o }))),
         spec.params.map((p) => field(p.name + (p.required ? "" : " (optional)"), p.kind === "quantity" ? intIn("a.p." + p.name, (a.performs.params || {})[p.name], (v) => setParam(p.name, v), { min: 1 })
           : ["map", "value", "string_list"].includes(p.kind) ? jsonIn("a.p." + p.name, (a.performs.params || {})[p.name] === undefined ? {} : a.performs.params[p.name], (v) => setParam(p.name, v))
@@ -2831,7 +2881,9 @@ function inspActor(s) {
   const a = byId("actors", s.id); if (!a) return null;
   const up = (fn) => editDef("actors", a.id, fn);
   const t = byId("archetypes", a.archetype);
-  const instances = D("entities").filter((e) => !t || !t.entity_type || e.type === t.entity_type);
+  // An instance of the world's initial state, or one the society creates (an individual, an entity): both exist from tick 1.
+  const made = (S.doc.society || []).filter((e) => e.command === "core:create_individual" || e.command === "core:create_entity").map((e) => ({ id: e.params && e.params.id, type: "individual" }));
+  const instances = D("entities").concat(made).filter((e) => e.id && (!t || !t.entity_type || e.type === t.entity_type || e.type === "individual"));
   const r = UI.actorReport, last = r && r.ticks.length ? r.ticks[r.ticks.length - 1].actors.find((x) => x.id === a.id) : null;
   const did = r ? r.ticks.flatMap((tk) => ((tk.actors.find((x) => x.id === a.id) || {}).events || []).filter((e) => e.kind === "finished" || e.kind === "failed").map((e) => ({ tick: tk.tick, kind: e.kind, action: e.action }))) : [];
   return [h("h3", {}, "Actor"), h("p", { class: "sub" }, "Something that does things. It decides from what it believes, which need not be what is true."),
@@ -3051,12 +3103,14 @@ function lifeRows(fk, f, rows, set) {
 }
 // Where a sensor rule reads one part of the observation it makes (ANIMUS's perception source): the event's subject,
 // a field of the event's payload, or a value written here.
+// The extension keys (x_) of an object a control replaces whole.
+const own = (v) => Object.fromEntries(Object.entries(v && typeof v === "object" ? v : {}).filter(([k]) => k.startsWith("x_")));
 function sourceControl(fk, v, set) {
   const k = v && typeof v === "object" ? ("payload" in v ? "payload" : "value" in v ? "value" : "event_subject") : "value";
   const x = k === "payload" ? v.payload : k === "value" && v ? v.value : undefined;
   return h("div", { class: "listrow" },
     selectIn(fk + ".k", k, [["event_subject", "the event's subject"], ["payload", "the payload field"], ["value", "this value"]],
-      (nk) => set(nk === "event_subject" ? { event_subject: true } : nk === "payload" ? { payload: "" } : { value: true }), { style: "width:160px" }),
+      (nk) => set(Object.assign({}, own(v), nk === "event_subject" ? { event_subject: true } : nk === "payload" ? { payload: "" } : { value: true })), { style: "width:160px" }),
     k === "event_subject" ? null : textIn(fk + ".v", k === "value" && typeof x !== "string" ? JSON.stringify(x) : x,
       (nv) => set(k === "payload" ? { payload: nv } : { value: parseValue(nv) }), { class: "mono" }));
 }
@@ -3065,7 +3119,7 @@ function recipientsControl(fk, v, set) {
   const named = v && typeof v === "object";
   return h("div", { class: "listrow" },
     selectIn(fk + ".k", named ? "payload" : "visible", [["visible", "everyone the event may reach"], ["payload", "those named in the payload field"]],
-      (nk) => set(nk === "payload" ? { payload: "witnesses" } : "visible"), { style: "width:230px" }),
+      (nk) => set(nk === "payload" ? Object.assign({}, own(v), { payload: "witnesses" }) : "visible"), { style: "width:230px" }),
     named ? textIn(fk + ".p", v.payload, (nv) => set({ payload: nv }), { class: "mono" }) : null);
 }
 // A set of fields that is there or not (a decision profile's stage): "+" adds it with its defaults.
@@ -3307,7 +3361,12 @@ function effectsControl(fk, f, list, set, def) {
       const params = spec ? spec.params.filter((p) => p.kind !== "new_id") : Object.keys(args).map((name) => ({ name, kind: "value", required: false }));
       const arg = (name, x) => { const a = Object.assign({}, args); if (x === undefined) delete a[name]; else a[name] = x; put(i, Object.assign({}, e, { args: a })); };
       return h("div", { class: "sect", style: "background:var(--panel)" },
-        h("div", { class: "sh" }, (i + 1) + ".", selectIn(fk + "." + i + ".type", e.type, commands, (t) => put(i, { type: t, args: defaultCommandArgs(t, args) }), { style: "flex:1" }),
+        h("div", { class: "sh" }, (i + 1) + ".", selectIn(fk + "." + i + ".type", e.type, commands, (t) => {
+          // The arguments the old command showed go; a key of the effect's own stays.
+          const shown = spec ? spec.params.map((p) => p.name) : [], kept = Object.fromEntries(Object.entries(args).filter(([k]) => !shown.includes(k)));
+          const rest = Object.fromEntries(Object.entries(e).filter(([k]) => k !== "type" && k !== "args"));
+          put(i, Object.assign({}, rest, { type: t, args: Object.assign(kept, defaultCommandArgs(t, args)) }));
+        }, { style: "flex:1" }),
           h("button", { class: "ghost", title: "Remove effect", "data-fk": fk + "." + i + ".remove", onclick: () => set(list.filter((_, j) => j !== i)) }, "✕")),
         params.map((p) => !(p.name in args) && !p.required
           ? h("div", { class: "field" }, h("button", { class: "ghost", style: "color:var(--accent)", "data-fk": fk + "." + i + "." + p.name + ".add", onclick: () => arg(p.name, "") }, "+ " + p.name))
@@ -3337,7 +3396,7 @@ function inspForm(s) {
 }
 // ---- society entries: a command and its parameters, by EDICT's signature
 const societyForm = (command) => S.forms.society.commands.find((c) => c.command === command);
-function societyParams(command, old) {
+function societyParams(command, old, kept) {
   const form = societyForm(command), out = {};
   if (!form) return Object.assign({}, old);
   for (const f of form.fields) {
@@ -3351,6 +3410,8 @@ function societyParams(command, old) {
       : f.param_kind === "bool" ? false : f.param_kind === "value" ? true : f.param_kind === "map" || f.param_kind === "attribute_map" ? {} : /list$/.test(f.param_kind) ? [] : f.param_kind === "expression" ? true
       : f.type === "pick" || f.type === "select" ? ((LIFE_OPTS[f.opts] ? LIFE_OPTS[f.opts]() : []).find((o) => o[0]) || [""])[0] : "";
   }
+  // Any unshown key (for example an extension field the old command did not show) stays as it was.
+  for (const [name, v] of Object.entries(kept || {})) if (!(name in out)) out[name] = v;
   return out;
 }
 function uniqueRecordId(prefix) {
@@ -3370,7 +3431,7 @@ function inspSociety(s) {
   return [h("h3", {}, form && form.collection ? (k.groups.find((g) => g.collection === form.collection) || {}).title || k.title : k.setup_title), h("p", { class: "sub" }, k.sub), diagList("society/" + e.id),
     field("Name", textIn("fm.label", e.label, (v) => up((x) => { if (v) x.label = v; else delete x.label; }))),
     idField("society", e, "society_entry", true),
-    field("Command", selectIn("fm.command", e.command, commands, (c) => up((x) => { x.command = c; x.params = societyParams(c, x.params); })), form ? form.summary : "EDICT has no signature for this command; its parameters are edited as JSON."),
+    field("Command", selectIn("fm.command", e.command, commands, (c) => up((x) => { const shown = new Set((form ? form.fields : []).map((f) => f.key.slice("params.".length))); const kept = Object.fromEntries(Object.entries(x.params || {}).filter(([k]) => !shown.has(k))); x.command = c; x.params = societyParams(c, x.params, kept); })), form ? form.summary : "EDICT has no signature for this command; its parameters are edited as JSON."),
     form ? lifeFields("fm", e, form.fields, (key, v) => up((x) => { x.params = x.params || {}; lifeSet(x, key, v); }))
       : field("Parameters (JSON)", jsonIn("fm.params", e.params || {}, (v) => up((x) => { x.params = v; }))),
     h("div", {}, removeButton("Remove entry"))];

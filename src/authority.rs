@@ -79,7 +79,7 @@ pub fn check(doc: &Value, vocab: &Vocabulary, registered: &[String]) -> Check {
         }
     }
     let mut error = |path: String, e: nexus::NexusError| {
-        out.diagnostics.push(Diagnostic { severity: Severity::Error, source: "authority", path, message: format!("{}: {}", e.code.as_str(), e.message) });
+        out.diagnostics.push(Diagnostic { related: vec![path.clone()], ..Diagnostic::new(Severity::Error, "authority", e.code.as_str(), path, format!("{}: {}", e.code.as_str(), e.message)) });
     };
     // Everything but the assigning scopes, declared once: an action whose own `authority` NEXUS refuses is refused here
     // as the host's session would be, and then no scope can be judged until it is fixed.
@@ -128,11 +128,14 @@ pub fn check(doc: &Value, vocab: &Vocabulary, registered: &[String]) -> Check {
                     out.diagnostics.push(Diagnostic {
                         severity: Severity::Warning,
                         source: "authority",
+                        code: UNREGISTERED_ACTION.into(),
+                        related: vec![graph.to_string(), node.to_string(), format!("{at}/{action}")],
                         path: format!("graphs/{graph}/nodes/{node}"),
                         message: format!(
                             "{UNREGISTERED_ACTION}: {node} of {graph} asks the world for {action} ({at}), and the world does not register {action} among the {} action schemas it declares, so the composition refuses the request UNKNOWN_REFERENCE before anyone is asked and nothing reaches the world (NEXUS 12.3). Ask for an operation the world registers, or run it with a world that registers {action}.",
                             registered.len()
                         ),
+                        ..Default::default()
                     });
                 }
                 let named = match (e.get("parameters").and_then(|p| p.get("actor_id")).and_then(Value::as_str), e.get("actor").and_then(Value::as_str)) {
@@ -201,10 +204,13 @@ pub fn check(doc: &Value, vocab: &Vocabulary, registered: &[String]) -> Check {
                 out.diagnostics.push(Diagnostic {
                     severity: Severity::Warning,
                     source: "authority",
+                    code: NO_EXECUTION_AUTHORITY.into(),
+                    related: vec![graph.to_string(), node.to_string(), format!("{at}/{action}")],
                     path: format!("graphs/{graph}/nodes/{node}"),
                     message: format!(
                         "{NO_EXECUTION_AUTHORITY}: {node} of {graph} asks the world for {action} naming {who} ({at}), and {graph} holds no execution authority over {action} for {whom}{elsewhere}, so the composition puts the request to the decision authority of {whom} instead of the world (NEXUS 14), and nothing here decides it: {reason}. It ends refused (NO_DECISION_HANDLER) and nothing reaches the world. Resolve it one of two ways: if it must happen whatever the actor decides, assign {graph} execution authority over {action} for {covers} (the progression's Execution authority section, or an authority scope with authority execution, holder {graph} and operations {action}); {decide}."
                     ),
+                    ..Default::default()
                 });
             }
         }

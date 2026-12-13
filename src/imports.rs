@@ -81,8 +81,10 @@ impl Resolution {
         for (k, v) in fields {
             field(&mut m, k, *v);
         }
+        let related: Vec<String> = fields.iter().map(|(k, v)| if *v == "" { k.to_string() } else { format!("{k} {v}") }).collect();
         self.findings.push(Value::Map(m));
-        self.diagnostics.push(Diagnostic { severity: Severity::Error, source: "imports", path, message });
+        let repair = (code == "LOCK_MISMATCH").then(|| "`scribe lock` (the studio's Accept lock button) accepts the change; nothing else is written".to_string());
+        self.diagnostics.push(Diagnostic { related, repair, ..Diagnostic::new(Severity::Error, "imports", code, path, message) });
     }
 
     /// The lock of these dependencies: their manifests in resolved order under NEXUS's lock hash.
@@ -417,7 +419,7 @@ fn resolve_against(dir: Option<&Path>, doc: &Value, hold_to_lock: bool) -> Resol
             Err(e) if e.details.get("known_owner").is_some() => {
                 let (finding, message) = definition_conflict(&e, &format!("imports/{}", s.package));
                 r.findings.push(finding);
-                r.diagnostics.push(Diagnostic { severity: Severity::Error, source: "imports", path: format!("imports/{}", s.package), message });
+                r.diagnostics.push(Diagnostic { related: vec![format!("imports/{}", s.package), format!("{} {}", s.package, s.manifest.version)], ..Diagnostic::new(Severity::Error, "imports", "CONFLICTING_DEFINITION", format!("imports/{}", s.package), message) });
             }
             Err(e) => r.refuse("INVALID_IMPORT", format!("imports/{}", s.package), format!("the symbol file of {} does not load: {}", s.package, e.message), &[("package", s.package.as_str())]),
         }
@@ -567,11 +569,22 @@ pub fn manifest(b: &Build, doc: &Value) -> Result<ContentManifest, String> {
         );
     }
     if let Some(p) = b.narrative.as_ref().and_then(|n| n.package.as_ref()) {
+        let schema_version = crate::bundle::readable_narrative(b).and_then(|(pack, _)| pack.get("schema_version").and_then(Value::as_int)).unwrap_or(1);
+        m.schema_versions.insert(crate::bundle::CONTENT_PACK_FORMAT.into(), schema_version);
         m.required_capabilities = p.required_capabilities.clone();
         m.extensions = p.required_extensions.iter().cloned().collect();
+        // The binary package's own hash (the same bytes `write_export` writes, deterministically), so a reader can hold
+        // the file it loads to what the manifest says, as it holds every definition file (NEXUS 15).
+        let binary = p.encode_binary();
         m.add_engine_section(
             "omen",
-            Value::map([("package", format!("{name}.cngpack.json").as_str().into()), ("package_hash", p.package_hash.as_str().into()), ("binary", format!("{name}.cngb").as_str().into())]),
+            Value::map([
+                ("package", format!("{name}.cngpack.json").as_str().into()),
+                ("package_hash", p.package_hash.as_str().into()),
+                ("schema_version", schema_version.into()),
+                ("binary", format!("{name}.cngb").as_str().into()),
+                ("binary_hash", json::sha256_hex(&binary).into()),
+            ]),
         );
     }
     Ok(m)

@@ -124,11 +124,11 @@ pub(crate) fn project_vocabulary_detailed(doc: &Value) -> (Vocabulary, Vec<Diagn
                     } else {
                         e.message
                     };
-                    diags.push(Diagnostic { severity: Severity::Error, source: "vocabulary", path, message });
+                    diags.push(Diagnostic { related: vec![path.clone()], ..Diagnostic::new(Severity::Error, "vocabulary", if foreign { "CONFLICTING_DEFINITION" } else { "INVALID_SYMBOL" }, path, message) });
                 }
             }
             Err(e) => {
-                diags.push(Diagnostic { severity: Severity::Error, source: "vocabulary", path, message: e.message });
+                diags.push(Diagnostic { related: vec![path.clone()], ..Diagnostic::new(Severity::Error, "vocabulary", "INVALID_SYMBOL", path, e.message) });
             }
         }
     };
@@ -430,7 +430,7 @@ fn action_clashes(doc: &Value) -> (Vec<Diagnostic>, BTreeSet<(&'static str, Stri
                          and an actor action names the world action that carries it out in its performs, each under its own id"
                     );
                     for at in [first_path.as_str(), path.as_str()] {
-                        diags.push(Diagnostic { severity: Severity::Error, source: "vocabulary", path: at.to_string(), message: said.clone() });
+                        diags.push(Diagnostic { related: vec![first_path.clone(), path.clone()], ..Diagnostic::new(Severity::Error, "vocabulary", "DUPLICATE_ID", at, said.clone()) });
                     }
                     later.insert((section, id.to_string()));
                 }
@@ -538,10 +538,8 @@ pub fn full_vocabulary(doc: &Value) -> (Vocabulary, Vec<Diagnostic>) {
     for s in project.symbols() {
         if let Err(e) = vocab.define(s.clone()) {
             diags.push(Diagnostic {
-                severity: Severity::Error,
-                source: "vocabulary",
-                path: definition_path(doc, &format!("{}/{}", s.kind.as_str(), s.id)),
-                message: e.message,
+                related: vec![format!("{}/{}", s.kind.as_str(), s.id)],
+                ..Diagnostic::new(Severity::Error, "vocabulary", e.code.as_str(), definition_path(doc, &format!("{}/{}", s.kind.as_str(), s.id)), e.message)
             });
         }
     }
