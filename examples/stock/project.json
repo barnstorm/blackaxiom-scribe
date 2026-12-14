@@ -336,6 +336,10 @@
       "obligations": [
         {
           "closure_required": true,
+          "deadline_disposition": {
+            "disposition": "escalated",
+            "status": "broken"
+          },
           "deadline_ticks": 5,
           "id": "example:restock_due",
           "label": "Restock is due",

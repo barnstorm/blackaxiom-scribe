@@ -137,8 +137,11 @@ fn exported_package_loads_with_the_runtime_alone() {
     assert_eq!(w.state().relationships.len(), 2);
     assert_eq!(pkg.package_hash(), compile(&p.doc).package.unwrap().package_hash());
     let symbols = json::parse(&std::fs::read_to_string(&files[1]).unwrap()).unwrap();
+    assert_eq!(symbols.get("format_version").and_then(Value::as_int), Some(2));
     let kinds: Vec<&str> = list(&symbols, "symbols").iter().map(|s| text(s, "kind")).collect();
-    assert_eq!(kinds, vec!["entity_type", "entity_type", "resource", "relationship_kind", "event_type", "event_type"]);
+    for expected in ["entity_type", "attribute", "resource", "unit", "relationship", "predicate", "action", "event", "capability"] {
+        assert!(kinds.contains(&expected), "expected kind {expected} in {kinds:?}");
+    }
     assert!(list(&symbols, "symbols").iter().all(|s| text(s, "owner") == "example:stock"));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -221,6 +224,37 @@ fn diag_paths(doc: &Value) -> Vec<String> {
     scribe::build(doc).diagnostics().into_iter().map(|d| d.path).collect()
 }
 
+/// The stock template's obligation says what its deadline does (OMEN 17: "An expired deadline shall trigger
+/// escalation or a declared disposition"), so the template draws no finding. Without that declaration, OMEN gives
+/// its `NOTHING_DECLARED` warning from its compiler and from its content validation alike, and the author sees it
+/// once, at the obligation, with its code (guidance UX-009: "Show validation errors at the relevant definition and
+/// field").
+#[test]
+fn an_obligation_whose_deadline_does_nothing_is_reported_once_at_the_obligation() {
+    let doc = stock();
+    let ob = &list(&list(&doc, "graphs")[0], "obligations")[0];
+    assert_eq!(ob.get("deadline_disposition"), Some(&json::parse(r#"{"disposition": "escalated", "status": "broken"}"#).unwrap()));
+    assert!(scribe::build(&doc).diagnostics().is_empty(), "{:?}", scribe::build(&doc).diagnostics());
+
+    let mut doc = stock();
+    if let Value::Map(m) = &mut doc {
+        if let Some(Value::List(graphs)) = m.get_mut("graphs") {
+            if let Value::Map(g) = &mut graphs[0] {
+                if let Some(Value::List(obs)) = g.get_mut("obligations") {
+                    if let Value::Map(o) = &mut obs[0] {
+                        o.remove("deadline_disposition");
+                    }
+                }
+            }
+        }
+    }
+    let found = scribe::build(&doc).diagnostics();
+    assert_eq!(found.len(), 1, "one finding, reported once: {found:?}");
+    assert_eq!(found[0].path, "graphs/example:supply_incident/obligations/example:restock_due");
+    assert_eq!((found[0].severity, found[0].source), (Severity::Warning, "runtime"));
+    assert!(found[0].message.starts_with("NOTHING_DECLARED: obligation example:restock_due: its deadline (5 ticks after it opens)"), "{}", found[0].message);
+}
+
 #[test]
 fn a_symbol_defined_once_is_used_from_both_views() {
     let doc = stock();
@@ -290,8 +324,17 @@ fn a_project_that_uses_one_module_needs_nothing_from_the_other() {
     assert_eq!(b.errors(), 0, "{:?}", b.diagnostics());
     let files = scribe::export(&p.dir, &p.doc).unwrap();
     assert!(b.actors.is_none());
-    assert_eq!(files.len(), 1);
-    scribe::PortablePackage::decode_binary(&std::fs::read(&files[0]).unwrap()).unwrap();
+    assert_eq!(files.len(), 5, "readable narrative pack, binary package, the project's NEXUS symbol file, its manifest and its lock");
+    assert!(files[3].ends_with(scribe::imports::MANIFEST_FILE) && files[4].ends_with(scribe::imports::LOCK_FILE), "{files:?}");
+    let cngb = files.iter().find(|f| f.to_string_lossy().ends_with(".cngb")).unwrap();
+    scribe::PortablePackage::decode_binary(&std::fs::read(cngb).unwrap()).unwrap();
+    // The readable pack is the baseline (SCRIBE §17): OMEN loads it with no editor code, and so can a host.
+    let readable = files.iter().find(|f| f.to_string_lossy().ends_with(".cngpack.json")).unwrap();
+    let pack = omen::load::content_pack(&json::parse(&std::fs::read_to_string(readable).unwrap()).unwrap()).unwrap();
+    assert!(!pack.graphs.is_empty(), "the readable pack holds the project's graphs");
+    let sym = files.iter().find(|f| f.to_string_lossy().ends_with(".symbols.json")).unwrap();
+    let mut v = nexus::Vocabulary::new();
+    v.add_file(&json::parse(&std::fs::read_to_string(sym).unwrap()).unwrap()).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 
     // World only: the same stock world with the narrative module turned off and its content removed.
@@ -448,5 +491,70 @@ fn studio_runs_the_cast() {
     let (status, report) = studio.handle("POST", "/api/actors_run", r#"{"run_id":"run:supplier_outage"}"#);
     assert_eq!(status, 200, "{report:?}");
     assert_eq!(list(&report, "ticks").len(), 6);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A section with no form in the page is still part of the one document the page posts whole: a perception rule,
+/// an inference rule, an activity and a routine, each authored only in `project.json`, are still in the saved file
+/// after an edit made through the studio, and a world rule's label leaves the actors package as it was.
+#[test]
+fn an_undisplayed_field_survives_a_studio_edit() {
+    let dir = temp_dir("undisplayed");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut p = Project::create(&dir, "stock").unwrap();
+    let Value::Map(four) = json::parse(
+        r#"{
+          "perception": [
+            {"id": "perception:attribute", "label": "Seeing a change", "event_type": "entity.attribute_set",
+             "subject": {"payload": "entity"}, "predicate": {"payload": "key"}, "value": {"payload": "value"}}
+          ],
+          "inference_rules": [
+            {"id": "inference:stocked", "label": "What is stocked was ordered",
+             "premises": [{"subject": "{store}", "predicate": "stocked", "value": true}],
+             "output": {"subject": "{store}", "predicate": "placed", "value": true}, "confidence_factor": 800}
+          ],
+          "activities": [
+            {"id": "activity:rounds", "label": "Walking the aisles", "subject_archetypes": ["example:store_manager"],
+             "required_capabilities": ["ordering"], "goals": ["example:keep_shelves_stocked"], "progress_units": 3, "conflict_scope": "duty"}
+          ],
+          "routines": [
+            {"id": "routine:rounds", "label": "A daily round", "archetype": "example:store_manager",
+             "activity": "activity:rounds", "interval_ticks": 5, "first_tick": 2}
+          ]
+        }"#,
+    )
+    .unwrap()
+    else {
+        unreachable!()
+    };
+    if let Value::Map(m) = &mut p.doc {
+        for (k, v) in &four {
+            m.insert(k.clone(), v.clone());
+        }
+    }
+    p.save_doc().unwrap();
+    let mut studio = StudioState::new(Project::load(&dir).unwrap());
+    let actors_hash = |s: &StudioState| s.state_json().get("actors_hash").cloned().unwrap();
+    let before = actors_hash(&studio);
+    assert!(before.as_str().is_some(), "the actors compile: {:?}", studio.state_json().get("diagnostics"));
+    let diagnostics = |s: &StudioState| -> Vec<(String, String)> { list(&s.state_json(), "diagnostics").iter().map(|d| (text(d, "severity").to_string(), text(d, "path").to_string())).collect() };
+    assert!(!diagnostics(&studio).iter().any(|(sev, _)| sev == "error"), "the four sections compile: {:?}", diagnostics(&studio));
+    for section in ["perception", "inference_rules", "activities", "routines"] {
+        assert!(!diagnostics(&studio).iter().any(|(_, path)| path.starts_with(section)), "{section} is reported: {:?}", diagnostics(&studio));
+    }
+
+    // An edit in the world view: the page posts the whole document with a rule's label changed.
+    let mut doc = studio.project.doc.clone();
+    set(&mut doc, &["rules", "1", "label"], "Restock sooner".into());
+    assert_eq!(text(&list(&doc, "rules")[1], "id"), "example:restock");
+    assert_eq!(studio.handle("POST", "/api/doc", &json::encode(&Value::map([("doc", doc)]))).0, 200);
+
+    let saved = Project::load(&dir).unwrap().doc;
+    for (k, v) in &four {
+        assert_eq!(saved.get(k), Some(v), "the saved project.json still holds {k}");
+    }
+    let restock = list(&saved, "rules").iter().find(|r| text(r, "id") == "example:restock").unwrap();
+    assert_eq!(text(restock, "label"), "Restock sooner");
+    assert_eq!(actors_hash(&studio), before, "a world rule's label is not in the actors package");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -211,7 +211,7 @@ pub fn run(package: &WorldPackage, doc: &Value, scenario: &Value) -> Result<Valu
                     action_type: text(st, "command").into(),
                     schema_version: 1,
                     effective_tick: Some(tick),
-                    expected_revision: None,
+                    expected_revisions: Default::default(),
                     execution_epoch: None,
                     parameters: st.get("params").cloned().unwrap_or(Value::Map(BTreeMap::new())),
                 };

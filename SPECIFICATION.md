@@ -411,6 +411,9 @@ Each reference project shall include editable source, provider schemas, automate
 | S-28 | Migration | Incompatible migration preserves original source and checkpoint |
 | S-29 | Optional extensions | Unsupported required extension prevents build or activation |
 | S-30 | Recovery | Crash recovery restores uncommitted edits without corrupting sources |
+| S-31 | Linked generation | A structured design yields linked definitions in at least two engine packages with each symbol identity defined once (section 31) |
+| S-32 | No silent substitution | Incompatible assumptions, unresolved references and unsupported constructs give diagnostics, and the entries concerned are not proposed (section 31) |
+| S-33 | Reviewed acceptance | A rejected or refused proposal leaves the document unchanged; accepted content exports and runs without the generator (section 31) |
 
 ## 29. Implementation sequence
 
@@ -428,3 +431,122 @@ Each reference project shall include editable source, provider schemas, automate
 ## 30. Definition of completion
 
 All applicable acceptance tests shall pass. Publish the source schemas, CLI reference, runtime compatibility matrix, package format, extension contracts, and reference projects. Demonstrate complete authoring and deployment of a narrative graph and a non-narrative progression graph without a game engine. Demonstrate inspection of an integrated PWSE/A-Life/CNG session through the shared SDK. The CNG runtime shall remain independently distributable without the studio.
+
+## 31. Structured content generation
+
+Added 2026-12-10 for BA-CAR-001 SC-03 under the owner's ruling D9 (`blackaxiom-nexus/ARCHITECTURE.md`), which puts
+every exit criterion of the list in scope. SC-03 is an enhancement (class E): it changes no runtime semantics. The
+text states the contract as built in `src/generate.rs` and tested in `tests/generation.rs`. Approved by the project
+owner on 2026-12-10 under D10 (`audit/ba-car-001/BA-CAR-001-decisions.md`; approved after implementation, as D10
+records).
+
+### 31.1 Purpose and boundaries
+
+- CG-001: The studio shall turn a structured design into a proposal of additions to the project document. The
+  proposal is data. Making it shall not change the project document.
+- CG-002: The generator shall write only ordinary project content: the sections that the world, actors and narrative
+  views edit, and the `modules` flags. It shall not write a script, a policy, an expression language or a runtime
+  definition that a view cannot edit. It shall not add runtime semantics (rule 3; section 15: "Do not implement new
+  runtime semantics in the editor alone").
+- CG-003: Accepted content shall be validated by the engines' own compilers, exported as other authored content is,
+  and loaded and run by each engine without the generator or the studio (AUT-009).
+
+### 31.2 The design input
+
+- CG-004: A design is a JSON document with `format` `scribe.design` and `format_version` (version 1). The generator
+  shall read no other format and no other version; such an input gives `UNSUPPORTED_CONSTRUCT` and no change.
+- CG-005: A design has these keys: `source` (`title` and `ref`, kept as provenance), `namespace` (one word without a
+  colon, the prefix of the shared names the design makes; the project's namespace when absent), `assumes` (what the
+  design takes the project to be; `profile` is the world profile, checked against the project's), and these
+  sections:
+
+| Section | Entry keys | Becomes |
+|---|---|---|
+| `units` | `name`, `label` | a unit (world: `units`) |
+| `nouns` | `name`, `label`, `holds_resources` | an entity type (world: `entity_types`) |
+| `facts` | `name`, `of` (a noun of the design), `type` (`bool`, `int` or `string`) | an attribute of the noun and a predicate (world: `predicates`) |
+| `resources` | `name`, `label`, `unit` | a resource (world: `resources`) |
+| `places` | `name`, `noun`, `facts` (fact to value), `holds` (resource to quantity) | an entity with its attributes and balances (world: `entities`) |
+| `events` | `name`, `label`, `fields` | an event type (world: `event_types`) |
+| `actions` | `name`, `label`, `event`, `target` (a noun), `requires` (fact to value), `sets` (fact to value), `by` (archetypes) | a world action with its precondition and effects (world: `world_actions`) and the actor action that performs it (actors: `actions`), both naming the one `event` |
+| `actors` | `name`, `label`, `is` (a place or entity) or `noun`, `archetype`, `believes` (`place.fact` to value) | an actor and its archetype (actors: `actors`, `archetypes`) |
+| `goals` | `name`, `label`, `for` (an archetype), `wants` (`place.fact` to value), `urgency` | a goal (actors: `goals`) |
+| `developments` | `name`, `label`, `roles`, `obligations`, `steps` | a graph (narrative: `graphs`) |
+
+  A development's `roles` have `name`, `noun` and `is` (a place); its `obligations` have `name`, `opened_by` (a step),
+  `dispositions` and `deadline_ticks`; its `steps` have `name`, `label`, `when` (an object whose `event` the step
+  waits for), `with` (roles), `request` (an object whose `event` the step asks for), `outcome` and `disposes` (an
+  object naming the `obligation` and the disposition it is disposed `as`).
+- CG-006: A name in a design is the design's own, qualified as `namespace:name`, or the identifier of a definition the
+  project or one of its imports already has. One design entry shall become definitions in the packages that use it
+  under one shared name, held in the project's shared vocabulary (NEXUS 15; rule 2). The generator shall not make a
+  second name or a second copy of a definition.
+
+### 31.3 Diagnostics
+
+- CG-007: Nothing shall be substituted in silence. Each finding is a diagnostic with `severity`, `code`, `path` (the
+  place in the design: `section/index/key`) and `message`, and has one of these codes:
+  - `UNRESOLVED_REFERENCE`: a name that neither the design, the project nor its imports define.
+  - `INCOMPATIBLE_ASSUMPTION`: a definition the design states that the project or an import already has differently
+    (each differing field is named, with both values; the existing definition stays); a name of the same symbol kind
+    defined elsewhere in the project's vocabulary; a name the design defines twice; an `assumes` value that is not
+    the project's.
+  - `UNSUPPORTED_CONSTRUCT`: a section, key, value type or form the generator does not read; a fact added to a type
+    the design does not define (a proposal adds, it does not change a definition); another format or version.
+- CG-008: The entry a finding is in shall not be proposed in any form, and neither shall an entry that needs it. No
+  default, guess or near match shall be put in its place.
+- CG-009: A definition the project or an import already has exactly shall be linked, not proposed again.
+- CG-010: What the generator decides that the design does not say (for example, turning on a module that the design
+  has content for) shall be listed as an assumption with `id`, `key`, `text` and `about` (the changes it concerns).
+
+### 31.4 The proposal
+
+- CG-011: A proposal is a JSON document with `format` `scribe.generation_proposal` and `format_version` (version 1),
+  and these fields:
+  - `id`: the hash of the proposal's content. Whatever writes a proposal seals it.
+  - `provenance`: `generator` (`scribe.generate`), `generator_version`, `input_format`, `input_hash` (the design's
+    hash), `source` (the design's), and `base` (the project's `project` id, `version` and `doc_hash`: the document the
+    proposal was made against).
+  - `changes`: each with `id` (`section/entry_id`), `op` (`add` an entry to a section, or `set` a module flag to its
+    `value`), `section`, `entry_id`, `package` (`world`, `actors`, `narrative` or `project`), `engine` (`edict`,
+    `animus`, `omen` or `scribe`), `from` (the place in the design), `requires` (the changes it needs) and `entry`.
+  - `links`: each shared symbol with its `kind`, `symbol`, `defined_by` (a change, or the project or import that
+    defines it), `used_by` (the changes that use it) and `packages`.
+  - `assumptions` (CG-010) and `diagnostics` (CG-007), and a `summary` of the counts.
+- CG-012: The studio and the command line shall show the same review: each change with its package and origin in the
+  design, each link to an existing definition, each assumption and each diagnostic.
+
+### 31.5 Review, acceptance and rejection
+
+- CG-013: The author shall decide about a proposal in one of three ways: accept all of it, accept the changes named by
+  id, or reject it. A rejection shall leave the document unchanged and is not a refusal.
+- CG-014: An acceptance shall be refused, with a `code` and `message`, and the document left exactly as it was, when:
+  - `PROPOSAL_CHANGED`: the proposal's content is not what its `id` says;
+  - `STALE_PROPOSAL`: the proposal was made against another state of the document (its `base.doc_hash`);
+  - `UNKNOWN_CHANGE`: a named change is not in the proposal;
+  - `MISSING_REQUIREMENT`: an accepted change requires a change that is not accepted;
+  - `VALIDATION_FAILED`: the engines' validation of the result finds an error that the document did not have before;
+  - `CONFLICT`: the section already has an entry with that identifier, or is not of the expected shape; nothing is
+    replaced;
+  - `UNSUPPORTED_CHANGE`: a change's `op` is not `add` or `set`;
+  - `NOT_A_PROJECT`: the document is not a project document.
+- CG-015: An accepted proposal shall be one edit of the document: saved, and undone as one.
+- CG-016: The document shall record each acceptance in its `generated` section: `proposal` (its id), `generator`,
+  `generator_version`, `input_hash`, `source`, `accepted` and `left` (change ids), and the `assumptions` that concern
+  the accepted changes. Provenance stays with the content.
+
+### 31.6 Interfaces
+
+- CG-017: The command line shall provide `scribe generate <project> <design.json> [--out <file>] [--json]` (propose;
+  exit 0 without findings, 1 with findings), `scribe generate <project> --accept <proposal.json> [--only id,id]` and
+  `scribe generate <project> --reject <proposal.json>`. A refusal prints `CODE: message` and exits 2.
+- CG-018: The studio shall provide the same: `POST /api/generate/propose` with `{design}` returns the proposal, and
+  `POST /api/generate/apply` with `{proposal, accept: "all" | [ids]}` or `{proposal, reject: true}` carries out the
+  decision. The page offers a design field, Propose, a check box per change, Accept and Reject.
+- CG-019: In a project that imports packages, the generator shall resolve the design's names against what the imports
+  define (section 4), and shall not propose an imported definition again.
+
+### 31.7 Verification
+
+- CG-020: Acceptance tests S-31, S-32 and S-33 shall pass. Accepted content shall be exported and loaded by the host
+  session with the engines alone, with no call to the generator.
