@@ -67,8 +67,8 @@ pub struct Resolution {
     pub diagnostics: Vec<Diagnostic>,
 }
 
-fn field(m: &mut BTreeMap<String, Value>, key: &str, value: impl Into<Value>) {
-    m.insert(key.to_string(), value.into());
+fn field(m: &mut BTreeMap<nexus::Text, Value>, key: &str, value: impl Into<Value>) {
+    m.insert(key.into(), value.into());
 }
 
 impl Resolution {
@@ -82,7 +82,7 @@ impl Resolution {
             field(&mut m, k, *v);
         }
         let related: Vec<String> = fields.iter().map(|(k, v)| if *v == "" { k.to_string() } else { format!("{k} {v}") }).collect();
-        self.findings.push(Value::Map(m));
+        self.findings.push(Value::Map(m.into()));
         let repair = (code == "LOCK_MISMATCH").then(|| "`scribe lock` (the studio's Accept lock button) accepts the change; nothing else is written".to_string());
         self.diagnostics.push(Diagnostic { related, repair, ..Diagnostic::new(Severity::Error, "imports", code, path, message) });
     }
@@ -123,13 +123,13 @@ impl Resolution {
                     field(&mut m, "key", a.id.as_str());
                     for k in ["type", "unit"] {
                         if let Some(v) = a.definition.get(k) {
-                            m.insert(k.to_string(), v.clone());
+                            m.insert(k.into(), v.clone());
                         }
                     }
                     if let Some(label) = &a.label {
                         field(&mut m, "label", label.as_str());
                     }
-                    Value::Map(m)
+                    Value::Map(m.into())
                 })
                 .collect()
         };
@@ -144,17 +144,17 @@ impl Resolution {
                 field(&mut m, "label", label.as_str());
             }
             if s.kind == SymbolKind::EntityType {
-                m.insert("attributes".to_string(), Value::List(attributes_of(&s.id)));
+                m.insert("attributes".into(), Value::List(attributes_of(&s.id)));
             }
-            let entries = out.entry(section.to_string()).or_insert_with(|| Value::List(Vec::new()));
+            let entries = out.entry(section.into()).or_insert_with(|| Value::List(Vec::new()));
             if let Value::List(l) = entries {
-                l.push(Value::Map(m));
+                l.push(Value::Map(m.into()));
             }
             placed.entry(section.to_string()).or_default().push(s.id.as_str().into());
         }
         out.insert(
-            RESOLVED_KEY.to_string(),
-            Value::map([("files", Value::List(self.files.clone())), ("entries", Value::Map(placed.into_iter().map(|(k, v)| (k, Value::List(v))).collect()))]),
+            RESOLVED_KEY.into(),
+            Value::map([("files", Value::List(self.files.clone())), ("entries", Value::Map(placed.into_iter().map(|(k, v)| (k.into(), Value::List(v))).collect()))]),
         );
         Value::Map(out)
     }
@@ -232,7 +232,7 @@ pub(crate) fn definition_conflict(e: &NexusError, path: &str) -> (Value, String)
     for k in ["kind", "id", "known_owner", "known_version", "known_hash", "offered_owner", "offered_version", "offered_hash"] {
         field(&mut m, k, d(k).as_str());
     }
-    (Value::Map(m), message)
+    (Value::Map(m.into()), message)
 }
 
 /// A relative path inside the project, with `/` separators (SCRIBE 4: "Use relative paths with normalized
@@ -248,7 +248,7 @@ fn read_json(path: &Path) -> Result<Value, String> {
 
 /// The hash a manifest states for its whole content: the hash of its definition hashes by path.
 pub fn content_hash(definitions: &BTreeMap<String, String>) -> String {
-    json::hash(&Value::Map(definitions.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect()))
+    json::hash(&Value::Map(definitions.iter().map(|(k, v)| (k.into(), v.as_str().into())).collect()))
 }
 
 /// One package folder the project imports, read.
@@ -316,7 +316,7 @@ fn resolve_against(dir: Option<&Path>, doc: &Value, hold_to_lock: bool) -> Resol
         }
         required.insert(package.to_string(), version.to_string());
         // The folder is held to its manifest by NEXUS: every definition file present and of the pinned hash.
-        let definitions: BTreeMap<String, Value> = manifest.definitions.keys().filter(|p| inside_project(p)).filter_map(|p| Some((p.clone(), read_json(&p.split('/').fold(folder.clone(), |f, part| f.join(part))).ok()?))).collect();
+        let definitions: BTreeMap<nexus::Text, Value> = manifest.definitions.keys().filter(|p| inside_project(p)).filter_map(|p| Some((p.into(), read_json(&p.split('/').fold(folder.to_path_buf(), |f, part| f.join(part))).ok()?))).collect();
         let mut alone = ContentRegistry::new();
         let held = alone.add(manifest.clone()).and_then(|_| alone.validate_definitions(package, &definitions)).map_err(|e| e.message).and_then(|_| {
             if content_hash(&manifest.definitions) == manifest.content_hash {
@@ -331,7 +331,7 @@ fn resolve_against(dir: Option<&Path>, doc: &Value, hold_to_lock: bool) -> Resol
                 r.refuse("CONTENT_MISMATCH", path.clone(), format!("{rel} is not what the manifest of {package} {} pins: {why}", manifest.version), &[("package", package), ("version", &manifest.version)]);
                 None
             }
-            Ok(()) => match definitions.get(&symbols_path) {
+            Ok(()) => match definitions.get(symbols_path.as_str()) {
                 Some(file) => Some(file.clone()),
                 None => {
                     r.refuse("INVALID_IMPORT", path.clone(), format!("the manifest of {package} names no symbol file among its definitions"), &[("package", package)]);

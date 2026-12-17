@@ -500,8 +500,8 @@ impl<'a> Gen<'a> {
                 _ => {
                     let mut with_mod = self.local_doc.clone();
                     if let Value::Map(m) = &mut with_mod {
-                        if let Value::Map(flags) = m.entry("modules".to_string()).or_insert_with(|| Value::Map(BTreeMap::new())) {
-                            flags.insert(module.to_string(), true.into());
+                        if let Value::Map(flags) = m.entry("modules".into()).or_insert_with(|| Value::Map(BTreeMap::new().into())) {
+                            flags.insert(module.into(), true.into());
                         }
                     }
                     let dir = self.dir;
@@ -619,11 +619,11 @@ impl<'a> Gen<'a> {
 
     /// The facts a design entry states of a noun (`{fact: value}`), checked against the noun: an unknown fact is
     /// unresolved, a value of another type is an incompatible assumption.
-    fn facts_of(&mut self, noun: &Noun, stated: Option<&Value>, at: &str) -> Option<BTreeMap<String, Value>> {
+    fn facts_of(&mut self, noun: &Noun, stated: Option<&Value>, at: &str) -> Option<BTreeMap<nexus::Text, Value>> {
         let mut out = BTreeMap::new();
         let mut ok = true;
         for (k, v) in stated.and_then(Value::as_map).into_iter().flatten() {
-            match noun.facts.get(k) {
+            match noun.facts.get(k.as_str()) {
                 None => {
                     self.diag(UNRESOLVED_REFERENCE, format!("{at}/{k}"), format!("{k:?} is not a fact of {}; it has {}", noun.def.id, if noun.facts.is_empty() { "none".to_string() } else { noun.facts.keys().cloned().collect::<Vec<_>>().join(", ") }));
                     ok = false;
@@ -915,9 +915,9 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
         let mut needs = vec![kind.def.change.clone()];
         let mut attr_preds: Vec<Def> = Vec::new();
         for k in attrs.keys() {
-            let pc = kind.fact_changes.get(k).cloned().flatten();
+            let pc = kind.fact_changes.get(k.as_str()).cloned().flatten();
             needs.push(pc.clone());
-            attr_preds.push(Def { id: k.clone(), change: pc });
+            attr_preds.push(Def { id: k.to_string(), change: pc });
         }
         let mut ok = true;
         let held = p.get("holds").and_then(Value::as_map).cloned().unwrap_or_default();
@@ -929,7 +929,7 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
         for (r, q) in &held {
             match (resource(g, r), q) {
                 (Some(def), Value::Int(n)) if *n >= 0 => {
-                    balances.insert(def.id.clone(), q.clone());
+                    balances.insert(def.id.as_str().into(), q.clone());
                     needs.push(def.change.clone());
                     held_ids.push(def);
                 }
@@ -947,7 +947,7 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
             continue;
         }
         let id = format!("{}:{name}", kind.def.id.rsplit(':').next().unwrap_or(""));
-        let entry = Value::map([("id", id.as_str().into()), ("type", kind.def.id.as_str().into()), ("attrs", Value::Map(attrs)), ("balances", Value::Map(balances))]);
+        let entry = Value::map([("id", id.as_str().into()), ("type", kind.def.id.as_str().into()), ("attrs", Value::Map(attrs.into())), ("balances", Value::Map(balances.into()))]);
         let change = match g.add("entities", entry, &at, &needs) {
             Added::Change(c) => {
                 g.assume("entity_ids", "a place is given the id noun:name", &c);
@@ -969,7 +969,7 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
     }
     let place = |g: &Gen<'a>, name: &str| -> Option<Place> { places.get(name).cloned().or_else(|| g.project_place(name)) };
     // A statement about a place: `{"place.fact": value}` as `{"entity.fact": value}`, with what it needs (place and predicate).
-    let about_places = |g: &mut Gen<'a>, stated: Option<&Value>, at: &str| -> Option<(BTreeMap<String, Value>, Vec<Option<String>>, Vec<Def>)> {
+    let about_places = |g: &mut Gen<'a>, stated: Option<&Value>, at: &str| -> Option<(BTreeMap<nexus::Text, Value>, Vec<Option<String>>, Vec<Def>)> {
         let (mut out, mut needs, mut preds, mut ok) = (BTreeMap::new(), Vec::new(), Vec::new(), true);
         for (k, v) in stated.and_then(Value::as_map).into_iter().flatten() {
             let found = k.rsplit_once('.').and_then(|(p, f)| place(g, p).map(|pl| (pl, f)));
@@ -988,7 +988,7 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
                         ok = false;
                     }
                     Some(_) => {
-                        out.insert(format!("{}.{f}", pl.def.id), v.clone());
+                        out.insert(format!("{}.{f}", pl.def.id).into(), v.clone());
                         needs.push(pl.def.change.clone());
                         let pc = pl.noun.fact_changes.get(f).cloned().flatten();
                         needs.push(pc.clone());
@@ -1028,7 +1028,7 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
         }
         let by = strs(a, "by");
         let target = Value::map([("event_field", field.as_str().into())]);
-        let holds = |k: &String, v: &Value| Value::map([("op", "eq".into()), ("args", Value::List(vec![Value::map([("attr", Value::map([("entity", target.clone()), ("key", k.as_str().into())]))]), Value::map([("lit", v.clone())])]))]);
+        let holds = |k: &nexus::Text, v: &Value| Value::map([("op", "eq".into()), ("args", Value::List(vec![Value::map([("attr", Value::map([("entity", target.clone()), ("key", k.as_str().into())]))]), Value::map([("lit", v.clone())])]))]);
         let mut conditions: Vec<Value> = requires.iter().map(|(k, v)| holds(k, v)).collect();
         let precondition = if conditions.len() == 1 { conditions.remove(0) } else { Value::map([("op", "and".into()), ("args", Value::List(conditions))]) };
         let world_entry = Value::map([
@@ -1042,8 +1042,8 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
                 Value::List(sets.iter().map(|(k, v)| Value::map([("type", "core:set_attr".into()), ("args", Value::map([("entity", target.clone()), ("key", k.as_str().into()), ("value", Value::map([("lit", v.clone())]))]))])).collect()),
             ),
         ]);
-        let used_fact_keys: BTreeSet<&String> = requires.keys().chain(sets.keys()).collect();
-        let pred_defs: Vec<Def> = used_fact_keys.iter().map(|k| Def { id: (*k).clone(), change: kind.fact_changes.get(*k).cloned().flatten() }).collect();
+        let used_fact_keys: BTreeSet<&nexus::Text> = requires.keys().chain(sets.keys()).collect();
+        let pred_defs: Vec<Def> = used_fact_keys.iter().map(|k| Def { id: k.to_string(), change: kind.fact_changes.get(k.as_str()).cloned().flatten() }).collect();
         let mut world_needs: Vec<Option<String>> = vec![ev.def.change.clone(), kind.def.change.clone()];
         world_needs.extend(pred_defs.iter().map(|d| d.change.clone()));
         let snap = g.snapshot();
@@ -1070,10 +1070,10 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
         let actor_entry = Value::map([
             ("id", actor_id.as_str().into()),
             ("label", label_of(a).as_str().into()),
-            ("requires", Value::Map(requires.iter().map(|(k, v)| (format!("{placeholder}.{k}"), v.clone())).collect())),
-            ("produces", Value::Map(sets.iter().map(|(k, v)| (format!("{placeholder}.{k}"), v.clone())).collect())),
+            ("requires", Value::Map(requires.iter().map(|(k, v)| (format!("{placeholder}.{k}").into(), v.clone())).collect())),
+            ("produces", Value::Map(sets.iter().map(|(k, v)| (format!("{placeholder}.{k}").into(), v.clone())).collect())),
             ("targets", Value::List(vec![Value::map([("name", field.as_str().into()), ("believed", first_fact.as_str().into()), ("equals", first_value)])])),
-            ("performs", Value::map([("command", ev.def.id.as_str().into()), ("params", Value::Map(BTreeMap::from([(field.clone(), Value::from(placeholder.as_str()))])))])),
+            ("performs", Value::map([("command", ev.def.id.as_str().into()), ("params", Value::Map(BTreeMap::from([(field.into(), Value::from(placeholder.as_str()))]).into()))])),
         ]);
         let mut actor_needs: Vec<Option<String>> = vec![world_change.clone(), ev.def.change.clone()];
         actor_needs.extend(pred_defs.iter().map(|d| d.change.clone()));
@@ -1121,7 +1121,7 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
             }
         };
         let id = format!("goal:{name}");
-        let entry = Value::map([("id", id.as_str().into()), ("label", label_of(e).as_str().into()), ("wants", Value::Map(wants)), ("urgency", urgency.into())]);
+        let entry = Value::map([("id", id.as_str().into()), ("label", label_of(e).as_str().into()), ("wants", Value::Map(wants.into())), ("urgency", urgency.into())]);
         if let Added::Change(c) = g.add("goals", entry, &at, &needs) {
             if e.get("urgency").is_none() {
                 g.assume("urgency", "a goal that states no urgency has urgency 100", &c);
@@ -1177,7 +1177,7 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
                     continue;
                 };
                 let id = format!("{}:{name}", kind.def.id.rsplit(':').next().unwrap_or(""));
-                let entry = Value::map([("id", id.as_str().into()), ("type", kind.def.id.as_str().into()), ("attrs", Value::Map(BTreeMap::new())), ("balances", Value::Map(BTreeMap::new()))]);
+                let entry = Value::map([("id", id.as_str().into()), ("type", kind.def.id.as_str().into()), ("attrs", Value::Map(BTreeMap::new().into())), ("balances", Value::Map(BTreeMap::new().into()))]);
                 (id.clone(), ActorBody::NewEntity { kind, id, entry })
             }
         };
@@ -1186,7 +1186,7 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
             ("id", format!("agent:{name}").as_str().into()),
             ("archetype", format!("archetype:{arch}").as_str().into()),
             ("entity", who_id.as_str().into()),
-            ("knows", Value::Map(knows)),
+            ("knows", Value::Map(knows.into())),
         ]);
         let perception_needs_world = !list(g.doc, "perception").iter().any(|p| text(p, "event_type") == "entity.attribute_set")
             && !g.vocab.contains(SymbolKind::Event, "entity.attribute_set");
@@ -1312,7 +1312,7 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
         let mut uses_types: Vec<Def> = Vec::new();
         let mut uses_world_emit = false;
         // Roles.
-        let mut roles: BTreeMap<String, Value> = BTreeMap::new();
+        let mut roles: BTreeMap<nexus::Text, Value> = BTreeMap::new();
         for (j, r) in list(d, "roles").iter().enumerate() {
             let rat = format!("{at}/roles/{j}");
             if !g.readable("roles", &rat, r, &["name", "noun", "is"]) {
@@ -1323,7 +1323,7 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
                 continue;
             };
             let id = g.qualify(text(r, "name"));
-            let mut role = BTreeMap::from([("id".to_string(), Value::from(id.as_str())), ("entity_type".to_string(), kind.def.id.as_str().into())]);
+            let mut role = BTreeMap::from([("id".into(), Value::from(id.as_str())), ("entity_type".into(), kind.def.id.as_str().into())]);
             match text(r, "is") {
                 "" => drop(role.insert("mode".into(), "dynamic".into())),
                 is => match place(g, is) {
@@ -1344,7 +1344,7 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
             }
             needs.push(kind.def.change.clone());
             uses_types.push(kind.def.clone());
-            roles.insert(text(r, "name").to_string(), Value::Map(role));
+            roles.insert((text(r, "name").to_string()).into(), Value::Map(role.into()));
         }
         // Obligations, by name: checked against the steps below.
         let step_names: BTreeSet<&str> = list(d, "steps").iter().map(|s| text(s, "name")).collect();
@@ -1406,7 +1406,7 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
             let mut ok = true;
             let mut with = Vec::new();
             for r in strs(s, "with") {
-                match roles.get(&r) {
+                match roles.get(r.as_str()) {
                     Some(role) => with.push(text(role, "id").to_string()),
                     None => {
                         g.diag(UNRESOLVED_REFERENCE, format!("{sat}/with/{r}"), format!("no role {r:?} in the development (or it could not be generated)"));
@@ -1457,14 +1457,14 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
             } else {
                 Value::map([("op", "all".into()), ("args", Value::List(std::iter::once(occurred).chain(with.iter().map(|r| Value::map([("op", "available".into()), ("role", r.as_str().into())]))).collect()))])
             };
-            let mut outcome = BTreeMap::from([("id".to_string(), Value::from(text(s, "outcome"))), ("order".to_string(), 1.into()), ("effects".to_string(), Value::List(effects))]);
+            let mut outcome = BTreeMap::from([("id".into(), Value::from(text(s, "outcome"))), ("order".into(), 1.into()), ("effects".into(), Value::List(effects))]);
             let mut node = BTreeMap::from([
-                ("id".to_string(), Value::from(g.qualify(text(s, "name")).as_str())),
-                ("label".to_string(), label_of(s).as_str().into()),
-                ("arc_id".to_string(), "main".into()),
-                ("kind".to_string(), if request.is_some() { "world_action" } else { "narrative" }.into()),
-                ("priority".to_string(), (100 - 10 * j as i64).max(1).into()),
-                ("eligibility".to_string(), eligibility),
+                ("id".into(), Value::from(g.qualify(text(s, "name")).as_str())),
+                ("label".into(), label_of(s).as_str().into()),
+                ("arc_id".into(), "main".into()),
+                ("kind".into(), if request.is_some() { "world_action" } else { "narrative" }.into()),
+                ("priority".into(), (100 - 10 * j as i64).max(1).into()),
+                ("eligibility".into(), eligibility),
             ]);
             if !with.is_empty() {
                 node.insert("roles".into(), Value::List(with.iter().map(|r| r.as_str().into()).collect()));
@@ -1476,10 +1476,10 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
                 uses_events.push(asked.def.clone());
                 uses_world_emit = true;
             }
-            node.insert("outcomes".into(), Value::List(vec![Value::Map(outcome)]));
+            node.insert("outcomes".into(), Value::List(vec![Value::Map(outcome.into())]));
             needs.push(trigger.def.change.clone());
             uses_events.push(trigger.def.clone());
-            nodes.push(Value::Map(node));
+            nodes.push(Value::Map(node.into()));
         }
         if g.diagnostics.len() > before {
             // Half a development would be another development: none of it is proposed.
@@ -1491,13 +1491,13 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
         }
         let id = g.qualify(name);
         let mut graph = BTreeMap::from([
-            ("id".to_string(), Value::from(id.as_str())),
-            ("label".to_string(), label_of(d).as_str().into()),
-            ("version".to_string(), 1.into()),
-            ("arcs".to_string(), Value::List(vec!["main".into()])),
-            ("obligations".to_string(), Value::List(obligations.values().map(|(_, _, e)| e.clone()).collect())),
-            ("nodes".to_string(), Value::List(nodes)),
-            ("edges".to_string(), Value::List(vec![])),
+            ("id".into(), Value::from(id.as_str())),
+            ("label".into(), label_of(d).as_str().into()),
+            ("version".into(), 1.into()),
+            ("arcs".into(), Value::List(vec!["main".into()])),
+            ("obligations".into(), Value::List(obligations.values().map(|(_, _, e)| e.clone()).collect())),
+            ("nodes".into(), Value::List(nodes)),
+            ("edges".into(), Value::List(vec![])),
         ]);
         if !roles.is_empty() {
             graph.insert("roles".into(), Value::List(list(d, "roles").iter().filter_map(|r| roles.get(text(r, "name")).cloned()).collect()));
@@ -1505,7 +1505,7 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
         // A step with `request` emits `request_world_action` for EDICT's built-in `core:emit`, which
         // `symbols::full_vocabulary` loads only when the `world` module is active.
         let extra: &[&str] = if uses_world_emit && !g.vocab.contains(SymbolKind::Action, "core:emit") { &["world"] } else { &[] };
-        if let Added::Change(c) = g.add_with_modules("graphs", Value::Map(graph), &at, &needs, extra) {
+        if let Added::Change(c) = g.add_with_modules("graphs", Value::Map(graph.into()), &at, &needs, extra) {
             g.assume("graph_shape", "a development is one graph with one arc; its steps take priority in the order listed, a step that asks the world for an event ends when the world has answered, and disposing an obligation fulfils it", &c);
             if assumed_deadline {
                 g.assume("deadline", "an obligation that states no deadline has 20 ticks", &c);
@@ -1530,10 +1530,10 @@ fn generate<'a>(g: &mut Gen<'a>, design: &'a Value) {
 }
 
 fn refusal(code: &str, message: impl Into<String>, more: Vec<(&str, Value)>) -> Value {
-    let mut m: BTreeMap<String, Value> = more.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    let mut m: BTreeMap<nexus::Text, Value> = more.into_iter().map(|(k, v)| (k.into(), v)).collect();
     m.insert("code".into(), code.into());
     m.insert("message".into(), message.into().as_str().into());
-    Value::Map(m)
+    Value::Map(m.into())
 }
 
 /// A refusal as one line: `CODE: message`.
@@ -1592,13 +1592,13 @@ pub fn apply_in(dir: Option<&Path>, doc: &Value, proposal: &GenerationProposal, 
     for c in proposal.changes.iter().filter(|c| accepted.contains(text(c, "id"))) {
         let (section, id) = (text(c, "section"), text(c, "entry_id"));
         match text(c, "op") {
-            "set" => match m.entry(section.to_string()).or_insert_with(|| Value::Map(BTreeMap::new())) {
-                Value::Map(flags) => drop(flags.insert(id.to_string(), c.get("value").cloned().unwrap_or(Value::Null))),
+            "set" => match m.entry(section.into()).or_insert_with(|| Value::Map(BTreeMap::new().into())) {
+                Value::Map(flags) => drop(flags.insert(id.into(), c.get("value").cloned().unwrap_or(Value::Null))),
                 _ => return Err(refusal("CONFLICT", format!("{section} of the document is not a map"), vec![("change", text(c, "id").into())])),
             },
             "add" => {
                 let entry = c.get("entry").cloned().unwrap_or(Value::Null);
-                match m.entry(section.to_string()).or_insert_with(|| Value::List(Vec::new())) {
+                match m.entry(section.into()).or_insert_with(|| Value::List(Vec::new())) {
                     Value::List(entries) if !entries.iter().any(|e| text(e, "id") == id) && text(&entry, "id") == id => entries.push(entry),
                     _ => return Err(refusal("CONFLICT", format!("{section} of the document already has {id}, or is not a list; nothing is replaced"), vec![("change", text(c, "id").into())])),
                 }
@@ -1618,7 +1618,7 @@ pub fn apply_in(dir: Option<&Path>, doc: &Value, proposal: &GenerationProposal, 
         ("left", Value::List(left.iter().map(|i| i.as_str().into()).collect())),
         ("assumptions", Value::List(proposal.assumptions.iter().filter(|a| strs(a, "about").iter().any(|c| accepted.contains(c))).cloned().collect())),
     ]);
-    match m.entry(GENERATED_SECTION.to_string()).or_insert_with(|| Value::List(Vec::new())) {
+    match m.entry(GENERATED_SECTION.into()).or_insert_with(|| Value::List(Vec::new())) {
         Value::List(records) => records.push(record),
         _ => return Err(refusal("CONFLICT", format!("{GENERATED_SECTION} of the document is not a list"), vec![])),
     }

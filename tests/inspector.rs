@@ -116,7 +116,7 @@ fn set(v: &mut Value, path: &[&str], to: Value) {
     }
     match cur {
         Value::List(l) => l[last.parse::<usize>().unwrap()] = to,
-        Value::Map(m) => drop(m.insert(last.to_string(), to)),
+        Value::Map(m) => drop(m.insert(last.into(), to)),
         _ => panic!("no {last}"),
     }
 }
@@ -292,7 +292,7 @@ fn inspector_filters_history_and_recovers_state_at_recorded_frontier() {
     assert_eq!(list(&saved, "checkpoints").len(), 8);
     for (c, frontier) in list(&saved, "checkpoints").iter().zip(list(&record, "frontiers")) {
         assert_eq!((c.get("tick"), c.get("hashes"), c.get("world")), (frontier.get("tick"), frontier.get("hashes"), frontier.get("world")), "a checkpoint is at a recorded frontier");
-        assert_eq!(at(c, &["hashes"]).as_map().unwrap().keys().map(String::as_str).collect::<Vec<_>>(), ["agency", "narrative", "world"]);
+        assert_eq!(at(c, &["hashes"]).as_map().unwrap().keys().map(|k| k.as_str()).collect::<Vec<_>>(), ["agency", "narrative", "world"]);
     }
     assert!(list(&record, "checkpoints").iter().all(|c| at(c, &["block", "recording"]) == &Value::Null && text(at(c, &["block"]), "checkpoint").len() > 100), "a checkpoint is the session's save; the record keeps the recording once");
 

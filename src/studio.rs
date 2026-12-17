@@ -142,7 +142,7 @@ impl StudioState {
                     Ok(r) => r,
                     Err(e) => return err(e),
                 };
-                let options = Value::Map(["seed", "checkpoint_every"].iter().filter_map(|k| req.get(k).map(|v| (k.to_string(), v.clone()))).collect());
+                let options = Value::Map(["seed", "checkpoint_every"].iter().filter_map(|k| req.get(k).map(|v| (k.into(), v.clone()))).collect());
                 match crate::living::record(&self.built, &self.built.composed, &run, &options) {
                     Ok(record) => {
                         let body = Value::map([("summary", summary(&record)), ("report", record.get("report").cloned().unwrap_or(Value::Null))]);

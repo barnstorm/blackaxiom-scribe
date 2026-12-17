@@ -133,7 +133,7 @@ fn run() -> Result<bool, String> {
             let number = |flag: &str| -> Result<Option<i64>, String> { arg(&args, flag).map(|n| n.parse::<i64>().map_err(|_| format!("{flag} takes a whole number, not {n:?}"))).transpose() };
             // Every value given for a flag that may be given more than once.
             let every = |flag: &str| -> Vec<String> { args.iter().enumerate().filter(|(_, a)| *a == flag).filter_map(|(i, _)| args.get(i + 1).cloned()).collect() };
-            let mut given: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
+            let mut given: std::collections::BTreeMap<nexus::Text, Value> = std::collections::BTreeMap::new();
             for key in ["tick", "from", "to", "seq"] {
                 if let Some(n) = number(&format!("--{key}"))? {
                     given.insert(key.into(), n.into());
@@ -171,20 +171,20 @@ fn run() -> Result<bool, String> {
                 for key in ["component", "type"] {
                     if let Some(v) = arg(&args, &format!("--{key}")) {
                         let l: Vec<Value> = v.split(',').map(|x| x.trim().into()).collect();
-                        filter.insert(key.to_string(), if l.len() == 1 { l[0].clone() } else { Value::List(l) });
+                        filter.insert(key.into(), if l.len() == 1 { l[0].clone() } else { Value::List(l) });
                     }
                 }
                 for key in ["entity", "actor", "intent", "occurrence", "graph", "correlation"] {
                     if let Some(v) = arg(&args, &format!("--{key}")) {
-                        filter.insert(key.to_string(), v.as_str().into());
+                        filter.insert(key.into(), v.as_str().into());
                     }
                 }
                 for key in ["from", "to"] {
                     if let Some(n) = given.remove(key) {
-                        filter.insert(key.to_string(), n);
+                        filter.insert(key.into(), n);
                     }
                 }
-                given.insert("filter".into(), Value::Map(filter));
+                given.insert("filter".into(), Value::Map(filter.into()));
             }
             let show = |name: &str, v: &Value| {
                 if json {
@@ -211,12 +211,12 @@ fn run() -> Result<bool, String> {
                     }
                     let mut changes = std::collections::BTreeMap::new();
                     if let Some(n) = number("--until")? {
-                        changes.insert("until".to_string(), Value::Int(n));
+                        changes.insert("until".into(), Value::Int(n));
                     }
                     if let Some(steps) = arg(&args, "--steps") {
-                        changes.insert("steps".to_string(), read(&steps)?);
+                        changes.insert("steps".into(), read(&steps)?);
                     }
-                    let branch = inspect::branch(&record, tick, &Value::Map(changes)).map_err(refuse)?;
+                    let branch = inspect::branch(&record, tick, &Value::Map(changes.into())).map_err(refuse)?;
                     std::fs::write(&out, nexus::json::encode(&branch)).map_err(|e| format!("{out}: {e}"))?;
                     let summary = inspect::summary(&branch).map_err(refuse)?;
                     if json {
@@ -228,7 +228,7 @@ fn run() -> Result<bool, String> {
                     Ok(true)
                 }
                 view => {
-                    let found = inspect::view(&record, view, &Value::Map(given)).map_err(refuse)?;
+                    let found = inspect::view(&record, view, &Value::Map(given.into())).map_err(refuse)?;
                     show(view, &found);
                     Ok(true)
                 }
@@ -332,10 +332,10 @@ fn run() -> Result<bool, String> {
                         let mut options = std::collections::BTreeMap::new();
                         for (flag, key) in [("--seed", "seed"), ("--checkpoint-every", "checkpoint_every")] {
                             if let Some(n) = arg(&args, flag) {
-                                options.insert(key.to_string(), Value::Int(n.parse::<i64>().map_err(|_| format!("{flag} takes a whole number, not {n:?}"))?));
+                                options.insert(key.into(), Value::Int(n.parse::<i64>().map_err(|_| format!("{flag} takes a whole number, not {n:?}"))?));
                             }
                         }
-                        let record = scribe::living::record(&b, &p.doc, r, &Value::Map(options))?;
+                        let record = scribe::living::record(&b, &p.doc, r, &Value::Map(options.into()))?;
                         std::fs::write(file, nexus::json::encode(&record)).map_err(|e| format!("{file}: {e}"))?;
                         if !json {
                             println!("recorded {} as {} in {file}", text(r, "id"), &text(&record, "id")[..12]);

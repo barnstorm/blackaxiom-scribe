@@ -69,10 +69,10 @@ pub const VIEWS: [&str; 7] = ["summary", "history", "checkpoints", "state", "tre
 pub const CHANGES: [&str; 4] = ["until", "steps", "host", "expect"];
 
 fn refusal(code: &str, message: impl Into<String>, more: Vec<(&str, Value)>) -> Value {
-    let mut m: BTreeMap<String, Value> = more.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    let mut m: BTreeMap<nexus::Text, Value> = more.into_iter().map(|(k, v)| (k.into(), v)).collect();
     m.insert("code".into(), code.into());
     m.insert("message".into(), message.into().as_str().into());
-    Value::Map(m)
+    Value::Map(m.into())
 }
 
 /// A refusal as one line: `CODE: message`.
@@ -98,7 +98,7 @@ fn ints(ticks: impl IntoIterator<Item = i64>) -> Value {
 
 fn set(v: &mut Value, key: &str, to: Value) {
     if let Value::Map(m) = v {
-        m.insert(key.to_string(), to);
+        m.insert(key.into(), to);
     }
 }
 
@@ -160,8 +160,8 @@ pub fn summary(record: &Value) -> Result<Value, Value> {
         ("project", manifest.get("project").cloned().unwrap_or(Value::Null)),
         ("seed", manifest.get("seed").cloned().unwrap_or(Value::Null)),
         ("ticks", Value::map([("from", from.into()), ("to", to.into())])),
-        ("events", Value::Map(counts.into_iter().map(|(k, n)| (k, n.into())).collect())),
-        ("types", Value::Map(types.into_iter().map(|(k, l)| (k, Value::List(l.into_iter().map(|t| t.as_str().into()).collect()))).collect())),
+        ("events", Value::Map(counts.into_iter().map(|(k, n)| (k.into(), n.into())).collect())),
+        ("types", Value::Map(types.into_iter().map(|(k, l)| (k.into(), Value::List(l.into_iter().map(|t| t.as_str().into()).collect()))).collect())),
         ("checkpoints", ints(checkpoint_ticks(record))),
         ("checkpoint_every", record.get("checkpoint_every").cloned().unwrap_or(Value::Null)),
         ("branched_from", record.get("branched_from").cloned().unwrap_or(Value::Null)),
@@ -195,7 +195,7 @@ pub fn history(record: &Value, filter: &Value) -> Result<Value, Value> {
         Value::Map(m) => m,
         other => return Err(refusal("UNSUPPORTED_FILTER", format!("a filter is an object of {}, not {}", FILTERS.join(", "), json::encode(other)), vec![])),
     };
-    let unknown: Vec<&String> = f.keys().filter(|k| !FILTERS.contains(&k.as_str())).collect();
+    let unknown: Vec<&nexus::Text> = f.keys().filter(|k| !FILTERS.contains(&k.as_str())).collect();
     if !unknown.is_empty() {
         return Err(refusal(
             "UNSUPPORTED_FILTER",
@@ -207,7 +207,7 @@ pub fn history(record: &Value, filter: &Value) -> Result<Value, Value> {
     let any = |key: &str| -> Result<Option<Vec<String>>, Value> {
         match f.get(key) {
             None | Some(Value::Null) => Ok(None),
-            Some(Value::Str(s)) => Ok(Some(vec![s.clone()])),
+            Some(Value::Str(s)) => Ok(Some(vec![s.to_string()])),
             Some(Value::List(l)) if l.iter().all(|x| x.as_str().is_some()) => Ok(Some(l.iter().filter_map(Value::as_str).map(str::to_string).collect())),
             Some(_) => Err(wrong(key, "a name or a list of names")),
         }
@@ -254,7 +254,7 @@ pub fn history(record: &Value, filter: &Value) -> Result<Value, Value> {
         .filter(|r| of_graph.as_ref().map_or(true, |(instances, occurrences)| list(r, "entities").iter().any(|x| x.as_str().map_or(false, |s| instances.contains(s))) || occurrences.contains(text(r, "occurrence"))))
         .cloned()
         .collect();
-    Ok(Value::map([("filter", Value::Map(f.clone())), ("total", (events.len() as i64).into()), ("matched", (hits.len() as i64).into()), ("events", Value::List(hits))]))
+    Ok(Value::map([("filter", Value::Map(f.clone().into())), ("total", (events.len() as i64).into()), ("matched", (hits.len() as i64).into()), ("events", Value::List(hits))]))
 }
 
 /// The saved checkpoints: `{checkpoints: [{tick, world, hashes}], every}`.
@@ -625,7 +625,7 @@ pub fn branch(record: &Value, tick: i64, changes: &Value) -> Result<Value, Value
         Value::Map(m) => m,
         other => return Err(refusal("UNSUPPORTED_CHANGE", format!("the changes are an object of {}, not {}", CHANGES.join(", "), json::encode(other)), vec![])),
     };
-    let unknown: Vec<&String> = c.keys().filter(|k| !CHANGES.contains(&k.as_str())).collect();
+    let unknown: Vec<&nexus::Text> = c.keys().filter(|k| !CHANGES.contains(&k.as_str())).collect();
     if !unknown.is_empty() {
         return Err(refusal("UNSUPPORTED_CHANGE", format!("a branch does not change {}; it changes {}", unknown.iter().map(|k| format!("{k:?}")).collect::<Vec<_>>().join(", "), CHANGES.join(", ")), vec![("unknown", Value::List(unknown.iter().map(|k| k.as_str().into()).collect()))]));
     }
@@ -661,7 +661,7 @@ pub fn branch(record: &Value, tick: i64, changes: &Value) -> Result<Value, Value
         ("run", record.get("manifest").and_then(|m| m.get("run")).cloned().unwrap_or(Value::Null)),
         ("tick", tick.into()),
         ("hashes", checkpoint.get("hashes").cloned().unwrap_or(Value::Null)),
-        ("changes", Value::Map(c.clone())),
+        ("changes", Value::Map(c.clone().into())),
     ]);
     let graphs: Vec<String> = list(record, "graphs").iter().filter_map(|g| g.as_str().map(str::to_string)).collect();
     let files = record.get("export").and_then(|e| e.get("files")).cloned().unwrap_or(Value::Null);

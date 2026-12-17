@@ -115,8 +115,8 @@ impl AuthoringProject {
 
     /// Canonical semantic hash over all documents — completely independent of `self.layout` (S-04).
     pub fn semantic_hash(&self) -> String {
-        let m: BTreeMap<String, Value> = self.documents.iter().map(|(k, d)| (k.clone(), d.body.clone())).collect();
-        json::hash(&Value::Map(m))
+        let m: BTreeMap<nexus::Text, Value> = self.documents.iter().map(|(k, d)| (k.into(), d.body.clone())).collect();
+        json::hash(&Value::Map(m.into()))
     }
 
     /// Applies a multi-document edit atomically: validates every document before mutating,
@@ -226,12 +226,12 @@ impl AuthoringProject {
 
     /// Exports crash-recovery journal snapshot of uncommitted edits (S-30).
     pub fn export_recovery_journal(&self) -> String {
-        let docs: BTreeMap<String, Value> = self
+        let docs: BTreeMap<nexus::Text, Value> = self
             .documents
             .iter()
             .map(|(k, d)| {
                 (
-                    k.clone(),
+                    k.into(),
                     Value::map([
                         ("id", d.id.as_str().into()),
                         ("kind", d.kind.as_str().into()),
@@ -243,7 +243,7 @@ impl AuthoringProject {
                 )
             })
             .collect();
-        let body = Value::map([("documents", Value::Map(docs)), ("entries", Value::List(self.recovery_journal.clone()))]);
+        let body = Value::map([("documents", Value::Map(docs.into())), ("entries", Value::List(self.recovery_journal.clone()))]);
         let checksum = json::hash(&body);
         json::encode(&Value::map([("body", body), ("checksum", checksum.as_str().into())]))
     }
@@ -269,7 +269,7 @@ impl AuthoringProject {
                 revision: nexus::message::req_int(dv, "revision")? as u64,
                 body: nexus::message::req(dv, "body")?.clone(),
             };
-            recovered.insert(k.clone(), doc);
+            recovered.insert(k.to_string(), doc);
         }
         self.documents = recovered;
         Ok(())

@@ -289,7 +289,7 @@ pub fn unknown_fields(doc: &Value) -> Vec<crate::world::Diagnostic> {
     let Some(top) = doc.as_map() else { return out };
     for key in top.keys() {
         if !SECTIONS.iter().any(|(s, _)| s == key) && !is_extension(key) {
-            unknown(&mut out, key, "", key.clone(), key, "is a section of the document that nothing reads: it is kept as written, and no view, engine or export uses it.".to_string(), "remove it, or make it an extension section (x_…) if it is for a tool of your own");
+            unknown(&mut out, key, "", key.to_string(), key, "is a section of the document that nothing reads: it is kept as written, and no view, engine or export uses it.".to_string(), "remove it, or make it an extension section (x_…) if it is for a tool of your own");
         }
     }
     for (section, _) in SECTIONS {

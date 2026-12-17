@@ -44,8 +44,8 @@ impl Project {
             return Err(format!("{}: unsupported project format version", path.display()));
         }
         let layout = match std::fs::read_to_string(dir.join(LAYOUT_FILE)) {
-            Ok(t) => json::parse(&t).unwrap_or_else(|_| Value::Map(BTreeMap::new())),
-            Err(_) => Value::Map(BTreeMap::new()),
+            Ok(t) => json::parse(&t).unwrap_or_else(|_| Value::Map(BTreeMap::new().into())),
+            Err(_) => Value::Map(BTreeMap::new().into()),
         };
         Ok(Project { dir: dir.to_path_buf(), doc, layout })
     }
@@ -57,7 +57,7 @@ impl Project {
         }
         let doc = template(template_name).ok_or_else(|| format!("unknown template {template_name:?} (available: {})", TEMPLATES.join(", ")))?;
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let p = Project { dir: dir.to_path_buf(), doc, layout: Value::Map(BTreeMap::new()) };
+        let p = Project { dir: dir.to_path_buf(), doc, layout: Value::Map(BTreeMap::new().into()) };
         p.save_doc()?;
         Ok(p)
     }
@@ -165,7 +165,7 @@ pub fn from_graph_project(p: &AuthoringProject, label: &str) -> Value {
         .map(|d| {
             let mut body = d.body.as_map().cloned().unwrap_or_default();
             body.insert("id".into(), d.id.as_str().into());
-            Value::Map(body)
+            Value::Map(body.into())
         })
         .collect();
     // Declare local symbol contracts for any external names the graphs reference (AA-007).

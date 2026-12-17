@@ -23,7 +23,7 @@ fn v(t: &str) -> Value {
 }
 
 fn keys_of(v: &Value) -> BTreeSet<String> {
-    v.as_map().map(|m| m.keys().cloned().collect()).unwrap_or_default()
+    v.as_map().map(|m| m.keys().map(|k| k.to_string()).collect()).unwrap_or_default()
 }
 
 /// The top-level keys a list of form fields writes (`output.subject` writes `output`).
@@ -188,7 +188,7 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
 
 /// A step of the page harness (`tests/page/harness.js`).
 fn step(pairs: &[(&str, &str)]) -> Value {
-    Value::Map(pairs.iter().map(|(k, v)| (k.to_string(), Value::from(*v))).collect())
+    Value::Map(pairs.iter().map(|(k, v)| (k.into(), Value::from(*v))).collect())
 }
 fn add(group: &str) -> Value {
     step(&[("do", "add"), ("group", group)])
@@ -1458,7 +1458,7 @@ fn invalid_animus_definitions_are_reported_at_the_definition_and_shown_in_its_fo
 fn with_key(def: &Value, key: &str, value: Value) -> Value {
     let mut m = def.as_map().cloned().unwrap();
     m.insert(key.into(), value);
-    Value::Map(m)
+    Value::Map(m.into())
 }
 
 fn find<'a>(doc: &'a Value, section: &str, id: &str) -> &'a Value {

@@ -14,13 +14,13 @@ use std::collections::BTreeMap;
 /// or it did not compile. Also returns the graph ids, in pack order.
 pub fn readable_narrative(build: &Build) -> Option<(Value, Vec<String>)> {
     let pkg = build.narrative.as_ref().and_then(|n| n.package.as_ref())?;
-    let defs: BTreeMap<String, Value> = pkg
+    let defs: BTreeMap<nexus::Text, Value> = pkg
         .definitions
         .iter()
         .filter(|(_, d)| d.get("doc_kind").and_then(Value::as_str) == Some("graph") || d.get("nodes").is_some())
         .map(|(id, d)| (id.clone(), d.clone()))
         .collect();
-    let graphs = defs.keys().cloned().collect();
+    let graphs = defs.keys().map(|k| k.to_string()).collect();
     // The pack says what it is and which schema it is written in (SCRIBE 17, AUT-005: "portable, versioned packages";
     // BA-CAR-002 SC-R01.T5): a reader that never saw SCRIBE can tell a version 1 pack from a version 2 one.
     let version = crate::narrative::pack_schema_version(defs.values().cloned());
@@ -30,7 +30,7 @@ pub fn readable_narrative(build: &Build) -> Option<(Value, Vec<String>)> {
             ("pack_id", pkg.pack_id.as_str().into()),
             ("version", pkg.pack_version.as_str().into()),
             ("required_capabilities", Value::List(pkg.required_capabilities.iter().map(|c| c.as_str().into()).collect())),
-            ("graphs", Value::Map(defs)),
+            ("graphs", Value::Map(defs.into())),
         ]),
         graphs,
     ))

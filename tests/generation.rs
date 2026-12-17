@@ -73,7 +73,7 @@ fn set(v: &mut Value, path: &[&str], to: Value) {
         at = match at {
             Value::Map(m) => {
                 if last {
-                    m.insert(key.to_string(), to);
+                    m.insert(key.into(), to);
                     return;
                 }
                 m.get_mut(*key).unwrap_or_else(|| panic!("no {key}"))
@@ -93,7 +93,7 @@ fn set(v: &mut Value, path: &[&str], to: Value) {
 
 fn push(v: &mut Value, section: &str, entry: &str) {
     match v {
-        Value::Map(m) => match m.entry(section.to_string()).or_insert_with(|| Value::List(vec![])) {
+        Value::Map(m) => match m.entry(section.into()).or_insert_with(|| Value::List(vec![])) {
             Value::List(l) => l.push(parse(entry)),
             other => panic!("{section} is {other:?}"),
         },

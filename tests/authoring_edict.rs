@@ -200,7 +200,7 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
 
 /// A step of the page harness (`tests/page/harness.js`).
 fn step(pairs: &[(&str, &str)]) -> Value {
-    Value::Map(pairs.iter().map(|(k, v)| (k.to_string(), Value::from(*v))).collect())
+    Value::Map(pairs.iter().map(|(k, v)| (k.into(), Value::from(*v))).collect())
 }
 fn add(group: &str) -> Value {
     step(&[("do", "add"), ("group", group)])

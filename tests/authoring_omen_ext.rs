@@ -33,7 +33,7 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
 // ------------------------------------------------------------------------------------------------ the page harness
 
 fn step(pairs: &[(&str, &str)]) -> Value {
-    Value::Map(pairs.iter().map(|(k, v)| (k.to_string(), Value::from(*v))).collect())
+    Value::Map(pairs.iter().map(|(k, v)| (k.into(), Value::from(*v))).collect())
 }
 fn add(group: &str) -> Value {
     step(&[("do", "add"), ("group", group)])
@@ -111,7 +111,7 @@ fn studio_with(name: &str, sections: &str) -> (std::path::PathBuf, StudioState) 
 
 /// `GET /api/state` shows no error and no unresolved name, then `POST /api/export`; returns the exported files by
 /// name, read back from disk.
-fn validate_and_export(studio: &mut StudioState) -> BTreeMap<String, Value> {
+fn validate_and_export(studio: &mut StudioState) -> BTreeMap<nexus::Text, Value> {
     let (_, state) = studio.handle("GET", "/api/state", "");
     let errors: Vec<_> = diagnostics(&state).into_iter().filter(|(s, _, _)| s == "error").collect();
     assert!(errors.is_empty(), "{errors:?}");
@@ -121,7 +121,7 @@ fn validate_and_export(studio: &mut StudioState) -> BTreeMap<String, Value> {
         .iter()
         .filter_map(Value::as_str)
         .filter(|f| f.ends_with(".json"))
-        .map(|f| (f.rsplit(['/', '\\']).next().unwrap().to_string(), json::parse(&std::fs::read_to_string(f).unwrap()).unwrap()))
+        .map(|f| (f.rsplit(['/', '\\']).next().unwrap().into(), json::parse(&std::fs::read_to_string(f).unwrap()).unwrap()))
         .collect()
 }
 
@@ -140,7 +140,7 @@ fn domain(pack: ContentPack, world: &ReferenceNarrativeWorld) -> OmenDomain {
 fn without(v: &Value, key: &str) -> Value {
     let mut m = v.as_map().cloned().unwrap();
     m.remove(key);
-    Value::Map(m)
+    Value::Map(m.into())
 }
 
 fn graph_of<'a>(doc: &'a Value, id: &str) -> &'a Value {
@@ -312,7 +312,7 @@ fn witnesses(pack: ContentPack) -> (Vec<String>, Vec<String>) {
         world.set_belief(p, "story:saw_it", true);
     }
     let mut dom = domain(pack, &world);
-    let iid = dom.instantiate_graph("story:witnessing", BTreeMap::from([("thief".to_string(), Value::from("person:a"))]), "cmd:start").unwrap();
+    let iid = dom.instantiate_graph("story:witnessing", BTreeMap::from([("thief".into(), Value::from("person:a"))]), "cmd:start").unwrap();
     for _ in 0..3 {
         world.advance_tick(1);
         dom.process_epoch(&world, 64).unwrap();
@@ -635,7 +635,7 @@ fn every_condition_operator_is_built_in_the_page_and_evaluated_by_omen_alone() {
     world.add_entity("person:hero", "individual", true);
     world.add_entity("person:friend", "individual", false);
     let mut dom = domain(pack, &world);
-    let iid = dom.instantiate_graph("story:signs", BTreeMap::from([("hero".to_string(), Value::from("person:hero")), ("friend".to_string(), Value::from("person:friend"))]), "cmd:start").unwrap();
+    let iid = dom.instantiate_graph("story:signs", BTreeMap::from([("hero".into(), Value::from("person:hero")), ("friend".into(), Value::from("person:friend"))]), "cmd:start").unwrap();
     dom.process_epoch(&world, 256).unwrap();
     let happened = |dom: &OmenDomain| -> Vec<String> {
         let mut l: Vec<String> = dom.instances[&iid].occurrences.values().filter(|o| o.node_id.starts_with("story:c_")).map(|o| o.node_id.clone()).collect();
@@ -744,7 +744,7 @@ fn every_effect_type_is_made_in_the_page_and_applied_by_omen_alone() {
     let mut world = ReferenceNarrativeWorld::new("world:deeds");
     world.add_entity("person:d", "individual", true);
     let mut dom = domain(pack, &world);
-    let iid = dom.instantiate_graph("story:deeds", BTreeMap::from([("doer".to_string(), Value::from("person:d"))]), "cmd:start").unwrap();
+    let iid = dom.instantiate_graph("story:deeds", BTreeMap::from([("doer".into(), Value::from("person:d"))]), "cmd:start").unwrap();
     dom.process_epoch(&world, 64).unwrap();
     // After the first beat alone: established, open and set.
     let inst = &dom.instances[&iid];
@@ -1182,7 +1182,7 @@ fn save_and_reload_keep_unedited_fields_and_references() {
     let mut expected = rename(graph_of(&before, "story:keep"));
     if let Value::Map(g) = &mut expected {
         g.insert("version".into(), 4.into());
-        let edit = |g: &mut BTreeMap<String, Value>, section: &str, i: usize, key: &str, value: Value| {
+        let edit = |g: &mut BTreeMap<nexus::Text, Value>, section: &str, i: usize, key: &str, value: Value| {
             if let Some(Value::List(l)) = g.get_mut(section) {
                 if let Value::Map(m) = &mut l[i] {
                     m.insert(key.into(), value);
@@ -1482,7 +1482,7 @@ fn addendum_01_invalid_definitions_are_reported_and_save_and_reload_keep_them() 
     let with = |d: Value, k: &str, x: Value| {
         let mut m = d.as_map().cloned().unwrap();
         m.insert(k.into(), x);
-        Value::Map(m)
+        Value::Map(m.into())
     };
     assert_eq!(find(&saved, "collections", "duel:hand"), with(find(&renamed, "collections", "duel:hand"), "capacity", 3.into()));
     assert_eq!(find(&saved, "collections", "duel:board"), find(&renamed, "collections", "duel:board"), "renamed, all else kept");
@@ -1490,7 +1490,7 @@ fn addendum_01_invalid_definitions_are_reported_and_save_and_reload_keep_them() 
     assert_eq!(find(&saved, "procedures", "duel:turn"), with(find(&renamed, "procedures", "duel:turn"), "work_limit", 5.into()));
     let cap = find(&saved, "invariants", "duel:endurance_cap");
     assert_eq!(text(&cap, "note"), "kept in invariants");
-    assert_eq!(cap.get("condition").and_then(|c| c.get("args")).map(|a| list(&Value::Map(BTreeMap::from([("l".to_string(), a.clone())])), "l")[1].clone()), Some(12.into()));
+    assert_eq!(cap.get("condition").and_then(|c| c.get("args")).map(|a| list(&Value::Map(BTreeMap::from([("l".into(), a.clone())]).into()), "l")[1].clone()), Some(12.into()));
     assert_eq!(saved.get("society"), renamed.get("society"), "the window names the renamed procedure, the instance the renamed definition");
 
     let (wp, raw) = exported_world(&mut studio);
@@ -1696,7 +1696,7 @@ fn pack_forms(graph: &Value) -> BTreeMap<&'static str, std::collections::BTreeSe
     let mut forms: BTreeMap<&'static str, std::collections::BTreeSet<String>> = BTreeMap::new();
     let mut add = |form: &'static str, x: &Value| {
         if let Some(m) = x.as_map() {
-            forms.entry(form).or_default().extend(m.keys().cloned());
+            forms.entry(form).or_default().extend(m.keys().map(|k| k.to_string()));
         }
     };
     add("graph", graph);

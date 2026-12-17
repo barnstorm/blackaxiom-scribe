@@ -92,7 +92,7 @@ fn the_example_compiles_with_every_section_in_its_package() {
 #[test]
 fn mistakes_in_the_new_sections_are_reported_where_they_are() {
     let (p, _) = project();
-    let broken = |edit: &dyn Fn(&mut std::collections::BTreeMap<String, Value>)| {
+    let broken = |edit: &dyn Fn(&mut std::collections::BTreeMap<nexus::Text, Value>)| {
         let mut doc = p.doc.clone();
         if let Value::Map(m) = &mut doc {
             edit(m);

@@ -209,7 +209,7 @@ fn a_failed_expectation_names_the_ticks_the_actor_and_the_cause() {
     // A passing expectation's result is as it was.
     let e = one(&run(json::parse(r#"{"id": "once", "kind": "intent_count", "action": "action:seize", "status": "committed", "min": 1}"#).unwrap()));
     assert_eq!(e.get("passed"), Some(&Value::Bool(true)));
-    let keys: Vec<&str> = e.as_map().unwrap().keys().map(String::as_str).collect();
+    let keys: Vec<&str> = e.as_map().unwrap().keys().map(|k| k.as_str()).collect();
     assert_eq!(keys, ["id", "label", "observed", "passed"], "{e:?}");
 }
 
@@ -470,7 +470,7 @@ fn integrated_test_asserts_world_actor_outcome_and_development_state_with_causal
     for e in &all {
         let (id, passed) = (text(e, "id"), e.get("passed") == Some(&Value::Bool(true)));
         assert_eq!(passed, id.ends_with("_ok"), "{id}: {e:?}");
-        let keys: Vec<&str> = e.as_map().unwrap().keys().map(String::as_str).collect();
+        let keys: Vec<&str> = e.as_map().unwrap().keys().map(|k| k.as_str()).collect();
         if passed {
             assert_eq!(keys, ["id", "label", "observed", "passed"], "a passing expectation's result is as it was: {e:?}");
             continue;
@@ -497,7 +497,7 @@ fn integrated_test_asserts_world_actor_outcome_and_development_state_with_causal
         assert_eq!(f.get("frontier").and_then(|x| x.get("tick")), Some(&Value::Int(6)), "{id}: read at the run's last tick: {f:?}");
         let trace = f.get("trace").and_then(Value::as_list).unwrap_or_else(|| panic!("{id}: the causal references: {f:?}"));
         for row in trace {
-            let keys: Vec<&str> = row.as_map().unwrap().keys().map(String::as_str).filter(|k| *k != "journal").collect();
+            let keys: Vec<&str> = row.as_map().unwrap().keys().map(|k| k.as_str()).filter(|k| *k != "journal").collect();
             assert_eq!(keys, ["intent", "occurrence", "tick", "world_event"], "{id}: a reference names the tick, the intent, the world event and the occurrence: {row:?}");
             assert!(row.get("tick").and_then(Value::as_int).is_some(), "{id}: {row:?}");
             // Whatever a reference names is in the report.
@@ -604,7 +604,7 @@ fn integrated_test_asserts_world_actor_outcome_and_development_state_with_causal
     assert_eq!(hashes.len(), exported.definitions.len());
     assert!(hashes.len() >= 4, "the world's, the actors' and the narrative's packages and the symbol file: {hashes:?}");
     for (file, hash) in &exported.definitions {
-        assert_eq!(hashes.get(file), Some(&hash.as_str().into()), "{file}");
+        assert_eq!(hashes.get(file.as_str()), Some(&hash.as_str().into()), "{file}");
         assert_eq!(json::hash(&read(file)), *hash, "{file} on disk");
     }
     assert_eq!(text(m, "content_hash"), exported.content_hash);
@@ -617,7 +617,7 @@ fn integrated_test_asserts_world_actor_outcome_and_development_state_with_causal
         let part = described.get(slot).unwrap();
         assert_eq!(versions.get(text(part, "engine_type")), part.get("engine_version"), "{slot}: {versions:?}");
     }
-    assert_eq!(versions.keys().map(String::as_str).collect::<Vec<_>>(), ["animus", "edict", "nexus", "omen", "scribe"], "{versions:?}");
+    assert_eq!(versions.keys().map(|k| k.as_str()).collect::<Vec<_>>(), ["animus", "edict", "nexus", "omen", "scribe"], "{versions:?}");
     assert_eq!((versions.get("nexus"), versions.get("scribe")), (Some(&nexus::vocabulary::VERSION.into()), Some(&env!("CARGO_PKG_VERSION").into())));
     // Another seed is another manifest; other content is other hashes.
     let reseeded = scribe::living::run_seeded(&b, &b.composed, &spec, Some(9)).unwrap();

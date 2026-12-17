@@ -33,17 +33,17 @@ fn with_repeat(doc: &Value, graph: &str, node: &str, repeat: Value) -> Value {
             if n.get("id").and_then(Value::as_str) != Some(node) {
                 return n.clone();
             }
-            let mut m: BTreeMap<String, Value> = n.as_map().unwrap().clone();
+            let mut m: BTreeMap<nexus::Text, Value> = n.as_map().unwrap().clone();
             m.insert("repeat".into(), repeat.clone());
-            Value::Map(m)
+            Value::Map(m.into())
         }).collect();
-        let mut m: BTreeMap<String, Value> = g.as_map().unwrap().clone();
+        let mut m: BTreeMap<nexus::Text, Value> = g.as_map().unwrap().clone();
         m.insert("nodes".into(), Value::List(nodes));
-        Value::Map(m)
+        Value::Map(m.into())
     }).collect();
-    let mut m: BTreeMap<String, Value> = doc.as_map().unwrap().clone();
+    let mut m: BTreeMap<nexus::Text, Value> = doc.as_map().unwrap().clone();
     m.insert("graphs".into(), Value::List(graphs));
-    Value::Map(m)
+    Value::Map(m.into())
 }
 
 fn hear_repeat_scope(doc: &Value) -> RepeatScope {
@@ -93,7 +93,7 @@ fn debug_pack() {
     let doc = json::parse(&text).unwrap();
     let c = scribe::narrative::compile(&doc);
     let pkg = c.package.as_ref().unwrap_or_else(|| panic!("{:?}", c.diagnostics));
-    let ids: Vec<&String> = pkg.definitions.keys().collect();
+    let ids: Vec<&nexus::Text> = pkg.definitions.keys().collect();
     eprintln!("definition ids: {:?}", ids);
     for (id, d) in &pkg.definitions { eprintln!("{}: keys {:?}", id, d.as_map().map(|m| m.keys().take(8).collect::<Vec<_>>())); }
     match pkg.lower_to_omen() { Ok(p) => eprintln!("graphs: {:?}", p.graphs.keys().collect::<Vec<_>>()), Err(e) => eprintln!("lower err: {:?}", e) }

@@ -44,7 +44,7 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
 // ------------------------------------------------------------------------------------------------ the page harness
 
 fn step(pairs: &[(&str, &str)]) -> Value {
-    Value::Map(pairs.iter().map(|(k, v)| (k.to_string(), Value::from(*v))).collect())
+    Value::Map(pairs.iter().map(|(k, v)| (k.into(), Value::from(*v))).collect())
 }
 fn set(fk: &str, value: &str) -> Value {
     step(&[("do", "set"), ("fk", fk), ("value", value)])

@@ -57,7 +57,7 @@ pub struct PortablePackage {
     pub required_capabilities: BTreeSet<String>,
     pub required_extensions: BTreeSet<String>,
     pub symbols: Vec<String>,
-    pub definitions: BTreeMap<String, Value>,
+    pub definitions: BTreeMap<nexus::Text, Value>,
     pub dependency_index: BTreeMap<String, Vec<String>>,
     pub package_hash: String,
 }
@@ -71,13 +71,13 @@ impl PortablePackage {
             ("required_capabilities", Value::List(self.required_capabilities.iter().map(|s| s.as_str().into()).collect())),
             ("required_extensions", Value::List(self.required_extensions.iter().map(|s| s.as_str().into()).collect())),
             ("symbols", Value::List(self.symbols.iter().map(|s| s.as_str().into()).collect())),
-            ("definitions", Value::Map(self.definitions.clone())),
+            ("definitions", Value::Map(self.definitions.clone().into())),
             (
                 "dependency_index",
                 Value::Map(
                     self.dependency_index
                         .iter()
-                        .map(|(k, v)| (k.clone(), Value::List(v.iter().map(|s| s.as_str().into()).collect())))
+                        .map(|(k, v)| (k.into(), Value::List(v.iter().map(|s| s.as_str().into()).collect())))
                         .collect(),
                 ),
             ),
@@ -111,7 +111,7 @@ impl PortablePackage {
                     .as_list()
                     .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
                     .unwrap_or_default();
-                dependency_index.insert(k.clone(), deps);
+                dependency_index.insert(k.to_string(), deps);
             }
         }
         let pkg = PortablePackage {
@@ -138,7 +138,7 @@ impl PortablePackage {
             ("required_capabilities", Value::List(self.required_capabilities.iter().map(|s| s.as_str().into()).collect())),
             ("required_extensions", Value::List(self.required_extensions.iter().map(|s| s.as_str().into()).collect())),
             ("symbols", Value::List(self.symbols.iter().map(|s| s.as_str().into()).collect())),
-            ("definitions", Value::Map(self.definitions.clone())),
+            ("definitions", Value::Map(self.definitions.clone().into())),
         ]);
         json::hash(&body)
     }
@@ -245,14 +245,14 @@ impl Compiler {
         }
 
         let mut symbols: BTreeSet<String> = BTreeSet::new();
-        let mut definitions: BTreeMap<String, Value> = BTreeMap::new();
+        let mut definitions: BTreeMap<nexus::Text, Value> = BTreeMap::new();
         let mut dep_index: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut pack = ContentPack::new(&man.pack_id, &man.pack_version);
         pack.required_capabilities = man.required_capabilities.clone();
 
         for (id, doc) in &project.documents {
             symbols.insert(id.clone());
-            definitions.insert(id.clone(), doc.body.clone());
+            definitions.insert(id.into(), doc.body.clone());
             if doc.kind == "graph" {
                 match parse_graph_def(id, &doc.body) {
                     Ok(g) => {

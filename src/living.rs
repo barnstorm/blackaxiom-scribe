@@ -93,7 +93,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The fields of a value that is an object, to change them.
-fn map_mut(v: &mut Value) -> Option<&mut BTreeMap<String, Value>> {
+fn map_mut(v: &mut Value) -> Option<&mut BTreeMap<nexus::Text, Value>> {
     match v {
         Value::Map(m) => Some(m),
         _ => None,
@@ -162,13 +162,13 @@ fn matches(v: &Value, wanted: &Value, keys: &[&str]) -> bool {
 
 /// Which promotion declaration made each actor the session has created so far: the declaration its question
 /// names, when the question names one.
-fn promoted_rules(s: &Session) -> BTreeMap<String, Value> {
+fn promoted_rules(s: &Session) -> BTreeMap<nexus::Text, Value> {
     let mut out = BTreeMap::new();
     for q in s.promotions().as_list().unwrap_or(&[]) {
         let rules = list(q, "rules");
         let rule = if rules.len() == 1 { rules[0].clone() } else { Value::Null };
         for actor in list(q, "created").iter().filter_map(Value::as_str) {
-            out.insert(actor.to_string(), rule.clone());
+            out.insert(actor.into(), rule.clone());
         }
     }
     out
@@ -270,7 +270,7 @@ pub fn record(build: &Build, doc: &Value, spec: &Value, options: &Value) -> Resu
         Some(other) => return Err(format!("checkpoint_every is a number of ticks, 1 or more, not {}", json::encode(other))),
     };
     let p = prepare(build, doc, spec, seed)?;
-    let files = Value::Map(crate::imports::export_documents(build, doc)?.into_iter().collect());
+    let files = Value::Map(crate::imports::export_documents(build, doc)?.into_iter().map(|(name, file)| (name.into(), file)).collect());
     let (report, kept) = run_session(doc, spec, p.folder()?, &p.world_id, p.graphs.clone(), p.seed, p.until, p.packages.clone(), Plan { keep: Some(every), ..Plan::default() })?;
     // What the stand-in host answers from: the project's declarations of who becomes an actor, and whether actors
     // perceive the world's setup before tick 1.
@@ -361,7 +361,7 @@ pub(crate) fn materialise(record: &Value) -> Result<Export, String> {
         if name.contains(['/', '\\']) || name.contains("..") {
             return Err(format!("the record's exported file {name:?} is not a file name"));
         }
-        std::fs::write(export.0.join(name), json::encode(value)).map_err(|e| format!("{name}: {e}"))?;
+        std::fs::write(export.0.join(name.as_str()), json::encode(value)).map_err(|e| format!("{name}: {e}"))?;
     }
     Ok(export)
 }
@@ -521,8 +521,8 @@ fn accounts_of<'a>(world: &'a edict::World, who: &str) -> Vec<&'a edict::state::
 }
 
 /// The goal each actor pursues, as the agency answers its state query.
-fn goals_of(s: &Session) -> BTreeMap<String, Value> {
-    s.query("agency", &Value::map([])).ok().map(|p| list(&p, "items").iter().map(|a| (text(a, "agent_id").to_string(), a.get("current_goal").cloned().unwrap_or(Value::Null))).collect()).unwrap_or_default()
+fn goals_of(s: &Session) -> BTreeMap<nexus::Text, Value> {
+    s.query("agency", &Value::map([])).ok().map(|p| list(&p, "items").iter().map(|a| (text(a, "agent_id").into(), a.get("current_goal").cloned().unwrap_or(Value::Null))).collect()).unwrap_or_default()
 }
 
 /// A plan an actor holds, as the report shows it.
@@ -629,7 +629,7 @@ fn prepare(build: &Build, doc: &Value, spec: &Value, seed: Option<u64>) -> Resul
         ("version", text(&project, "version").into()),
         ("run", text(spec, "id").into()),
         ("seed", (seed as i64).into()),
-        ("package_hashes", Value::Map(content.definitions.iter().map(|(file, hash)| (file.clone(), hash.as_str().into())).collect())),
+        ("package_hashes", Value::Map(content.definitions.iter().map(|(file, hash)| (file.into(), hash.as_str().into())).collect())),
         ("content_hash", content.content_hash.as_str().into()),
         ("lock_hash", lock.get("lockfile_hash").cloned().unwrap_or(Value::Null)),
     ]);
@@ -648,12 +648,12 @@ fn bounds(e: &Value) -> (Value, String) {
     };
     let mut m = BTreeMap::new();
     if let Some(a) = min {
-        m.insert("min".to_string(), a.into());
+        m.insert("min".into(), a.into());
     }
     if let Some(b) = max {
-        m.insert("max".to_string(), b.into());
+        m.insert("max".into(), b.into());
     }
-    (Value::Map(m), words)
+    (Value::Map(m.into()), words)
 }
 
 /// The filters an expectation states among `keys`, in words: " with action action:seize, ok true".
@@ -691,7 +691,7 @@ fn holds(e: &Value, held: Option<&Value>) -> bool {
 /// with its occurrences, obligations and disclosures, in the report's terms; and which occurrence made each request.
 fn developments(s: &Session) -> (Vec<Value>, BTreeMap<String, String>) {
     let state = s.query("narrative", &Value::map([])).ok().and_then(|p| list(&p, "items").first().cloned()).unwrap_or(Value::Null);
-    let made_by: BTreeMap<String, String> = state.get("outbox").and_then(Value::as_map).into_iter().flatten().map(|(id, r)| (id.clone(), text(r, "occurrence_id").to_string())).collect();
+    let made_by: BTreeMap<String, String> = state.get("outbox").and_then(Value::as_map).into_iter().flatten().map(|(id, r)| (id.into(), text(r, "occurrence_id").to_string())).collect();
     let field = |v: &Value, k: &str| v.get(k).cloned().unwrap_or(Value::Null);
     let instances = state
         .get("instances")
@@ -765,7 +765,7 @@ fn journal_reference(component: &str, entry: &Value, occurrence: Option<&str>) -
 /// the actor's intent whose correlation it carries (or a command the stand-in host submitted for that intent), and
 /// the narrative occurrence whose request the world answered with it.
 struct Causes<'a> {
-    events: &'a [nexus::Event],
+    events: &'a [nexus::Shared<nexus::Event>],
     /// The intents the agency knows.
     intents: BTreeSet<String>,
     /// The commands the stand-in host submitted for an intent.
@@ -831,7 +831,7 @@ fn named_entities(expr: &Value, out: &mut BTreeSet<String>) {
             for (k, v) in m {
                 match v {
                     Value::Str(s) if k == "entity" => {
-                        out.insert(s.clone());
+                        out.insert(s.to_string());
                     }
                     other => named_entities(other, out),
                 }
@@ -913,9 +913,9 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
             }
             // What the stand-in host was in the middle of, and what the record holds of the run so far.
             awaiting = list(&from.stand, "awaiting").iter().map(Awaiting::from_value).collect();
-            settled = from.stand.get("settled").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_bool()?))).collect()).unwrap_or_default();
-            host_commands = from.stand.get("host_commands").and_then(Value::as_map).map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_list().unwrap_or(&[]).iter().filter_map(Value::as_str).map(str::to_string).collect())).collect()).unwrap_or_default();
-            routed = from.stand.get("routed").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default();
+            settled = from.stand.get("settled").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| Some((k.into(), v.as_bool()?))).collect()).unwrap_or_default();
+            host_commands = from.stand.get("host_commands").and_then(Value::as_map).map(|m| m.iter().map(|(k, v)| (k.into(), v.as_list().unwrap_or(&[]).iter().filter_map(Value::as_str).map(str::to_string).collect())).collect()).unwrap_or_default();
+            routed = from.stand.get("routed").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| Some((k.into(), v.as_str()?.to_string()))).collect()).unwrap_or_default();
             step_no = from.stand.get("step_no").and_then(Value::as_int).unwrap_or(0).max(0) as usize;
             intent_log = from.ticks.iter().flat_map(|t| list(t, "intents").iter().cloned()).collect();
             ticks = from.ticks;
@@ -933,9 +933,9 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
     fn stand(awaiting: &[Awaiting], settled: &BTreeMap<String, bool>, host_commands: &BTreeMap<String, Vec<String>>, routed: &BTreeMap<String, String>, step_no: usize, journal: (usize, usize, usize)) -> Value {
         Value::map([
             ("awaiting", Value::List(awaiting.iter().map(Awaiting::to_value).collect())),
-            ("settled", Value::Map(settled.iter().map(|(k, v)| (k.clone(), (*v).into())).collect())),
-            ("host_commands", Value::Map(host_commands.iter().map(|(k, l)| (k.clone(), Value::List(l.iter().map(|c| c.as_str().into()).collect()))).collect())),
-            ("routed", Value::Map(routed.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect())),
+            ("settled", Value::Map(settled.iter().map(|(k, v)| (k.into(), (*v).into())).collect())),
+            ("host_commands", Value::Map(host_commands.iter().map(|(k, l)| (k.into(), Value::List(l.iter().map(|c| c.as_str().into()).collect()))).collect())),
+            ("routed", Value::Map(routed.iter().map(|(k, v)| (k.into(), v.as_str().into())).collect())),
             ("step_no", (step_no as i64).into()),
             ("journal", Value::map([("agency", (journal.0 as i64).into()), ("narrative", (journal.1 as i64).into()), ("host", (journal.2 as i64).into())])),
         ])
@@ -1151,7 +1151,7 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
             .collect();
         let (projections, news) = match s.edict_world() {
             Some(w) => (
-                Value::Map(w.content().projections.iter().map(|p| (p.id.clone(), w.projection(&p.id))).collect()),
+                Value::Map(w.content().projections.iter().map(|p| (p.id.as_str().into(), w.projection(&p.id))).collect()),
                 Value::List(edict::diagnostics::content_reports(w, first_event as u64, &nexus::Observer::unrestricted(HOST_ISSUER)).iter().map(edict::Report::to_value).collect()),
             ),
             None => (Value::Null, Value::List(vec![])),
@@ -1189,7 +1189,7 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
             m.insert("world_events".into(), report.get("world_events").cloned().unwrap_or(Value::List(vec![])));
             m.insert("routed_requests".into(), report.get("routed_requests").cloned().unwrap_or(Value::List(vec![])));
             m.insert("kernel_events".into(), Value::List(k.event_log.iter().skip(start_events).map(|x| Value::map([("tick", x.tick.into()), ("entity", x.entity.as_str().into()), ("type", x.event_type.as_str().into()), ("why", x.reason_code.as_str().into())])).collect()));
-            let beliefs: Vec<Value> = k.beliefs.iter().map(|(actor, bs)| Value::map([("actor", actor.as_str().into()), ("beliefs", Value::Map(bs.beliefs.iter().map(|((s, p), b)| (format!("{s}.{p}"), json::encode(&(b.value.clone())).into())).collect()))])).collect();
+            let beliefs: Vec<Value> = k.beliefs.iter().map(|(actor, bs)| Value::map([("actor", actor.as_str().into()), ("beliefs", Value::Map(bs.beliefs.iter().map(|((s, p), b)| (format!("{s}.{p}").into(), json::encode(&(b.value.clone())).into())).collect()))])).collect();
             m.insert("beliefs".into(), Value::List(beliefs));
         }
         ticks.push(tick_row);
@@ -1302,7 +1302,7 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
     fn strings(v: &Value, out: &mut BTreeSet<String>) {
         match v {
             Value::Str(s) => {
-                out.insert(s.clone());
+                out.insert(s.to_string());
             }
             Value::List(l) => l.iter().for_each(|x| strings(x, out)),
             Value::Map(m) => m.values().for_each(|x| strings(x, out)),
@@ -1363,7 +1363,7 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
                     Some(l) => l.iter().filter_map(Value::as_str).collect(),
                     None => vec![text(e, "event_type")],
                 };
-                let hits: Vec<&nexus::Event> = all_events.iter().filter(|x| types.contains(&x.event_type.as_str())).collect();
+                let hits: Vec<&nexus::Event> = all_events.iter().filter(|x| types.contains(&x.event_type.as_str())).map(|e| &**e).collect();
                 let n = hits.len() as i64;
                 Verdict { passed: count_ok(e, n), observed: n.into(), component: "world", condition: format!("count of events of type {} is {count_words}", types.join(" or ")), expected: count, trace: hits.iter().map(|x| causes.event(x)).collect() }
             }
@@ -1433,7 +1433,7 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
             }
             "condition_met" => {
                 // How many times the condition started holding during the run.
-                let hits: Vec<&nexus::Event> = all_events.iter().filter(|x| x.event_type == "world.condition_met" && x.payload.get("condition") == Some(&Value::from(text(e, "condition")))).collect();
+                let hits: Vec<&nexus::Event> = all_events.iter().filter(|x| x.event_type == "world.condition_met" && x.payload.get("condition") == Some(&Value::from(text(e, "condition")))).map(|e| &**e).collect();
                 let n = hits.len() as i64;
                 Verdict { passed: count_ok(e, n), observed: n.into(), component: "world", condition: format!("count of times condition {} started holding is {count_words}", text(e, "condition")), expected: count, trace: hits.iter().map(|x| causes.event(x)).collect() }
             }
@@ -1475,7 +1475,7 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
                     observed: f,
                     component: "agency",
                     condition: format!("level of detail of {}{}", text(e, "actor"), with(e, &keys)),
-                    expected: Value::Map(keys.iter().filter_map(|k| e.get(k).map(|v| (k.to_string(), v.clone()))).collect()),
+                    expected: Value::Map(keys.iter().filter_map(|k| e.get(k).map(|v| (k.into(), v.clone()))).collect()),
                     trace,
                 }
             }
@@ -1584,7 +1584,7 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
                 let (expected, condition) = if absent {
                     (Value::map([("absent", true.into())]), format!("plan of {actor} is absent"))
                 } else {
-                    (Value::Map(["goal", "steps"].iter().filter_map(|k| e.get(k).map(|v| (k.to_string(), v.clone()))).collect()), format!("plan of {actor}{}", with(e, &["goal", "steps"])))
+                    (Value::Map(["goal", "steps"].iter().filter_map(|k| e.get(k).map(|v| (k.into(), v.clone()))).collect()), format!("plan of {actor}{}", with(e, &["goal", "steps"])))
                 };
                 Verdict { passed, observed, component: "agency", condition, expected, trace: decision_rows(actor, "plan.") }
             }
@@ -1687,18 +1687,18 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
     let failed = results.iter().filter(|r| r.get("passed") != Some(&Value::Bool(true))).count() as i64;
     // What ran: the export's hashes, the export the session opened, and the versions of the engines in it.
     let described = s.describe();
-    let mut versions: BTreeMap<String, Value> = ["world", "agency", "narrative"]
+    let mut versions: BTreeMap<nexus::Text, Value> = ["world", "agency", "narrative"]
         .iter()
         .filter_map(|slot| described.get(slot))
         .filter(|part| !text(part, "engine_type").is_empty())
-        .map(|part| (text(part, "engine_type").to_string(), field(part, "engine_version")))
+        .map(|part| (text(part, "engine_type").into(), field(part, "engine_version")))
         .collect();
     versions.insert("nexus".into(), nexus::vocabulary::VERSION.into());
     versions.insert("scribe".into(), env!("CARGO_PKG_VERSION").into());
     let mut manifest = packages;
     if let Value::Map(m) = &mut manifest {
         m.insert("export_hash".into(), s.export_hash().into());
-        m.insert("runtime_versions".into(), Value::Map(versions));
+        m.insert("runtime_versions".into(), Value::Map(versions.into()));
     }
     // A recorded run's history: the world's journal, the agency's and the narrative's, and the host's calls, each
     // row naming the actor's intent and the narrative's occurrence it belongs to; in the order of the run, by tick:
@@ -1743,7 +1743,7 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
         ("expectations", Value::List(results)),
         ("failed", failed.into()),
         ("terminal", Value::List(world.terminal_conditions().into_iter().map(Value::from).collect())),
-        ("projections", Value::Map(world.content().projections.iter().map(|p| (p.id.clone(), world.projection(&p.id))).collect())),
+        ("projections", Value::Map(world.content().projections.iter().map(|p| (p.id.as_str().into(), world.projection(&p.id))).collect())),
         ("world_hash", world.state_hash().into()),
         ("seed", (seed as i64).into()),
         ("actors", identity),

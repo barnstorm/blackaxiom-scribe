@@ -14,7 +14,7 @@ fn sorted(mut keys: Vec<String>) -> Vec<String> {
 }
 
 fn keys(v: &Value) -> Vec<String> {
-    sorted(v.as_map().expect("a map").keys().cloned().collect())
+    sorted(v.as_map().expect("a map").keys().map(|k| k.to_string()).collect())
 }
 
 #[test]

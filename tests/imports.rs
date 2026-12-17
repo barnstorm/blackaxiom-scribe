@@ -37,7 +37,7 @@ fn set(v: &mut Value, path: &[&str], to: Value) {
         return;
     };
     match v {
-        Value::Map(m) => set(m.entry(head.to_string()).or_insert(Value::Null), rest, to),
+        Value::Map(m) => set(m.entry(head.into()).or_insert(Value::Null), rest, to),
         Value::List(l) => set(&mut l[head.parse::<usize>().unwrap()], rest, to),
         other => panic!("cannot descend into {other:?} at {head}"),
     }
@@ -220,8 +220,8 @@ fn has_error_at(b: &scribe::Build, path: &str) -> bool {
 }
 
 /// Every definition file a manifest names, read from its folder.
-fn definitions(folder: &Path, m: &ContentManifest) -> BTreeMap<String, Value> {
-    m.definitions.keys().map(|p| (p.clone(), read(&folder.join(p)))).collect()
+fn definitions(folder: &Path, m: &ContentManifest) -> BTreeMap<nexus::Text, Value> {
+    m.definitions.keys().map(|p| (p.into(), read(&folder.join(p)))).collect()
 }
 
 // ----------------------------------------------------------------------------------------------------- SC-05.T1
@@ -671,7 +671,7 @@ fn drive(studio: &mut scribe::studio::StudioState, tag: &str, steps: Vec<Value>)
 }
 
 fn step(pairs: &[(&str, &str)]) -> Value {
-    Value::Map(pairs.iter().map(|(k, v)| (k.to_string(), Value::from(*v))).collect())
+    Value::Map(pairs.iter().map(|(k, v)| (k.into(), Value::from(*v))).collect())
 }
 
 /// SC-01.T1 for the project's imports (guidance AA-011: "Each editor shall support compatible external definitions

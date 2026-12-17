@@ -21,7 +21,7 @@ fn definition<'a>(file: &'a Value, id: &str) -> &'a Value {
 }
 
 fn legend_keys(def: &Value) -> Vec<String> {
-    def.get("placeholders").and_then(Value::as_map).map(|m| m.keys().cloned().collect()).unwrap_or_default()
+    def.get("placeholders").and_then(Value::as_map).map(|m| m.keys().map(|k| k.to_string()).collect()).unwrap_or_default()
 }
 
 /// One action whose mapping uses `{target}` and `$actor`, one that goes to a world action, one with no command; one

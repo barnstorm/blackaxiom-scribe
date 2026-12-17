@@ -42,7 +42,7 @@ fn strip(v: &Value, keys: &[&str]) -> Value {
     }
 }
 
-fn strip_list(m: &mut BTreeMap<String, Value>, key: &str, nested: &[&str]) {
+fn strip_list(m: &mut BTreeMap<nexus::Text, Value>, key: &str, nested: &[&str]) {
     if let Some(Value::List(items)) = m.get_mut(key) {
         for item in items.iter_mut() {
             *item = strip(item, nested);
@@ -50,7 +50,7 @@ fn strip_list(m: &mut BTreeMap<String, Value>, key: &str, nested: &[&str]) {
     }
 }
 
-fn strip_field(m: &mut BTreeMap<String, Value>, key: &str) {
+fn strip_field(m: &mut BTreeMap<nexus::Text, Value>, key: &str) {
     if let Some(v) = m.get_mut(key) {
         *v = strip(v, &[]);
     }
@@ -226,7 +226,7 @@ const PARTS: [&str; 7] = ["roles", "nodes", "edges", "obligations", "constraints
 /// effect: the path of the smallest one the loader refuses with `message`. `None` when no part alone is refused so.
 fn loader_part(gid: &str, g: &Value, message: &str) -> Option<String> {
     let refuses = |body: Value| omen::load::parse_graph_def(gid, &body).err().map_or(false, |e| message.contains(&e.message));
-    let alone = |section: &str, item: &Value| Value::Map(BTreeMap::from([(section.to_string(), Value::List(vec![item.clone()]))]));
+    let alone = |section: &str, item: &Value| Value::Map(BTreeMap::from([(section.into(), Value::List(vec![item.clone()]))]).into());
     let cond_refused = |c: Option<&Value>| c.map_or(false, |c| omen::load::parse_cond(c).err().map_or(false, |e| message.contains(&e.message)));
     let body = graph_body(g);
     for section in PARTS {
@@ -256,7 +256,7 @@ fn node_part(n: &Value, cond_refused: &dyn Fn(Option<&Value>) -> bool, refuses: 
         for k in ["eligibility", "invalidation", "start_effects", "outcomes"] {
             m.remove(k);
         }
-        Value::Map(m)
+        Value::Map(m.into())
     };
     if refuses(bare) {
         return None;
@@ -272,7 +272,7 @@ fn node_part(n: &Value, cond_refused: &dyn Fn(Option<&Value>) -> bool, refuses: 
         m.remove("start_effects");
         m.remove("outcomes");
         m.insert(key.into(), v);
-        Value::Map(m)
+        Value::Map(m.into())
     };
     for (i, f) in list(n, "start_effects").iter().enumerate() {
         if refuses(with("start_effects", Value::List(vec![f.clone()]))) {
@@ -557,7 +557,7 @@ pub fn run(package: &PortablePackage, doc: &Value, trial: &Value, world_package:
     }
     for e in list(trial, "events") {
         let tick = e.get("tick").and_then(Value::as_int).unwrap_or(0);
-        events.entry(tick).or_default().push((text(e, "event_type").to_string(), e.get("payload").cloned().unwrap_or(Value::Map(BTreeMap::new())), "trial"));
+        events.entry(tick).or_default().push((text(e, "event_type").to_string(), e.get("payload").cloned().unwrap_or(Value::Map(BTreeMap::new().into())), "trial"));
     }
 
     let mut dom = OmenDomain::create_domain(DomainConfig::new("scribe_trial", "trial_world", seed), pack, &world.capabilities()).map_err(|e| e.message)?;
@@ -584,11 +584,11 @@ pub fn run(package: &PortablePackage, doc: &Value, trial: &Value, world_package:
             for (adapter, input, status) in [("world", "core:record_task_result", "completed"), ("host", "core:record_task_result", "completed"), ("disclosure", "core:acknowledge_disclosure", "")] {
                 for req in dom.read_pending_requests(Some(adapter)) {
                     command += 1;
-                    let mut payload = BTreeMap::from([("request_id".to_string(), Value::from(req.request_id.as_str()))]);
+                    let mut payload = BTreeMap::from([("request_id".into(), Value::from(req.request_id.as_str()))]);
                     if !status.is_empty() {
                         payload.insert("status".into(), status.into());
                     }
-                    if dom.submit_input(&format!("trial:answer:{command}"), input, None, Value::Map(payload)).is_ok() {
+                    if dom.submit_input(&format!("trial:answer:{command}"), input, None, Value::Map(payload.into())).is_ok() {
                         answered.push(Value::map([("adapter", adapter.into()), ("action", req.action_type.as_str().into()), ("answer", if status.is_empty() { "acknowledged" } else { status }.into())]));
                     }
                 }
@@ -604,7 +604,7 @@ pub fn run(package: &PortablePackage, doc: &Value, trial: &Value, world_package:
                     ("node", o.node_id.as_str().into()),
                     ("status", o.status.as_str().into()),
                     ("outcome", o.outcome_id.as_deref().map_or(Value::Null, Value::from)),
-                    ("bindings", Value::Map(o.bindings.iter().map(|(k, v)| (k.clone(), strs(v))).collect())),
+                    ("bindings", Value::Map(o.bindings.iter().map(|(k, v)| (k.into(), strs(v))).collect())),
                 ]));
                 seen_occurrences.insert(o.occurrence_id.clone(), now);
             }
@@ -617,7 +617,7 @@ pub fn run(package: &PortablePackage, doc: &Value, trial: &Value, world_package:
                 ("status", format!("{:?}", ex.status).to_lowercase().as_str().into()),
                 ("reason", ex.reason.as_str().into()),
                 ("occurrences", (inst.node_terminal_counts.get(nid).copied().unwrap_or(0) as i64).into()),
-                ("bindings", Value::Map(ex.bindings.iter().map(|(k, v)| (k.clone(), strs(v))).collect())),
+                ("bindings", Value::Map(ex.bindings.iter().map(|(k, v)| (k.into(), strs(v))).collect())),
                 (
                     "leaves",
                     Value::List(
@@ -714,7 +714,7 @@ pub const EXPECTATIONS: [&str; 6] = ["occurred", "not_occurred", "binding", "ass
 /// graph's definition (section 20: "Distinguish assertion failure, runtime failure, and incomplete execution").
 fn judge(x: &Value, ticks: &[Value], inst: &omen::GraphInstance) -> Value {
     let node = text(x, "node");
-    let happened: Vec<(i64, String, BTreeMap<String, Value>)> = ticks
+    let happened: Vec<(i64, String, BTreeMap<nexus::Text, Value>)> = ticks
         .iter()
         .flat_map(|t| {
             let tick = t.get("tick").and_then(Value::as_int).unwrap_or(0);
@@ -730,7 +730,7 @@ fn judge(x: &Value, ticks: &[Value], inst: &omen::GraphInstance) -> Value {
         "occurred" => {
             let wanted = text(x, "outcome");
             let by = x.get("by_tick").and_then(Value::as_int);
-            let matching: Vec<&(i64, String, BTreeMap<String, Value>)> = happened.iter().filter(|(_, n, _)| n == node).collect();
+            let matching: Vec<&(i64, String, BTreeMap<nexus::Text, Value>)> = happened.iter().filter(|(_, n, _)| n == node).collect();
             match matching.iter().find(|(t, n, _)| (wanted.is_empty() || outcome_at(*t, n) == wanted) && by.map_or(true, |b| *t <= b)) {
                 Some((t, n, _)) => (true, format!("{node} happened at tick {t} with outcome {}", outcome_at(*t, n))),
                 None => match matching.first() {
@@ -767,5 +767,5 @@ fn judge(x: &Value, ticks: &[Value], inst: &omen::GraphInstance) -> Value {
     let mut out = x.as_map().cloned().unwrap_or_default();
     out.insert("passed".into(), passed.into());
     out.insert("found".into(), found.as_str().into());
-    Value::Map(out)
+    Value::Map(out.into())
 }

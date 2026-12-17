@@ -354,18 +354,18 @@ pub fn compile(doc: &Value) -> Compiled {
         let path = format!("entities/{id}");
         let ty = text(e, "type");
         let attrs = e.get("attrs").and_then(Value::as_map).cloned().unwrap_or_default();
-        let attrs: BTreeMap<String, Value> = attrs.into_iter().filter(|(_, v)| *v != Value::Null).collect();
+        let attrs: BTreeMap<nexus::Text, Value> = attrs.into_iter().filter(|(_, v)| *v != Value::Null).collect();
         match ix.types.get(ty) {
             None => d.error("UNKNOWN_REFERENCE", &format!("{path}/type"), format!("entity type {ty:?} is not defined")),
             Some(t) => check_attrs(t, &attrs, &path, &mut d),
         }
-        add_record(&mut records, &mut record_paths, &mut d, "entities", Value::map([("id", id.into()), ("type", ty.into()), ("attrs", Value::Map(attrs))]), path.clone());
+        add_record(&mut records, &mut record_paths, &mut d, "entities", Value::map([("id", id.into()), ("type", ty.into()), ("attrs", Value::Map(attrs.into()))]), path.clone());
         let balances = e.get("balances").and_then(Value::as_map).cloned().unwrap_or_default();
-        let balances: Vec<(String, Value)> = balances.into_iter().filter(|(_, q)| !matches!(q, Value::Null | Value::Int(0))).collect();
+        let balances: Vec<(nexus::Text, Value)> = balances.into_iter().filter(|(_, q)| !matches!(q, Value::Null | Value::Int(0))).collect();
         if holds(ty) {
             // One account per holding entity, saying what it holds.
             let acct = account_id(id);
-            let mut opening: Vec<(String, Value)> = Vec::new();
+            let mut opening: Vec<(nexus::Text, Value)> = Vec::new();
             for (res, q) in balances {
                 let bpath = format!("{path}/balances/{res}");
                 if !ix.resources.contains(res.as_str()) {
@@ -426,7 +426,7 @@ pub fn compile(doc: &Value) -> Compiled {
         let id = if text(entry, "id").is_empty() { format!("#{i}") } else { text(entry, "id").to_string() };
         let path = format!("society/{id}");
         let command = text(entry, "command");
-        let params = entry.get("params").cloned().unwrap_or(Value::Map(BTreeMap::new()));
+        let params = entry.get("params").cloned().unwrap_or(Value::Map(BTreeMap::new().into()));
         if edict::domain::is_command(command) {
             if let Err(e) = edict::domain::check(command, &params) {
                 d.error("INVALID_PARAMS", &path, e.message);
@@ -792,7 +792,7 @@ fn check_types(doc: &Value, ix: &Index, d: &mut Diags) {
     }
 }
 
-fn check_attrs(ty: &Value, attrs: &BTreeMap<String, Value>, path: &str, d: &mut Diags) {
+fn check_attrs(ty: &Value, attrs: &BTreeMap<nexus::Text, Value>, path: &str, d: &mut Diags) {
     let declared: BTreeMap<&str, &str> = list(ty, "attributes").iter().map(|a| (text(a, "key"), text(a, "type"))).collect();
     for (k, v) in attrs {
         let apath = format!("{path}/attrs/{k}");
@@ -1002,7 +1002,7 @@ fn check_scenarios(doc: &Value, ix: &Index, profile: DomainProfile, d: &mut Diag
                 continue;
             }
             let cmd = text(st, "command");
-            let params = st.get("params").cloned().unwrap_or(Value::Map(BTreeMap::new()));
+            let params = st.get("params").cloned().unwrap_or(Value::Map(BTreeMap::new().into()));
             if edict::domain::is_command(cmd) && !profile.supports_society() {
                 d.warn("UNSUPPORTED_COMMAND", &path, format!("profile {} does not activate {cmd}; the runtime will reject it", profile.as_str()));
             }

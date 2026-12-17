@@ -311,7 +311,7 @@ fn a_bad_opening_balance_is_reported_on_the_balance() {
     if let Value::Map(m) = &mut doc {
         if let Some(Value::List(entities)) = m.get_mut("entities") {
             if let Some(Value::Map(e)) = entities.get_mut(1) {
-                e.insert("balances".into(), Value::Map(BTreeMap::from([("example:widget".to_string(), (-1).into())])));
+                e.insert("balances".into(), Value::Map(BTreeMap::from([("example:widget".into(), (-1).into())]).into()));
             }
         }
     }

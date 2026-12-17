@@ -27,7 +27,7 @@ fn set(doc: &mut Value, path: &[&str], value: Value) {
         cur = match cur {
             Value::Map(m) => {
                 if last {
-                    m.insert(key.to_string(), value);
+                    m.insert(key.into(), value);
                     return;
                 }
                 m.get_mut(*key).unwrap_or_else(|| panic!("no key {key}"))

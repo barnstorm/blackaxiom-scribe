@@ -41,7 +41,7 @@ impl ActorsCompiled {
 fn map_of(v: &Value, key: &str) -> Value {
     match v.get(key) {
         Some(Value::Map(m)) => Value::Map(m.clone()),
-        _ => Value::Map(BTreeMap::new()),
+        _ => Value::Map(BTreeMap::new().into()),
     }
 }
 
@@ -109,11 +109,11 @@ impl<'a> Read<'a> {
     }
     fn map(&mut self, v: &Value, key: &str) -> Value {
         match v.get(key) {
-            None | Some(Value::Null) => Value::Map(BTreeMap::new()),
+            None | Some(Value::Null) => Value::Map(BTreeMap::new().into()),
             Some(x @ Value::Map(_)) => x.clone(),
             Some(other) => {
                 self.wrong(key, "an object", other, "nothing");
-                Value::Map(BTreeMap::new())
+                Value::Map(BTreeMap::new().into())
             }
         }
     }
@@ -239,10 +239,10 @@ fn package_value(doc: &Value, diagnostics: &mut Vec<Diagnostic>) -> Value {
                 ("id", text(actor, "id").into()),
                 ("archetype", r.word(actor, "archetype")),
                 ("location", r.word(actor, "location")),
-                ("needs", Value::Map(needs)),
+                ("needs", Value::Map(needs.into())),
                 ("capabilities", strings(&archetype, "capabilities")),
                 ("memberships", r.words(actor, "groups")),
-                ("preferences", Value::Map(preferences)),
+                ("preferences", Value::Map(preferences.into())),
                 ("beliefs", Value::List(beliefs)),
             ])
         })
@@ -264,19 +264,19 @@ fn package_value(doc: &Value, diagnostics: &mut Vec<Diagnostic>) -> Value {
         .filter(|a| !list(a, "goals").is_empty() || !list(a, "actions").is_empty())
         .map(|a| Value::map([("id", text(a, "id").into()), ("goals", strings(a, "goals")), ("actions", strings(a, "actions"))]))
         .collect();
-    let overrides: std::collections::BTreeMap<String, Value> =
-        list(doc, "actors").iter().filter(|a| !text(a, "profile").is_empty()).map(|a| (text(a, "id").to_string(), text(a, "profile").into())).collect();
+    let overrides: std::collections::BTreeMap<nexus::Text, Value> =
+        list(doc, "actors").iter().filter(|a| !text(a, "profile").is_empty()).map(|a| (text(a, "id").into(), text(a, "profile").into())).collect();
     if let Value::Map(m) = &mut pkg {
         if !profiles.is_empty() {
             m.insert("profiles".into(), Value::List(profiles));
         }
         if !overrides.is_empty() {
-            m.insert("profile_overrides".into(), Value::Map(overrides));
+            m.insert("profile_overrides".into(), Value::Map(overrides.into()));
         }
         // An action's `retry_after`: how many ticks after a failure the actor may try it on the same targets again.
-        let retry: BTreeMap<String, Value> = list(doc, "actions").iter().filter_map(|a| a.get("retry_after").and_then(Value::as_int).map(|t| (text(a, "id").to_string(), Value::from(t)))).collect();
+        let retry: BTreeMap<nexus::Text, Value> = list(doc, "actions").iter().filter_map(|a| a.get("retry_after").and_then(Value::as_int).map(|t| (text(a, "id").into(), Value::from(t)))).collect();
         if !retry.is_empty() {
-            m.insert("action_failure_cooldowns".into(), Value::Map(retry));
+            m.insert("action_failure_cooldowns".into(), Value::Map(retry.into()));
         }
         let plain = |section: &str| -> Vec<Value> { list(doc, section).iter().map(|r| crate::world::compile::without(r, &["label", "note"])).collect() };
         // Perception: the authored rules, then the engine's ready-made sets the project switches on.
@@ -664,7 +664,7 @@ pub fn bindings(doc: &Value) -> Value {
     let actions = list(doc, "actions")
         .iter()
         .filter(|a| a.get("satisfies").is_some() || a.get("performs").is_some())
-        .map(|a| (text(a, "id").to_string(), Value::map([("satisfies", a.get("satisfies").cloned().unwrap_or(Value::Null)), ("performs", a.get("performs").cloned().unwrap_or(Value::Null))])))
+        .map(|a| (text(a, "id").into(), Value::map([("satisfies", a.get("satisfies").cloned().unwrap_or(Value::Null)), ("performs", a.get("performs").cloned().unwrap_or(Value::Null))])))
         .collect();
     // An actor's `sees` lists the world visibility policies it may read besides public events and its own beliefs. An
     // actor is listed when it stands for a world entity or names a policy: one with policies and no entity reads
@@ -672,15 +672,15 @@ pub fn bindings(doc: &Value) -> Value {
     let actors = list(doc, "actors")
         .iter()
         .filter(|a| !text(a, "entity").is_empty() || !list(a, "sees").is_empty())
-        .map(|a| (text(a, "id").to_string(), Value::map([("entity", text(a, "entity").into()), ("policies", strings(a, "sees"))])))
+        .map(|a| (text(a, "id").into(), Value::map([("entity", text(a, "entity").into()), ("policies", strings(a, "sees"))])))
         .collect();
     let mut b = Value::map([("format", "scribe.actor_bindings".into()), ("format_version", 1.into()), ("actions", Value::Map(actions)), ("actors", Value::Map(actors))]);
     if let Value::Map(m) = &mut b {
         // A goal's execution window, under ANIMUS's own keys (`TemporalConstraint`): the kernel takes it from a host
         // (`set_goal_temporal`), not from the package. Only goals with a window are listed, and the key only when one is.
-        let windows: BTreeMap<String, Value> = goal_windows(doc).into_iter().map(|(g, (earliest, deadline))| (g, window_value(earliest, deadline))).collect();
+        let windows: BTreeMap<nexus::Text, Value> = goal_windows(doc).into_iter().map(|(g, (earliest, deadline))| (g.into(), window_value(earliest, deadline))).collect();
         if !windows.is_empty() {
-            m.insert("goals".into(), Value::Map(windows));
+            m.insert("goals".into(), Value::Map(windows.into()));
         }
         // Who becomes an actor during a run, and whether the actors see the world's setup (who is where, what is offered).
         if !list(doc, "promotions").is_empty() {
@@ -707,12 +707,12 @@ fn goal_windows(doc: &Value) -> BTreeMap<String, (Option<i64>, Option<i64>)> {
 fn window_value(earliest: Option<i64>, deadline: Option<i64>) -> Value {
     let mut m = BTreeMap::new();
     if let Some(e) = earliest {
-        m.insert("earliest_tick".to_string(), Value::from(e));
+        m.insert("earliest_tick".into(), Value::from(e));
     }
     if let Some(d) = deadline {
-        m.insert("deadline_tick".to_string(), Value::from(d));
+        m.insert("deadline_tick".into(), Value::from(d));
     }
-    Value::Map(m)
+    Value::Map(m.into())
 }
 
 /// What a host does with the actor bindings for ANIMUS, done by SCRIBE's own runs (a host too): each listed actor is
@@ -721,7 +721,7 @@ fn window_value(earliest: Option<i64>, deadline: Option<i64>) -> Value {
 pub fn apply_bindings(kernel: &mut animus::AnimusKernel, bindings: &Value) -> Result<(), String> {
     for (actor, entry) in bindings.get("actors").and_then(Value::as_map).into_iter().flatten() {
         let policies: BTreeSet<String> = strings_of(entry.get("policies"));
-        if kernel.agents.contains_key(actor) && !policies.is_empty() {
+        if kernel.agents.contains_key(actor.as_str()) && !policies.is_empty() {
             kernel.set_agent_observer_policies(actor, policies).map_err(|e| e.message)?;
         }
     }
@@ -754,7 +754,7 @@ pub fn identity_map(doc: &Value) -> Value {
             .iter()
             .filter_map(|a| {
                 let entity = text(a, "entity");
-                (!entity.is_empty()).then(|| (text(a, "id").to_string(), entity.into()))
+                (!entity.is_empty()).then(|| (text(a, "id").into(), entity.into()))
             })
             .collect(),
     )
@@ -839,9 +839,9 @@ pub fn run(package: &AgentPackage, doc: &Value, scenario: &Value, world_package:
     for tick in 1..=until {
         let mut events: BTreeMap<String, Vec<Value>> = BTreeMap::new();
         let mut world_commands = Vec::new();
-        let before_beliefs: BTreeMap<String, BTreeMap<String, Value>> = actor_ids.iter().map(|a| (a.clone(), kernel.beliefs[a].to_symbolic_state())).collect();
+        let before_beliefs: BTreeMap<String, BTreeMap<nexus::Text, Value>> = actor_ids.iter().map(|a| (a.clone(), kernel.beliefs[a].to_symbolic_state())).collect();
         let before_goal: BTreeMap<String, Option<String>> = actor_ids.iter().map(|a| (a.clone(), kernel.agents[a].current_goal.clone())).collect();
-        let before_plan: BTreeMap<String, Value> = actor_ids.iter().map(|a| (a.clone(), plan_value(&kernel, a))).collect();
+        let before_plan: BTreeMap<nexus::Text, Value> = actor_ids.iter().map(|a| (a.into(), plan_value(&kernel, a))).collect();
 
         // 1. The stand-in host finishes the actions that are due.
         let (due, rest): (Vec<Pending>, Vec<Pending>) = pending.into_iter().partition(|p| p.due <= tick);
@@ -861,7 +861,7 @@ pub fn run(package: &AgentPackage, doc: &Value, scenario: &Value, world_package:
                         effective_tick: Some(w.tick() + 1),
                         expected_revisions: Default::default(),
                         execution_epoch: None,
-                        parameters: substitute(&cmd.get("params").cloned().unwrap_or(Value::Map(BTreeMap::new())), &entity_of(&p.actor)),
+                        parameters: substitute(&cmd.get("params").cloned().unwrap_or(Value::Map(BTreeMap::new().into())), &entity_of(&p.actor)),
                     };
                     w.submit_command(&intent).map_err(|e| format!("{op_id}: {}", e.message))?;
                     Some(op_id)
@@ -902,7 +902,7 @@ pub fn run(package: &AgentPackage, doc: &Value, scenario: &Value, world_package:
             let satisfies = action_doc(&p.action).and_then(|a| a.get("satisfies")).filter(|s| !text(s, "need").is_empty());
             let effects = match (status, satisfies) {
                 (IntentStatus::Committed, Some(s)) => Value::map([("satisfy_need", text(s, "need").into()), ("amount", int(s, "amount", 500))]),
-                _ => Value::Map(BTreeMap::new()),
+                _ => Value::Map(BTreeMap::new().into()),
             };
             kernel
                 .apply_outcome(ActionOutcome { intent_id: p.intent_id.clone(), outcome_id: format!("out:{}", p.intent_id), status, completion_tick: tick, effects, event_refs: vec![], reason_code: if status == IntentStatus::Committed { "OK".into() } else { "FAILED".into() } })
@@ -966,11 +966,11 @@ pub fn run(package: &AgentPackage, doc: &Value, scenario: &Value, world_package:
                 evs.insert(0, Value::map([("kind", "goal".into()), ("goal", agent.current_goal.as_deref().map_or(Value::Null, Value::from)), ("was", before_goal[id].as_deref().map_or(Value::Null, Value::from))]));
             }
             let plan = plan_value(&kernel, id);
-            let planned = plan != before_plan[id] && plan.get("steps") != before_plan[id].get("steps") || (before_plan[id].get("valid") == Some(&Value::Bool(false)) && plan.get("valid") == Some(&Value::Bool(true)));
+            let planned = plan != before_plan[id.as_str()] && plan.get("steps") != before_plan[id.as_str()].get("steps") || (before_plan[id.as_str()].get("valid") == Some(&Value::Bool(false)) && plan.get("valid") == Some(&Value::Bool(true)));
             if planned && plan != Value::Null {
                 // A plan is made before its first action starts, and after anything that finished this tick.
                 let at = evs.iter().position(|e| text(e, "kind") == "started").unwrap_or(evs.len());
-                evs.insert(at, Value::map([("kind", "plan".into()), ("steps", plan.get("steps").cloned().unwrap_or(Value::Null)), ("cost", plan.get("cost").cloned().unwrap_or(Value::Null)), ("replaces", before_plan[id].get("steps").cloned().unwrap_or(Value::Null))]));
+                evs.insert(at, Value::map([("kind", "plan".into()), ("steps", plan.get("steps").cloned().unwrap_or(Value::Null)), ("cost", plan.get("cost").cloned().unwrap_or(Value::Null)), ("replaces", before_plan[id.as_str()].get("steps").cloned().unwrap_or(Value::Null))]));
             }
             let goal = agent.current_goal.as_ref().and_then(|g| kernel.goals.iter().find(|x| &x.id == g));
             let waiting = pending.iter().any(|p| &p.actor == id);
@@ -981,15 +981,15 @@ pub fn run(package: &AgentPackage, doc: &Value, scenario: &Value, world_package:
                 _ => Value::Null,
             };
             let after = kernel.beliefs[id].to_symbolic_state();
-            let keys: BTreeSet<&String> = before_beliefs[id].keys().chain(after.keys()).collect();
+            let keys: BTreeSet<&nexus::Text> = before_beliefs[id].keys().chain(after.keys()).collect();
             let learned: Vec<Value> = keys
                 .into_iter()
                 .filter(|k| before_beliefs[id].get(*k) != after.get(*k))
-                .map(|k| Value::map([("fact", k.as_str().into()), ("before", before_beliefs[id].get(k).cloned().unwrap_or(Value::Null)), ("after", after.get(k).cloned().unwrap_or(Value::Null))]))
+                .map(|k| Value::map([("fact", k.as_str().into()), ("before", before_beliefs[id].get(k.as_str()).cloned().unwrap_or(Value::Null)), ("after", after.get(k.as_str()).cloned().unwrap_or(Value::Null))]))
                 .collect();
             actors.push(Value::map([
                 ("id", id.as_str().into()),
-                ("needs", Value::Map(agent.needs.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect())),
+                ("needs", Value::Map(agent.needs.iter().map(|(k, v)| (k.into(), Value::Int(*v))).collect())),
                 ("goal", agent.current_goal.as_deref().map_or(Value::Null, Value::from)),
                 (
                     "goals",

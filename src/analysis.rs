@@ -32,7 +32,7 @@ pub struct ScenarioSpec {
     pub id: String,
     pub seed: u64,
     pub graph_id: String,
-    pub context: BTreeMap<String, Value>,
+    pub context: BTreeMap<nexus::Text, Value>,
     pub initial_entities: Vec<(String, String, bool)>,
     pub initial_facts: Vec<(String, Value)>,
     pub initial_beliefs: Vec<(String, String, bool)>,

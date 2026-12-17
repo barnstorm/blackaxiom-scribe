@@ -43,7 +43,7 @@ fn normalize_type(raw: &str) -> &str {
 fn without(v: &Value, skip: &[&str]) -> Value {
     match v {
         Value::Map(m) => Value::Map(m.iter().filter(|(k, _)| !skip.contains(&k.as_str())).map(|(k, x)| (k.clone(), x.clone())).collect()),
-        _ => Value::Map(BTreeMap::new()),
+        _ => Value::Map(BTreeMap::new().into()),
     }
 }
 
@@ -57,15 +57,15 @@ fn normalize_field_list(items: &[Value]) -> Value {
                 for (k, v) in m {
                     if k == "kind" || k == "type" {
                         if let Some(s) = v.as_str() {
-                            out.insert("type".to_string(), normalize_type(s).into());
+                            out.insert("type".into(), normalize_type(s).into());
                         } else {
-                            out.insert("type".to_string(), v.clone());
+                            out.insert("type".into(), v.clone());
                         }
                     } else {
-                        out.insert(k.clone(), v.clone());
+                        out.insert(k.into(), v.clone());
                     }
                 }
-                Some(Value::Map(out))
+                Some(Value::Map(out.into()))
             })
             .collect(),
     )
@@ -172,18 +172,18 @@ pub(crate) fn project_vocabulary_detailed(doc: &Value) -> (Vocabulary, Vec<Diagn
         let (label, ty, unit) = attr_meta.remove(&key).unwrap_or_default();
         let mut m = BTreeMap::new();
         if owners.len() == 1 {
-            m.insert("of".to_string(), owners.into_iter().next().unwrap().into());
+            m.insert("of".into(), owners.into_iter().next().unwrap().into());
         } else if owners.len() > 1 {
-            m.insert("of".to_string(), Value::List(owners.into_iter().map(Value::from).collect()));
+            m.insert("of".into(), Value::List(owners.into_iter().map(Value::from).collect()));
         }
         if let Some(t) = ty {
-            m.insert("type".to_string(), t.into());
+            m.insert("type".into(), t.into());
         }
         if let Some(u) = unit {
-            m.insert("unit".to_string(), u.into());
+            m.insert("unit".into(), u.into());
         }
         defined_attrs.insert(key.clone());
-        add(SymbolKind::Attribute, &key, &label, Value::Map(m), format!("attributes/{key}"));
+        add(SymbolKind::Attribute, &key, &label, Value::Map(m.into()), format!("attributes/{key}"));
     }
 
     // 2. standalone attributes (optional)
@@ -195,7 +195,7 @@ pub(crate) fn project_vocabulary_detailed(doc: &Value) -> (Vocabulary, Vec<Diagn
         let mut def = without(a, &["id", "key", "label", "note"]);
         if let Value::Map(m) = &mut def {
             if let Some(ty) = m.get("type").and_then(Value::as_str).map(|s| normalize_type(s).to_string()) {
-                m.insert("type".to_string(), ty.into());
+                m.insert("type".into(), ty.into());
             }
         }
         add(SymbolKind::Attribute, id, text(a, "label"), def, format!("attributes/{id}"));
@@ -208,7 +208,7 @@ pub(crate) fn project_vocabulary_detailed(doc: &Value) -> (Vocabulary, Vec<Diagn
             _ => text(u, "id"),
         };
         let label = if u.as_map().is_some() { text(u, "label") } else { "" };
-        let def = if u.as_map().is_some() { without(u, &["id", "label", "note"]) } else { Value::Map(BTreeMap::new()) };
+        let def = if u.as_map().is_some() { without(u, &["id", "label", "note"]) } else { Value::Map(BTreeMap::new().into()) };
         add(SymbolKind::Unit, id, label, def, format!("units/{id}"));
     }
 
@@ -245,10 +245,10 @@ pub(crate) fn project_vocabulary_detailed(doc: &Value) -> (Vocabulary, Vec<Diagn
             _ => text(p, "id"),
         };
         let label = if p.as_map().is_some() { text(p, "label") } else { "" };
-        let mut def = if p.as_map().is_some() { without(p, &["id", "label", "note"]) } else { Value::Map(BTreeMap::new()) };
+        let mut def = if p.as_map().is_some() { without(p, &["id", "label", "note"]) } else { Value::Map(BTreeMap::new().into()) };
         if let Value::Map(m) = &mut def {
             if let Some(ty) = m.get("type").and_then(Value::as_str).map(|s| normalize_type(s).to_string()) {
-                m.insert("type".to_string(), ty.into());
+                m.insert("type".into(), ty.into());
             }
             for k in ["subject", "unit"] {
                 if m.get(k).and_then(Value::as_str).map_or(false, str::is_empty) {
@@ -268,7 +268,7 @@ pub(crate) fn project_vocabulary_detailed(doc: &Value) -> (Vocabulary, Vec<Diagn
         }
         let mut m = BTreeMap::new();
         if let Some(cmd) = wa.get("command").and_then(Value::as_str) {
-            m.insert("command".to_string(), cmd.into());
+            m.insert("command".into(), cmd.into());
         }
         let inputs = list(wa, "inputs");
         if !inputs.is_empty() {
@@ -284,9 +284,9 @@ pub(crate) fn project_vocabulary_detailed(doc: &Value) -> (Vocabulary, Vec<Diagn
                     _ => None,
                 })
                 .collect();
-            m.insert("parameters".to_string(), Value::List(params));
+            m.insert("parameters".into(), Value::List(params));
         }
-        add(SymbolKind::Action, id, text(wa, "label"), Value::Map(m), format!("world_actions/{id}"));
+        add(SymbolKind::Action, id, text(wa, "label"), Value::Map(m.into()), format!("world_actions/{id}"));
     }
     for a in list(doc, "actions") {
         let id = text(a, "id");
@@ -296,15 +296,15 @@ pub(crate) fn project_vocabulary_detailed(doc: &Value) -> (Vocabulary, Vec<Diagn
         let mut m = BTreeMap::new();
         if let Some(performs) = performs_definition(a.get("performs")) {
             if let Some(legend) = placeholder_legend(performs.get("params").unwrap_or(&Value::Null)) {
-                m.insert("placeholders".to_string(), legend);
+                m.insert("placeholders".into(), legend);
             }
-            m.insert("performs".to_string(), performs);
+            m.insert("performs".into(), performs);
         }
         let caps = list(a, "capabilities");
         if !caps.is_empty() {
-            m.insert("capabilities".to_string(), Value::List(caps.to_vec()));
+            m.insert("capabilities".into(), Value::List(caps.to_vec()));
         }
-        add(SymbolKind::Action, id, text(a, "label"), Value::Map(m), format!("actions/{id}"));
+        add(SymbolKind::Action, id, text(a, "label"), Value::Map(m.into()), format!("actions/{id}"));
     }
     for ha in list(doc, "host_actions") {
         let id = match ha {
@@ -315,10 +315,10 @@ pub(crate) fn project_vocabulary_detailed(doc: &Value) -> (Vocabulary, Vec<Diagn
             continue;
         }
         let label = if ha.as_map().is_some() { text(ha, "label") } else { "" };
-        let mut def = if ha.as_map().is_some() { without(ha, &["id", "label", "note"]) } else { Value::Map(BTreeMap::new()) };
+        let mut def = if ha.as_map().is_some() { without(ha, &["id", "label", "note"]) } else { Value::Map(BTreeMap::new().into()) };
         if let Value::Map(m) = &mut def {
             if let Some(Value::List(params)) = m.get("parameters").cloned() {
-                m.insert("parameters".to_string(), normalize_field_list(&params));
+                m.insert("parameters".into(), normalize_field_list(&params));
             }
         }
         add(SymbolKind::Action, id, label, def, format!("host_actions/{id}"));
@@ -330,7 +330,7 @@ pub(crate) fn project_vocabulary_detailed(doc: &Value) -> (Vocabulary, Vec<Diagn
         let mut def = without(rt, &["id", "label", "note"]);
         if let Value::Map(m) = &mut def {
             if let Some(Value::List(fields)) = m.get("fields").cloned() {
-                m.insert("fields".to_string(), normalize_field_list(&fields));
+                m.insert("fields".into(), normalize_field_list(&fields));
             }
         }
         add(SymbolKind::ResultType, id, text(rt, "label"), def, format!("result_types/{id}"));
@@ -342,7 +342,7 @@ pub(crate) fn project_vocabulary_detailed(doc: &Value) -> (Vocabulary, Vec<Diagn
         let mut def = without(ev, &["id", "label", "note"]);
         if let Value::Map(m) = &mut def {
             if let Some(Value::List(fields)) = m.get("fields").cloned() {
-                m.insert("fields".to_string(), normalize_field_list(&fields));
+                m.insert("fields".into(), normalize_field_list(&fields));
             }
         }
         add(SymbolKind::Event, id, text(ev, "label"), def, format!("event_types/{id}"));
@@ -355,7 +355,7 @@ pub(crate) fn project_vocabulary_detailed(doc: &Value) -> (Vocabulary, Vec<Diagn
             _ => text(c, "id"),
         };
         let label = if c.as_map().is_some() { text(c, "label") } else { "" };
-        let def = if c.as_map().is_some() { without(c, &["id", "label", "note"]) } else { Value::Map(BTreeMap::new()) };
+        let def = if c.as_map().is_some() { without(c, &["id", "label", "note"]) } else { Value::Map(BTreeMap::new().into()) };
         add(SymbolKind::Capability, id, label, def, format!("capabilities/{id}"));
     }
 
@@ -366,7 +366,7 @@ pub(crate) fn project_vocabulary_detailed(doc: &Value) -> (Vocabulary, Vec<Diagn
             _ => text(s, "id"),
         };
         let label = if s.as_map().is_some() { text(s, "label") } else { "" };
-        let def = if s.as_map().is_some() { without(s, &["id", "label", "note"]) } else { Value::Map(BTreeMap::new()) };
+        let def = if s.as_map().is_some() { without(s, &["id", "label", "note"]) } else { Value::Map(BTreeMap::new().into()) };
         add(SymbolKind::AuthorityScope, id, label, def, format!("authority_scopes/{id}"));
     }
 
@@ -384,7 +384,7 @@ pub(crate) fn project_vocabulary_detailed(doc: &Value) -> (Vocabulary, Vec<Diagn
             _ => text(op, "id"),
         };
         let label = if op.as_map().is_some() { text(op, "label") } else { "" };
-        let def = if op.as_map().is_some() { without(op, &["id", "label", "note"]) } else { Value::Map(BTreeMap::new()) };
+        let def = if op.as_map().is_some() { without(op, &["id", "label", "note"]) } else { Value::Map(BTreeMap::new().into()) };
         add(SymbolKind::ObserverPolicy, id, label, def, format!("observer_policies/{id}"));
     }
 
@@ -447,9 +447,9 @@ pub(crate) fn performs_definition(performs: Option<&Value>) -> Option<Value> {
     let p = performs.filter(|p| p.get("command").and_then(Value::as_str).is_some_and(|c| !c.is_empty()))?;
     let params = match p.get("params") {
         Some(Value::Map(m)) => Value::Map(m.clone()),
-        _ => Value::Map(BTreeMap::new()),
+        _ => Value::Map(BTreeMap::new().into()),
     };
-    Some(Value::Map(BTreeMap::from([("command".to_string(), text(p, "command").into()), ("params".to_string(), params)])))
+    Some(Value::Map(BTreeMap::from([("command".into(), text(p, "command").into()), ("params".into(), params)]).into()))
 }
 
 /// The legend of every placeholder a `performs.params` mapping uses, as text for the definition: `{name}` is the
@@ -462,7 +462,7 @@ pub(crate) fn placeholder_legend(params: &Value) -> Option<Value> {
     if tokens.is_empty() {
         return None;
     }
-    Some(Value::Map(tokens.iter().map(|t| (t.clone(), placeholder_meaning(t).into())).collect()))
+    Some(Value::Map(tokens.iter().map(|t| (t.into(), placeholder_meaning(t).into())).collect()))
 }
 
 fn collect_placeholders(v: &Value, out: &mut BTreeSet<String>) {
@@ -471,7 +471,7 @@ fn collect_placeholders(v: &Value, out: &mut BTreeSet<String>) {
             // A whole value `$actor` or `$account` (or a `$word` this file does not know: it stays a literal).
             if let Some(word) = s.strip_prefix('$') {
                 if !word.is_empty() && !word.contains(['{', '}', ' ']) {
-                    out.insert(s.clone());
+                    out.insert(s.to_string());
                 }
             }
             // `{name}` anywhere in the text.
@@ -510,7 +510,7 @@ pub fn symbol_file(doc: &Value) -> Value {
     let (vocab, _) = project_vocabulary(doc);
     let mut file = vocab.to_file(&owner, &version);
     if let Value::Map(m) = &mut file {
-        m.insert("bindings".to_string(), crate::actors::identity_map(doc));
+        m.insert("bindings".into(), crate::actors::identity_map(doc));
     }
     file
 }

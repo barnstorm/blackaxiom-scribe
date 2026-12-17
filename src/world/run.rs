@@ -36,7 +36,7 @@ fn snapshot(w: &World) -> Snapshot {
     let mut attrs = BTreeMap::new();
     for e in st.entities.values() {
         for (k, v) in &e.attrs {
-            attrs.insert((e.id.clone(), k.clone()), v.clone());
+            attrs.insert((e.id.clone(), k.to_string()), v.clone());
         }
     }
     Snapshot {
@@ -148,14 +148,14 @@ fn conservation(w: &World) -> (Vec<Value>, bool) {
 
 fn final_state(w: &World) -> Value {
     let st = w.state();
-    let ints = |m: &BTreeMap<String, i64>| Value::Map(m.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect());
+    let ints = |m: &BTreeMap<String, i64>| Value::Map(m.iter().map(|(k, v)| (k.into(), Value::Int(*v))).collect());
     Value::map([
         (
             "entities",
             Value::List(
                 st.entities
                     .values()
-                    .map(|e| Value::map([("id", e.id.as_str().into()), ("type", e.etype.as_str().into()), ("active", e.active.into()), ("attrs", Value::Map(e.attrs.clone()))]))
+                    .map(|e| Value::map([("id", e.id.as_str().into()), ("type", e.etype.as_str().into()), ("active", e.active.into()), ("attrs", Value::Map(e.attrs.clone().into()))]))
                     .collect(),
             ),
         ),
@@ -213,7 +213,7 @@ pub fn run(package: &WorldPackage, doc: &Value, scenario: &Value) -> Result<Valu
                     effective_tick: Some(tick),
                     expected_revisions: Default::default(),
                     execution_epoch: None,
-                    parameters: st.get("params").cloned().unwrap_or(Value::Map(BTreeMap::new())),
+                    parameters: st.get("params").cloned().unwrap_or(Value::Map(BTreeMap::new().into())),
                 };
                 let submitted = w.submit_command(&i).map_err(|e| format!("{op_id}: {}", e.message))?;
                 // A command refused at submission never runs; one accepted is resolved when the tick executes.
@@ -223,9 +223,9 @@ pub fn run(package: &WorldPackage, doc: &Value, scenario: &Value) -> Result<Valu
         }
         let mut host_events: BTreeMap<String, String> = BTreeMap::new();
         for st in host_triggers {
-            let payload = st.get("payload").cloned().unwrap_or(Value::Map(BTreeMap::new()));
+            let payload = st.get("payload").cloned().unwrap_or(Value::Map(BTreeMap::new().into()));
             for e in w.trigger_host_rules(text(st, "name"), payload).map_err(|e| e.message)? {
-                host_events.insert(e.event_id, text(st, "id").to_string());
+                host_events.insert(e.event_id.clone(), text(st, "id").to_string());
             }
         }
 
