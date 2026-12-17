@@ -55,7 +55,7 @@ fn unknown_cases() -> Vec<(Value, &'static str, String, String)> {
     add(r#"{"graphs": [{"id": "t:h", "bogus_graph_field": "x", "nodes": []}]}"#, "UNKNOWN_FIELD", "graphs/t:h/bogus_graph_field".to_string());
     add(r#"{"graphs": [{"id": "t:k", "nodes": [{"id": "t:kn", "timout": 3, "outcomes": [{"id": "done"}]}]}]}"#, "UNKNOWN_FIELD", "graphs/t:k/nodes/t:kn/timout".to_string());
     add(r#"{"graphs": [{"id": "t:m", "roles": [{"id": "t:mr", "bogus_role_field": "occurrence"}], "nodes": []}]}"#, "UNKNOWN_FIELD", "graphs/t:m/roles/t:mr/bogus_role_field".to_string());
-    add(r#"{"graphs": [{"id": "t:p", "nodes": [{"id": "t:pn", "outcomes": [{"id": "done"}]}], "edges": [{"id": "t:pe", "source": "t:pn", "target": "t:pn", "kind": "requires", "instance_scope": "arc"}]}]}"#, "UNKNOWN_FIELD", "graphs/t:p/edges/t:pe/instance_scope".to_string());
+    add(r#"{"graphs": [{"id": "t:p", "nodes": [{"id": "t:pn", "outcomes": [{"id": "done"}]}], "edges": [{"id": "t:pe", "source": "t:pn", "target": "t:pn", "kind": "requires", "crossing": "arc"}]}]}"#, "UNKNOWN_FIELD", "graphs/t:p/edges/t:pe/crossing".to_string());
     add(r#"{"graphs": [{"id": "t:q", "nodes": [{"id": "t:qn", "outcomes": [{"id": "done", "efects": []}]}]}]}"#, "UNKNOWN_FIELD", "graphs/t:q/nodes/t:qn/outcomes/done/efects".to_string());
     add(r#"{"graphs": [{"id": "t:s", "nodes": [{"id": "t:sn", "eligibility": {"op": "event_occurred", "event_type": "t:event", "withi": 2}, "outcomes": [{"id": "done"}]}]}]}"#, "UNKNOWN_FIELD", "graphs/t:s/nodes/t:sn/eligibility/withi".to_string());
     add(r#"{"entity_types": [{"id": "t:thing", "attributes": [{"key": "size", "type": "int", "unite": "each"}]}]}"#, "UNKNOWN_FIELD", "entity_types/t:thing/attributes/size/unite".to_string());
