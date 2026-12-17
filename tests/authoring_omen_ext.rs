@@ -828,7 +828,7 @@ fn edges_obligations_constraints_outcome_groups_and_capabilities_are_made_in_the
     steps.extend([pick("graph", "story:feud"), click("g.addConstraint"), set("con.0.id", "story:no_rage"), set("con.0.target", "story:duel"), set("con.0.code", "story:CALM")]);
     steps.extend(cond("con.0.when", "not", &[]));
     steps.extend(cond("con.0.when.arg", "gate_active", &[("gate_id", "story:rage")]));
-    steps.extend([click("g.addConstraint"), set("con.1.id", "story:tired"), set("con.1.target", "story:duel"), set("con.1.hard", ""), set("con.1.penalty", "15")]);
+    steps.extend([click("g.addConstraint"), set("con.1.id", "story:tired"), set("con.1.target", "story:duel"), set("con.1.severity", "soft"), set("con.1.penalty", "15")]);
     steps.extend(cond("con.1.when", "lit", &[("value", "true")]));
     steps.extend([click("g.addGroup"), set("og.0.id", "story:ending"), set("og.0.min", "1"), set("og.0.max", "1"), click("og.0.addMember"), set("og.0.m.0.node", "story:apology"), set("og.0.m.0.outcome", "accepted")]);
     steps.extend([click("g.done.add")]);
@@ -851,8 +851,8 @@ fn edges_obligations_constraints_outcome_groups_and_capabilities_are_made_in_the
     assert_eq!(honour.get("deadline_disposition"), Some(&v(r#"{"disposition": "lapsed", "status": "broken"}"#)));
     assert_eq!(
         g.get("constraints"),
-        Some(&v(r#"[{"id": "story:no_rage", "target_node": "story:duel", "condition": {"op": "not", "arg": {"op": "gate_active", "gate_id": "story:rage"}}, "hard": true, "soft_penalty": 0, "reason_code": "story:CALM"},
-             {"id": "story:tired", "target_node": "story:duel", "condition": {"op": "lit", "value": "true"}, "hard": false, "soft_penalty": 15, "reason_code": "CONSTRAINT_BLOCKED"}]"#))
+        Some(&v(r#"[{"id": "story:no_rage", "target_node": "story:duel", "condition": {"op": "not", "arg": {"op": "gate_active", "gate_id": "story:rage"}}, "severity": "hard", "soft_penalty": 0, "reason_code": "story:CALM"},
+             {"id": "story:tired", "target_node": "story:duel", "condition": {"op": "lit", "value": "true"}, "severity": "soft", "soft_penalty": 15, "reason_code": "CONSTRAINT_BLOCKED"}]"#))
     );
     assert_eq!(g.get("outcome_groups"), Some(&v(r#"[{"id": "story:ending", "min_count": 1, "max_count": 1, "members": [{"node": "story:apology", "outcome": "accepted"}]}]"#)));
     assert_eq!(saved.get("narrative_capabilities"), Some(&v(r#"["history.read", "state.query"]"#)));
@@ -1639,7 +1639,7 @@ fn omen_forms() -> BTreeMap<&'static str, std::collections::BTreeSet<String>> {
         text[a..b].to_string()
     };
     let graph = between(&src, "pub fn parse_graph_def", "\nfn parse_timeout");
-    let blocks: [(&str, String, &[&str]); 16] = [
+    let blocks: [(&str, String, &[&str]); 20] = [
         ("graph", graph.clone(), &["v"]),
         ("trigger", between(&graph, "v.get(\"activation_triggers\")", "v.get(\"roles\")"), &["t"]),
         ("role", between(&src, "fn parse_role", "\npub fn parse_cond"), &["r", "*"]),
@@ -1650,10 +1650,14 @@ fn omen_forms() -> BTreeMap<&'static str, std::collections::BTreeSet<String>> {
         ("node failure policy", between(&src, "fn parse_failure_policy", "\n}\n"), &["v"]),
         ("node invalidation", between(&src, "fn parse_invalidation", "\n}\n"), &["v"]),
         ("edge", between(&graph, "v.get(\"edges\")", "v.get(\"constraints\")"), &["e"]),
+        ("connection correlation", between(&src, "fn parse_correlation", "\n}\n"), &["m"]),
+        ("fallback", between(&src, "fn parse_milestone_fallback", "\n}\n"), &["f"]),
+        ("beat's other way", between(&src, "fn parse_scripted_alternate", "\n}\n"), &["m"]),
         ("constraint", between(&graph, "v.get(\"constraints\")", "v.get(\"obligations\")"), &["c"]),
         ("obligation", between(&graph, "v.get(\"obligations\")", "v.get(\"outcome_groups\")"), &["o"]),
         ("obligation escalation", between(&graph, "v.get(\"obligations\")", "v.get(\"outcome_groups\")"), &["step"]),
         ("obligation deadline disposition", between(&graph, "v.get(\"obligations\")", "v.get(\"outcome_groups\")"), &["d"]),
+        ("obligation resolution condition", between(&graph, "v.get(\"obligations\")", "v.get(\"outcome_groups\")"), &["rc"]),
         ("outcome group", between(&graph, "v.get(\"outcome_groups\")", "Ok(g)"), &["og"]),
         ("outcome group member", between(&graph, "v.get(\"outcome_groups\")", "Ok(g)"), &["m"]),
     ];
@@ -1663,6 +1667,15 @@ fn omen_forms() -> BTreeMap<&'static str, std::collections::BTreeSet<String>> {
         assert!(!keys.is_empty(), "no key of OMEN's loader found for the {form}");
         forms.insert(*form, keys);
     }
+    // A second name the loader still takes for a key the form writes: the form writes the first and shows either.
+    for (form, second, first) in [("constraint", "expiry", "expires_at_tick"), ("constraint", "hard", "severity"), ("outcome group", "evaluation_boundary", "deadline_ticks")] {
+        let keys = forms.get_mut(form).unwrap();
+        assert!(keys.contains(first) && keys.remove(second), "OMEN's loader no longer reads {second} for {first} in the {form}");
+    }
+    // A key the loader reads and nothing in the runtime acts on has no control (SC-R01): when OMEN acts on it, this fails.
+    let runtime = std::fs::read_to_string(format!("{}/../blackaxiom-omen/src/domain.rs", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    assert!(!runtime.contains("ScriptedAlternate::SetGate"), "OMEN acts on a gate as a scripted beat's other way: the beat form owes it a control");
+    assert!(forms.get_mut("beat's other way").unwrap().remove("set_gate"));
     // Nothing the parsers read is left out of a form: every (variable, key) read is one of the forms above.
     let attributed: std::collections::BTreeSet<(String, String)> =
         blocks.iter().flat_map(|(_, block, vars)| reads(block).into_iter().filter(|(x, _)| vars.contains(&x.as_str())).collect::<Vec<_>>()).collect();
@@ -1700,12 +1713,15 @@ fn pack_forms(graph: &Value) -> BTreeMap<&'static str, std::collections::BTreeSe
         n.get("repeat").map(|x| add("node repeat", x));
         n.get("failure_policy").map(|x| add("node failure policy", x));
         n.get("invalidation").map(|x| add("node invalidation", x));
+        n.get("alternate_disposition").map(|x| add("beat's other way", x));
         for o in items(&n, "outcomes") {
             add("node outcome", &o);
         }
     }
+    graph.get("constraint_fallback").map(|x| add("fallback", x));
     for e in items(graph, "edges") {
         add("edge", &e);
+        e.get("binding_correlation").map(|x| add("connection correlation", x));
     }
     for c in items(graph, "constraints") {
         add("constraint", &c);
@@ -1713,12 +1729,16 @@ fn pack_forms(graph: &Value) -> BTreeMap<&'static str, std::collections::BTreeSe
     for o in items(graph, "obligations") {
         add("obligation", &o);
         o.get("deadline_disposition").map(|x| add("obligation deadline disposition", x));
+        for c in items(&o, "resolution_conditions") {
+            add("obligation resolution condition", &c);
+        }
         for s in items(&o, "escalation") {
             add("obligation escalation", &s);
         }
     }
     for og in items(graph, "outcome_groups") {
         add("outcome group", &og);
+        og.get("fallback").map(|x| add("fallback", x));
         for m in items(&og, "members") {
             add("outcome group member", &m);
         }
@@ -1742,6 +1762,7 @@ fn the_narrative_forms_write_every_key_omens_loader_reads() {
     );
     let mut s = new_graph("story:all");
     s.extend([set("g.version", "2"), set("g.arcs", "main, side"), set("g.policy", "hybrid"), set("g.partial", "1"), set("g.late", "set_gate"), set("g.late.gate", "story:late_gate"), click("g.done.add")]);
+    s.extend([set("g.arcpol.side", "hybrid"), set("g.susp", "hold"), set("g.fallback", "set_gate"), set("g.fallback.gate", "story:torn")]);
     s.extend([click("g.addTrigger"), set("trg.0.event", "story:begin"), click("trg.0.when.add"), set("trg.0.ctx", "who=$subject"), set("trg.0.max", "2"), set("trg.0.cool", "1"), set("trg.0.dedup", "who"), set("trg.0.pri", "3")]);
     s.extend([click("g.addRole"), set("role.0.id", "story:who"), set("role.0.mode", "context"), set("role.0.ctx", "who"), set("role.0.scope", "arc")]);
     s.extend([click("g.addRole"), set("role.1.id", "story:fixed"), set("role.1.type", "story:person"), set("role.1.mode", "fixed"), set("role.1.entity", "person:x")]);
@@ -1789,7 +1810,7 @@ fn the_narrative_forms_write_every_key_omens_loader_reads() {
     // Beats b and c: a request each, retried and resolved on failure.
     s.extend(new_beat("story:b", "world_action"));
     s.extend(effect("b.start", 0, "request_world_action", &[("action", "core:emit")]));
-    s.extend([set("b.fail", "retry"), set("b.fail.attempts", "2"), click("o.0.when.add")]);
+    s.extend([set("b.fail", "retry"), set("b.fail.attempts", "2"), set("b.role.story:who", "1"), set("b.susp", "cancel"), set("b.policy", "scripted"), set("b.alt", "done"), click("o.0.when.add")]);
     s.extend(cond("o.0.when", "request_result_is", &[("value", "completed")]));
     s.extend(new_beat("story:c", "host_task"));
     s.extend(effect("b.start", 0, "request_host_task", &[("task", "story:hearing")]));
@@ -1803,6 +1824,9 @@ fn the_narrative_forms_write_every_key_omens_loader_reads() {
     // Connections: one that resolves the obligation, one that escalates.
     s.extend([pick("beat", "story:a"), click("b.addEdge"), set("e.target", "story:b"), set("e.kind", "resolves"), set("e.token", "story:debt"), set("e.status", "waived")]);
     s.extend([pick("beat", "story:b"), click("b.addEdge"), set("e.target", "story:c"), set("e.kind", "escalates"), set("e.urg", "5")]);
+    // One that says which time it means: by the holders of a role, and one by number.
+    s.extend([pick("beat", "story:a"), click("b.addEdge"), set("e.target", "story:d"), set("e.kind", "enables"), set("e.scope", "graph"), set("e.which", "occurrence"), set("e.which.nth", "2")]);
+    s.extend([pick("beat", "story:b"), click("b.addEdge"), set("e.target", "story:d"), set("e.kind", "enables"), set("e.which", "same_binding_key"), set("e.which.roles", "story:who")]);
     // The obligation, with every control.
     s.extend([
         pick("graph", "story:all"),
@@ -1821,9 +1845,14 @@ fn the_narrative_forms_write_every_key_omens_loader_reads() {
         set("esc.0.gate", "story:rage"),
         set("ob.dd", "lapsed"),
         set("ob.dd.status", "broken"),
+        set("ob.state.lapsed", "broken"),
+        click("ob.addRc"),
+        set("rc.0.disp", "lapsed"),
+        set("rc.0.status", "broken"),
     ]);
-    s.extend([pick("graph", "story:all"), click("g.addConstraint"), set("con.0.target", "story:c"), set("con.0.penalty", "2"), set("con.0.code", "story:WAIT")]);
-    s.extend([click("g.addGroup"), click("og.0.addMember"), set("og.0.m.0.node", "story:a"), set("og.0.m.0.outcome", "done")]);
+    s.extend([pick("graph", "story:all"), click("g.addConstraint"), set("con.0.target", "story:c"), set("con.0.penalty", "2"), set("con.0.code", "story:WAIT"), set("con.0.severity", "soft"), set("con.0.until", "30")]);
+    s.extend([click("g.addConstraint"), set("con.1.scope", "arc"), set("con.1.arc", "side"), set("con.1.phase", "outcome")]);
+    s.extend([click("g.addGroup"), click("og.0.addMember"), set("og.0.m.0.node", "story:a"), set("og.0.m.0.outcome", "done"), set("og.0.scope", "arc"), set("og.0.due", "20"), set("og.0.fallback", "set_gate"), set("og.0.fallback.gate", "story:late")]);
     drive(&mut studio, s);
 
     let (_, raw) = exported_pack(&mut studio);
@@ -1840,6 +1869,123 @@ fn the_narrative_forms_write_every_key_omens_loader_reads() {
         }
         assert_eq!(page.get(form), Some(&read), "the {form} form against what OMEN's loader reads");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SC-01.T1, T2 for what OMEN 17 asks of each obligation ("permitted dispositions, resolution conditions"; "Map each
+/// authored disposition to a terminal state"). Made in the page, saved, exported and run on OMEN alone: a debt opened by
+/// the first beat is closed by the world reaching tick 3, with no beat happening, and counts as what its way of closing
+/// was said to count as. A beat that the condition names is renamed and the condition follows; a way taken off the list
+/// takes what it counted as with it; and a condition that names no beat of the progression is an error at the condition.
+#[test]
+fn an_obligation_made_in_the_page_closes_by_its_own_condition_and_counts_as_what_was_said() {
+    let (dir, mut studio) = names_studio("self-closing");
+    let mut s = new_graph("story:debts");
+    s.push(click("g.done.add"));
+    s.extend(cond("g.done", "tick_at_least", &[("tick", "50")]));
+    s.extend(new_beat("story:borrow", "narrative"));
+    s.extend([pick("graph", "story:debts"), click("g.addObligation"), set("id", "story:debt"), set("ob.open", "story:borrow"), set("ob.disp", "paid, forgotten")]);
+    s.extend([set("ob.state.paid", "fulfilled"), set("ob.state.forgotten", "waived"), click("ob.addRc"), set("rc.0.disp", "forgotten")]);
+    // "All of" comes with one condition to fill in.
+    s.extend(cond("rc.0.when", "all", &[]));
+    s.extend(cond("rc.0.when.0", "outcome_is", &[("node", "story:borrow"), ("outcome", "done")]));
+    s.push(click("rc.0.when.add"));
+    s.extend(cond("rc.0.when.1", "tick_at_least", &[("tick", "3")]));
+    s.extend([pick("beat", "story:borrow"), set("id", "story:loan")]);
+    drive(&mut studio, s);
+
+    let debt = |dir: &std::path::Path| part(graph_of(&Project::load(dir).unwrap().doc, "story:debts"), "obligations", "story:debt").clone();
+    let made = debt(&dir);
+    assert_eq!(made.get("disposition_states"), Some(&v(r#"{"paid": "fulfilled", "forgotten": "waived"}"#)));
+    let closes = &list(&made, "resolution_conditions")[0];
+    assert_eq!((text(closes, "disposition"), text(closes, "status")), ("forgotten", "waived"), "the way's own status comes with it");
+    assert_eq!(text(&list(closes.get("when").unwrap(), "args")[0], "node"), "story:loan", "the condition follows the beat's new name");
+
+    let (pack, _) = exported_pack(&mut studio);
+    let mut world = ReferenceNarrativeWorld::new("world:debts");
+    let mut dom = domain(pack, &world);
+    let iid = dom.instantiate_graph("story:debts", BTreeMap::new(), "cmd:start").unwrap();
+    let mut closed = Vec::new();
+    for _ in 1..=4 {
+        world.advance_tick(1);
+        dom.process_epoch(&world, 64).unwrap();
+        closed.push(dom.instances[&iid].obligations.values().map(|o| (o.status.as_str().to_string(), o.disposition.clone())).collect::<Vec<_>>());
+    }
+    let (open, forgotten) = (vec![("open".to_string(), None)], vec![("waived".to_string(), Some("forgotten".to_string()))]);
+    assert_eq!(closed, vec![open.clone(), open, forgotten.clone(), forgotten]);
+
+    // A way taken off the list takes what it counted as with it, and the condition that used it is reported.
+    drive(&mut studio, vec![view(NARRATIVE), pick("graph", "story:debts"), pick("oblig", "story:debt"), set("ob.disp", "paid")]);
+    assert_eq!(debt(&dir).get("disposition_states"), Some(&v(r#"{"paid": "fulfilled"}"#)));
+    let (_, state) = studio.handle("GET", "/api/state", "");
+    assert!(diagnostics(&state).iter().any(|(s, _, m)| s == "error" && m.contains("forgotten")), "{:?}", diagnostics(&state));
+
+    // A condition that names a beat the progression does not have is an error at the condition.
+    let mut doc = Project::load(&dir).unwrap().doc;
+    doc = json::parse(&json::encode(&doc).replace("\"disposition\":\"forgotten\"", "\"disposition\":\"paid\"").replace("\"status\":\"waived\"", "\"status\":\"fulfilled\"").replace("\"node\":\"story:loan\"", "\"node\":\"story:nobody\"")).unwrap();
+    studio.handle("POST", "/api/doc", &json::encode(&Value::map([("doc", doc)])));
+    let (_, state) = studio.handle("GET", "/api/state", "");
+    let at = "graphs/story:debts/obligations/story:debt/resolution_conditions/0/when";
+    assert!(diagnostics(&state).iter().any(|(_, p, m)| p.starts_with(at) && m.contains("story:nobody")), "{:?}", diagnostics(&state));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SC-01.T2 for the fields of OMEN 10, 13 and 14 the progression, beat, connection and constraint forms write: said in
+/// the page, saved, exported, and what happens on OMEN alone is what was said. A scripted beat whose conditions never
+/// hold ends with its other outcome; an arc's constraint holds its beat back until the tick it ends at; a connection
+/// that means the second time a beat happens waits for the second; and a constraint on the end of the progression keeps
+/// it running until it is over. What OMEN reads and does nothing with is a warning at the field, and an arc that is
+/// taken off the list takes its policy with it.
+#[test]
+fn scripted_beats_arc_constraints_and_which_time_a_connection_means_run_on_omen_as_they_were_said() {
+    let (dir, mut studio) = names_studio("scopes");
+    let mut s = new_graph("story:trial");
+    s.extend([set("g.arcs", "main, side"), set("g.arcpol.side", "scripted")]);
+    s.extend(new_beat("story:knock", "narrative"));
+    s.extend([set("b.rep", "1"), set("b.rep.max", "3"), set("b.rep.cool", "1")]);
+    s.extend(new_beat("story:answer", "narrative"));
+    s.extend(new_beat("story:plea", "narrative"));
+    s.extend([set("b.arc", "side"), click("o.addOutcome"), set("o.1.id", "refused"), set("b.alt", "refused")]);
+    s.extend(cond("b.when", "gate_active", &[("gate_id", "story:mercy")]));
+    s.extend([pick("beat", "story:knock"), click("b.addEdge"), set("e.target", "story:answer"), set("e.kind", "requires"), set("e.which", "occurrence"), set("e.which.nth", "2")]);
+    s.extend([pick("graph", "story:trial"), click("g.done.add")]);
+    s.extend(cond("g.done", "outcome_is", &[("node", "story:answer"), ("outcome", "done")]));
+    s.extend([click("g.addConstraint"), set("con.0.scope", "arc"), set("con.0.arc", "side"), set("con.0.until", "4")]);
+    s.extend([click("g.addConstraint"), set("con.1.phase", "completion"), set("con.1.until", "6")]);
+    drive(&mut studio, s);
+    let saved = Project::load(&dir).unwrap().doc;
+    let g = graph_of(&saved, "story:trial");
+    assert_eq!(part(g, "nodes", "story:plea").get("alternate_disposition"), Some(&v(r#"{"outcome": "refused"}"#)));
+
+    let (pack, _) = exported_pack(&mut studio);
+    let mut world = ReferenceNarrativeWorld::new("world:trial");
+    let mut dom = domain(pack, &world);
+    let iid = dom.instantiate_graph("story:trial", BTreeMap::new(), "cmd:start").unwrap();
+    let (mut ended, mut done_at) = (BTreeMap::new(), None);
+    for tick in 1..=8i64 {
+        world.advance_tick(1);
+        dom.process_epoch(&world, 64).unwrap();
+        for o in dom.instances[&iid].occurrences.values().filter(|o| o.outcome_id.is_some()) {
+            ended.entry(o.occurrence_id.clone()).or_insert((tick, o.node_id.clone(), o.outcome_id.clone().unwrap()));
+        }
+        if done_at.is_none() && dom.instances[&iid].status.is_terminal() {
+            done_at = Some(tick);
+        }
+    }
+    let of = |node: &str| ended.values().filter(|(_, n, _)| n == node).map(|(t, _, o)| (*t, o.clone())).collect::<Vec<_>>();
+    assert_eq!(of("story:plea"), [(4, "refused".to_string())], "held back until tick 4, then it ends the other way");
+    let (knocks, answer) = (of("story:knock"), of("story:answer"));
+    assert!(knocks.len() >= 2 && answer.len() == 1 && answer[0].0 >= knocks.iter().map(|k| k.0).nth(1).unwrap(), "the answer waits for the second knock: {ended:?}");
+    assert_eq!(done_at, Some(6), "the end waits for the constraint on it: {ended:?}");
+
+    // An arc taken off the list takes its policy with it; and what OMEN does nothing with is said at the field.
+    drive(&mut studio, vec![view(NARRATIVE), pick("beat", "story:plea"), set("b.arc", "main"), pick("graph", "story:trial"), set("con.0.scope", "instance"), set("g.arcs", "main")]);
+    let mut doc = Project::load(&dir).unwrap().doc;
+    assert_eq!(graph_of(&doc, "story:trial").get("arc_policies"), None);
+    doc = json::parse(&json::encode(&doc).replace(r#""alternate_disposition":{"outcome":"refused"}"#, r#""alternate_disposition":{"set_gate":"story:g"}"#)).unwrap();
+    studio.handle("POST", "/api/doc", &json::encode(&Value::map([("doc", doc)])));
+    let (_, state) = studio.handle("GET", "/api/state", "");
+    assert!(diagnostics(&state).iter().any(|(s, p, _)| s == "warning" && p == "graphs/story:trial/nodes/story:plea/alternate_disposition"), "{:?}", diagnostics(&state));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

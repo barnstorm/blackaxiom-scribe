@@ -952,7 +952,9 @@ fn save_and_reload_keep_unedited_fields_and_references() {
     assert!(hashes(&again)[0] != Value::Null, "the world compiled: {:?}", diagnostics(&again));
     let pkg = validate_and_export(&mut reloaded);
     let trade = pkg.content.actions.iter().find(|a| a.id == "local:trade").expect("the renamed action is packaged");
-    assert_eq!((trade.preference, trade.raw.get("x_rationale")), (2, Some(&Value::from("from the design"))));
+    assert_eq!(trade.preference, 2);
+    // What the author keeps for themselves stays in the project: EDICT takes only the fields it reads (EDICT 14.2).
+    assert!(["x_rationale", "note", "label"].iter().all(|k| trade.raw.get(k).is_none()), "{:?}", trade.raw);
     assert_eq!(pkg.content.resource_defs["local:coin"].expiry_ticks, Some(12));
     let _ = std::fs::remove_dir_all(&dir);
 }

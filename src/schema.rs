@@ -111,7 +111,10 @@ pub fn section_keys(section: &str) -> &'static [&'static str] {
         "rules" => &["trigger", "priority", "condition", "effects", "cooldown", "every", "interval", "max_applications_per_tick", "phase"],
         "checks" => &["expr"],
         "scenarios" => &["until", "steps"],
-        "world_actions" => &["command", "inputs", "required_capabilities", "precondition", "parameters", "effects", "goal_contribution", "expected_benefit", "preference", "resource_cost", "expected_risk", "time_cost"],
+        "world_actions" => &["command", "inputs", "required_capabilities", "precondition", "parameters", "effects", "goal_contribution", "expected_benefit", "preference", "resource_cost", "expected_risk", "time_cost",
+            // The rest of what EDICT reads of an action (spec 14.2, `edict::rules::ACTION_KEYS`).
+            "execution_mode", "duration_ticks", "reservations", "costs", "interruption_policy", "interruption_effects", "cancellation_effects", "failure_effects",
+            "parameter_types", "targets", "requires_authority", "authority_scope", "outcomes", "on_rival"],
         "projections" => &["expr"],
         "conditions" => &["when", "terminal"],
         "collections" => &["kind", "members", "capacity", "exclusive", "visibility", "others", "mutations", "renew_incarnation", "stream"],
@@ -119,7 +122,7 @@ pub fn section_keys(section: &str) -> &'static [&'static str] {
         "stabilization" => &["boundary", "group", "entity_type", "condition", "effects", "max_iterations", "on_limit"],
         "invariants" => &["entity_type", "condition"],
         // What OMEN's loader reads of a progression (`omen::load::parse_graph_def`).
-        "graphs" => &["version", "arcs", "default_policy", "allow_partial_binding_search", "completion_condition", "activation_triggers", "roles", "nodes", "edges", "constraints", "obligations", "outcome_groups", "late_result_policy"],
+        "graphs" => &["version", "arcs", "default_policy", "allow_partial_binding_search", "completion_condition", "activation_triggers", "roles", "nodes", "edges", "constraints", "obligations", "outcome_groups", "late_result_policy", "arc_policies", "constraint_fallback", "suspension_policy"],
         "trials" => &["graph", "until", "source", "world_scenario", "complete_requests", "participants", "facts", "knows", "relationships", "events", "expect"],
         "needs" => &["rate_per_tick", "threshold"],
         "goals" => &["need", "need_min", "wants", "priority_class", "urgency", "preference", "obligation", "expected_benefit", "estimated_cost", "risk", "min_commitment_ticks", "interruptible", "only_if", "weights", "earliest_tick", "deadline_tick"],
@@ -183,13 +186,13 @@ const GRAPH_PARTS: &[(&str, &[&str], &[(&str, &[&str])])] = &[
     ("roles", &["id", "label", "note", "entity_type", "mode", "entity", "context_key", "from_node", "from_role", "min_cardinality", "max_cardinality", "binding_scope", "distinct_from", "required_fact", "require_available", "replacement_allowed", "hold"], &[("hold", &["refuses", "reason"])]),
     (
         "nodes",
-        &["id", "label", "note", "kind", "arc_id", "roles", "eligibility", "policy", "priority", "cost", "exclusion_keys", "visibility_policy", "repeat", "timeout_ticks", "timeout_after_event", "timeout_outcome", "failure_policy", "invalidation", "start_effects", "outcomes", "late_result_policy"],
+        &["id", "label", "note", "kind", "arc_id", "roles", "eligibility", "policy", "priority", "cost", "exclusion_keys", "visibility_policy", "repeat", "timeout_ticks", "timeout_after_event", "timeout_outcome", "failure_policy", "invalidation", "start_effects", "outcomes", "late_result_policy", "suspension_policy", "alternate_disposition"],
         &[("repeat", &["scope", "max_count", "cooldown_ticks", "count_on_select", "key_roles"]), ("failure_policy", &["kind", "max_attempts", "outcome", "role", "max_substitutions"]), ("invalidation", &["when", "states"]), ("outcomes", &["id", "label", "note", "order", "when", "effects"])],
     ),
-    ("edges", &["id", "label", "note", "source", "target", "source_outcome", "kind", "token", "status", "urgency_delta"], &[]),
-    ("constraints", &["id", "label", "note", "target_node", "condition", "hard", "soft_penalty", "reason_code"], &[]),
-    ("obligations", &["id", "label", "note", "open_on", "permitted_dispositions", "deadline_ticks", "closure_required", "escalation", "deadline_disposition", "priority"], &[("escalation", &["id", "after_ticks", "urgency_delta", "target_node", "activate_gate"]), ("deadline_disposition", &["disposition", "status"])]),
-    ("outcome_groups", &["id", "label", "note", "min_count", "max_count", "members"], &[("members", &["node", "outcome"])]),
+    ("edges", &["id", "label", "note", "source", "target", "source_outcome", "kind", "token", "status", "urgency_delta", "instance_scope", "binding_correlation"], &[("binding_correlation", &["kind", "roles", "ordinal"])]),
+    ("constraints", &["id", "label", "note", "scope", "target_node", "target_arc", "evaluation_phase", "condition", "severity", "hard", "soft_penalty", "reason_code", "expires_at_tick", "expiry"], &[]),
+    ("obligations", &["id", "label", "note", "open_on", "permitted_dispositions", "deadline_ticks", "closure_required", "escalation", "deadline_disposition", "priority", "disposition_states", "resolution_conditions"], &[("escalation", &["id", "after_ticks", "urgency_delta", "target_node", "activate_gate"]), ("resolution_conditions", &["disposition", "status", "when"]), ("deadline_disposition", &["disposition", "status"])]),
+    ("outcome_groups", &["id", "label", "note", "min_count", "max_count", "members", "resolution_scope", "deadline_ticks", "evaluation_boundary", "fallback"], &[("members", &["node", "outcome"])]),
 ];
 
 /// The keys of a part of a progression that OMEN's loader reads (`GRAPH_PARTS`), and of the lists nested in it.
@@ -303,6 +306,16 @@ pub fn unknown_fields(doc: &Value) -> Vec<crate::world::Diagnostic> {
                             let items = list(g, part);
                             let one = format!("{} of this progression", part.trim_end_matches('s'));
                             check_entries(&mut out, section, items, keys, &format!("graphs/{gid}/{part}"), nested, &one);
+                            // The conditions that close an obligation.
+                            if *part == "obligations" {
+                                for o in items {
+                                    for (i, c) in list(o, "resolution_conditions").iter().enumerate() {
+                                        if let Some(when) = c.get("when") {
+                                            check_condition(&mut out, &format!("graphs/{gid}/obligations/{}/resolution_conditions/{i}", id_of(o)), "when", when);
+                                        }
+                                    }
+                                }
+                            }
                             // Conditions and effects inside a beat.
                             if *part == "nodes" {
                                 for n in items {

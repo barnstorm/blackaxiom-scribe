@@ -239,6 +239,7 @@ fn loader_part(gid: &str, g: &Value, message: &str) -> Option<String> {
                 "nodes" => node_part(item, &cond_refused, &|n| refuses(alone("nodes", &n))),
                 "constraints" if cond_refused(item.get("condition")) => Some("condition".to_string()),
                 "activation_triggers" if cond_refused(item.get("condition")) => Some("condition".to_string()),
+                "obligations" => list(item, "resolution_conditions").iter().position(|c| cond_refused(c.get("when"))).map(|i| format!("resolution_conditions/{i}/when")),
                 _ => None,
             };
             return Some(finer.map_or(base.clone(), |f| format!("{base}/{f}")));
@@ -295,8 +296,9 @@ fn node_part(n: &Value, cond_refused: &dyn Fn(Option<&Value>) -> bool, refuses: 
 /// The control policies OMEN's loader knows (`omen::load`: any other name is read as hybrid).
 const POLICIES: [&str; 5] = ["observational", "emergent", "directed", "scripted", "hybrid"];
 /// The ones its runtime acts on, and so the ones the studio's form offers: observational (`validate_content` refuses a
-/// world-changing request from such a beat) and hybrid, the default.
-pub const ENFORCED_POLICIES: [&str; 2] = ["observational", "hybrid"];
+/// world-changing request from such a beat), scripted (the beat ends with its alternate outcome when its conditions do
+/// not hold) and hybrid, the default. `validate_content` refuses directed itself.
+pub const ENFORCED_POLICIES: [&str; 3] = ["observational", "scripted", "hybrid"];
 /// The states a closing sets (`omen::load` reads any other as fulfilled).
 const TERMINAL: [&str; 4] = ["fulfilled", "broken", "waived", "invalidated"];
 /// The states an obligation can be in, and an instance.
@@ -311,12 +313,23 @@ fn editor_checks(doc: &Value) -> Vec<Diagnostic> {
     for g in list(doc, "graphs") {
         let gid = text(g, "id");
         let base = format!("graphs/{gid}");
-        if let Some(p) = g.get("default_policy").and_then(Value::as_str) {
+        let arcs = g.get("arc_policies").and_then(Value::as_map).into_iter().flatten().map(|(arc, p)| (format!("{base}/arc_policies/{arc}"), p));
+        for (at, p) in g.get("default_policy").map(|p| (format!("{base}/default_policy"), p)).into_iter().chain(arcs) {
+            let Some(p) = p.as_str() else { continue };
             if !POLICIES.contains(&p) {
-                put(Severity::Error, "INVALID_FIELD", format!("{base}/default_policy"), format!("{p:?} is not a control policy OMEN knows ({})", POLICIES.join(", ")));
-            } else if !ENFORCED_POLICIES.contains(&p) && !matches!(p, "directed" | "scripted") {
-                put(Severity::Warning, "UNENFORCED_POLICY", format!("{base}/default_policy"), format!("{p:?} is read by OMEN's loader and nothing in its runtime acts on it, so beats inheriting it behave as hybrid; the studio offers {} (OMEN acts on those)", ENFORCED_POLICIES.join(" and ")));
+                put(Severity::Error, "INVALID_FIELD", at, format!("{p:?} is not a control policy OMEN knows ({})", POLICIES.join(", ")));
+            } else if !ENFORCED_POLICIES.contains(&p) && p != "directed" {
+                put(Severity::Warning, "UNENFORCED_POLICY", at, format!("{p:?} is read by OMEN's loader and nothing in its runtime acts on it, so beats inheriting it behave as hybrid; the studio offers {} (OMEN acts on those)", ENFORCED_POLICIES.join(", ")));
             }
+        }
+        for arc in g.get("arc_policies").and_then(Value::as_map).into_iter().flat_map(|m| m.keys()) {
+            let listed = list(g, "arcs").iter().any(|a| a.as_str() == Some(arc)) || arc == "main";
+            if !listed {
+                put(Severity::Error, "UNKNOWN_REFERENCE", format!("{base}/arc_policies/{arc}"), format!("{arc:?} is not one of this progression's arcs"));
+            }
+        }
+        if g.get("constraint_fallback").and_then(Value::as_str) == Some("fail") {
+            put(Severity::Warning, "UNENFORCED_POLICY", format!("{base}/constraint_fallback"), "OMEN records the conflict and does not fail the run; a gate is the fallback it acts on".to_string());
         }
         let has = |section: &str, id: &str| list(g, section).iter().any(|x| text(x, "id") == id);
         let outcome_of = |node: &str, outcome: &str| list(g, "nodes").iter().any(|n| text(n, "id") == node && list(n, "outcomes").iter().any(|o| text(o, "id") == outcome));
@@ -329,6 +342,11 @@ fn editor_checks(doc: &Value) -> Vec<Diagnostic> {
         for c in list(g, "constraints") {
             conds.extend(c.get("condition").map(|x| (format!("{base}/constraints/{}/condition", text(c, "id")), x)));
         }
+        for o in list(g, "obligations") {
+            for (i, c) in list(o, "resolution_conditions").iter().enumerate() {
+                conds.extend(c.get("when").map(|x| (format!("{base}/obligations/{}/resolution_conditions/{i}/when", text(o, "id")), x)));
+            }
+        }
         for n in list(g, "nodes") {
             let nid = text(n, "id");
             let at = format!("{base}/nodes/{nid}");
@@ -337,10 +355,20 @@ fn editor_checks(doc: &Value) -> Vec<Diagnostic> {
             if let Some(p) = n.get("policy").and_then(Value::as_str) {
                 if !POLICIES.contains(&p) {
                     put(Severity::Error, "INVALID_FIELD", format!("{at}/policy"), format!("{p:?} is not a control policy OMEN knows ({})", POLICIES.join(", ")));
-                } else if !ENFORCED_POLICIES.contains(&p) && !matches!(p, "directed" | "scripted") {
+                } else if !ENFORCED_POLICIES.contains(&p) && p != "directed" {
                     // Read by the loader, and nothing in OMEN's runtime acts on it: the studio does not offer it (SC-R01).
-                    put(Severity::Warning, "UNENFORCED_POLICY", format!("{at}/policy"), format!("{p:?} is read by OMEN's loader and nothing in its runtime acts on it, so the beat behaves as hybrid; the studio offers {} (OMEN acts on those)", ENFORCED_POLICIES.join(" and ")));
+                    put(Severity::Warning, "UNENFORCED_POLICY", format!("{at}/policy"), format!("{p:?} is read by OMEN's loader and nothing in its runtime acts on it, so the beat behaves as hybrid; the studio offers {} (OMEN acts on those)", ENFORCED_POLICIES.join(", ")));
                 }
+            }
+            match n.get("alternate_disposition") {
+                Some(Value::Map(m)) if m.contains_key("outcome") => {
+                    let out = m["outcome"].as_str().unwrap_or("");
+                    if !outcome_of(&nid, out) {
+                        put(Severity::Error, "UNKNOWN_REFERENCE", format!("{at}/alternate_disposition"), format!("{out:?} is not an outcome of this beat"));
+                    }
+                }
+                None | Some(Value::Null) => {}
+                Some(_) => put(Severity::Warning, "UNENFORCED_POLICY", format!("{at}/alternate_disposition"), "OMEN reads this and does nothing with it: the beat waits for its conditions; an outcome is what it acts on".to_string()),
             }
             if let Some(m) = n.get("repeat").and_then(|r| r.get("max_count")).and_then(Value::as_int) {
                 if m < 1 {
@@ -394,8 +422,13 @@ fn editor_checks(doc: &Value) -> Vec<Diagnostic> {
             }
         }
         for c in list(g, "constraints") {
-            let t = text(c, "target_node");
-            if !has("nodes", t) {
+            let (t, arc) = (text(c, "target_node"), text(c, "target_arc"));
+            if !arc.is_empty() && arc != "main" && !list(g, "arcs").iter().any(|a| a.as_str() == Some(arc)) {
+                put(Severity::Error, "UNKNOWN_REFERENCE", format!("{base}/constraints/{}/target_arc", text(c, "id")), format!("{arc:?} is not one of this progression's arcs"));
+            }
+            // A constraint that names no beat is for an arc, the progression or them all (OMEN 14), when it says so.
+            let names_a_beat = matches!(text(c, "scope"), "" | "node") && arc.is_empty() && text(c, "evaluation_phase") != "completion";
+            if (names_a_beat || !t.is_empty()) && !has("nodes", t) {
                 put(Severity::Error, "UNKNOWN_REFERENCE", format!("{base}/constraints/{}/target_node", text(c, "id")), format!("{t:?} is not a beat of {gid}"));
             }
         }

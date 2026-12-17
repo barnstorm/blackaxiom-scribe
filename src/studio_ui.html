@@ -1492,10 +1492,21 @@ const NEGATIVE_EDGES = ["excludes", "invalidates", "suspends"];
 const OBLIGATION_STATUSES = ["open", "suspended", "fulfilled", "broken", "waived", "invalidated"];
 const TERMINAL_STATUSES = ["fulfilled", "broken", "waived", "invalidated"];
 // The control policies the studio offers are the ones OMEN's runtime acts on: observational (its validator refuses a
-// world-changing request from such a beat) and hybrid, the default. OMEN's loader also reads emergent, directed and
-// scripted, and nothing in its runtime does anything with them (BA-CAR-002 SC-R01: "Do not create an authoring form for a
-// runtime feature that is not supported"); a beat that carries one keeps it and is marked so below.
-const POLICIES = [["", "hybrid (default)"], ["observational", "observational: notices, never acts on the world"], ["hybrid", "hybrid"]];
+// world-changing request from such a beat), scripted (a beat that has an outcome to end with when its conditions do not
+// hold) and hybrid, the default. OMEN's loader also reads emergent, which nothing in its runtime acts on, and directed,
+// which its validator refuses (BA-CAR-002 SC-R01: "Do not create an authoring form for a runtime feature that is not
+// supported"); a beat that carries one keeps it and is marked so below.
+const POLICIES = [["", "hybrid (default)"], ["observational", "observational: notices, never acts on the world"], ["scripted", "scripted: ends another way when its conditions do not hold"], ["hybrid", "hybrid"]];
+const policyOf = (g, n) => n.policy || (g.arc_policies || {})[n.arc_id || "main"] || g.default_policy || "hybrid";
+// What the requests a run has sent do while the run is suspended (OMEN 7.2).
+const SUSPENDED_REQUESTS = [["continue", "go on"], ["hold", "wait: one not sent yet is not sent"], ["cancel", "are cancelled"]];
+// What else follows when something required cannot be had (OMEN 13, 14): nothing, or a gate that other beats wait for.
+function fallbackEditor(fk, text, v, options, set, help) {
+  const gate = v && typeof v === "object" ? v.set_gate || "" : null;
+  return [field(text, selectIn(fk, gate !== null ? "set_gate" : v || "", [["", "nothing more"], ["set_gate", "activate a gate"]].concat(options),
+      (k) => set(!k ? undefined : k === "set_gate" ? { set_gate: namespace() + ":fallback" } : k), { missing: (x) => x + "  (OMEN reads it and does nothing with it here)" }), help),
+    gate !== null ? field("Gate", textIn(fk + ".gate", gate, (x) => { if (x) set({ set_gate: x }); else render(); }, { class: "mono" }), "Other beats can wait for it: “gate is active”.") : null];
+}
 const FAILURES = [["", "the beat fails (default)"], ["fail", "the beat fails"], ["retry", "ask again"], ["resolve", "end with an outcome"], ["substitute", "replace unavailable role"], ["suspend", "suspend the beat"], ["invalidate", "invalidate the beat"]];
 const LATE_RESULTS = [["", "domain default"], ["journal_only", "record in journal only"], ["set_gate", "activate a gate"], ["establish_assertion", "establish an assertion"], ["compensate", "send a compensating request"]];
 function lateResultEditor(fk, v, set) {
@@ -1854,6 +1865,9 @@ function checkIn(fk, checked, onchange, text) { return h("label", { style: "disp
 const listText = (l) => (Array.isArray(l) ? l.join(", ") : "");
 const listOf = (t) => t.split(",").map((y) => y.trim()).filter(Boolean);
 const putOpt = (x, key, v) => { if (v === null || v === undefined || v === "" || (Array.isArray(v) && !v.length)) delete x[key]; else x[key] = v; };
+// The same for one entry of a map kept under a key: a map with no entry left is not written.
+const putIn = (x, key, entry, v) => { const m = Object.assign({}, x[key]); putOpt(m, entry, v); putOpt(x, key, Object.keys(m).length ? m : undefined); };
+const arcsOf = (g) => ((g.arcs || []).length ? g.arcs : ["main"]);
 const nodeOpts = (g, blank) => (blank ? [["", blank]] : []).concat((g.nodes || []).map((n) => [n.id, label(n) + "  ·  " + n.id]));
 const outcomeOpts = (g, nodeId) => (((g.nodes || []).find((n) => n.id === nodeId) || {}).outcomes || []).map((o) => [o.id, o.id]);
 // "k=source, k2=source" for an activation trigger's context map (each source an event field, or $subject).
@@ -1919,10 +1933,25 @@ function inspGraph(s) {
   });
   const constraints = (g.constraints || []).map((c, i) => {
     const fk = "con." + i, up = (fn) => editGraph((x) => fn(x.constraints[i]));
+    const phase = c.evaluation_phase || "candidate", scope = c.scope || (c.target_node ? "node" : c.target_arc ? "arc" : "instance");
     return h("div", { class: "sect" }, partHead(fk, c, sect("constraints")),
-      field("On beat", selectIn(fk + ".target", c.target_node || "", nodeOpts(g), (v) => up((x) => { x.target_node = v; }))),
+      field("Judged", selectIn(fk + ".phase", phase === "candidate" ? "" : phase, [["", "before a beat is chosen"], ["outcome", "before a beat ends with an outcome"], ["completion", "before the progression can be done"]], (v) => up((x) => {
+          putOpt(x, "evaluation_phase", v);
+          // Only a beat not chosen yet has a rank to lower, and the end of a progression is no beat's.
+          if (v) { x.severity = "hard"; delete x.hard; }
+          if (v === "completion") { delete x.scope; delete x.target_node; delete x.target_arc; } else if (v && x.scope === "domain") x.scope = "instance";
+        }), { missing: (v) => v + "  (OMEN judges it before a beat is chosen)" })),
+      phase === "completion" ? null : h("div", { class: "two" },
+        field("Applies to", selectIn(fk + ".scope", scope, [["node", "one beat"], ["arc", "the beats of an arc"], ["instance", "every beat"]].concat(phase === "candidate" ? [["domain", "every beat of every progression"]] : []), (v) => up((x) => {
+          x.scope = v;
+          if (v === "node") x.target_node = x.target_node || ((g.nodes || [])[0] || {}).id || ""; else delete x.target_node;
+          if (v === "arc") x.target_arc = x.target_arc || (g.arcs || [])[0] || "main"; else delete x.target_arc;
+        }))),
+        scope === "node" ? field("Beat", selectIn(fk + ".target", c.target_node || "", nodeOpts(g), (v) => up((x) => { x.target_node = v; })))
+          : scope === "arc" ? field("Arc", selectIn(fk + ".arc", c.target_arc || "", arcsOf(g).map((a) => [a, a]), (v) => up((x) => { x.target_arc = v; }))) : h("span")),
       h("div", { class: "lbl" }, "applies when"), condEditor(fk + ".when", c.condition, (v, extra) => editGraph((x, doc) => { x.constraints[i].condition = v; if (extra) extra(doc); }), g),
-      checkIn(fk + ".hard", c.hard !== false, (on) => up((x) => { x.hard = on; }), "Hard: it blocks the beat (else it lowers its rank)"),
+      phase === "candidate" ? field("Then", selectIn(fk + ".severity", c.severity || (c.hard === false ? "soft" : "hard"), [["hard", "the beat is blocked"], ["soft", "its rank is lowered by the penalty"], ["informational", "it is only recorded"]], (v) => up((x) => { x.severity = v; delete x.hard; }))) : null,
+      field("Until tick", intIn(fk + ".until", c.expires_at_tick === undefined ? c.expiry : c.expires_at_tick, (v) => up((x) => { putOpt(x, "expires_at_tick", v); delete x.expiry; }), { min: 0 }), "From then on it no longer applies. Empty: always."),
       h("div", { class: "two" }, field("Rank penalty", intIn(fk + ".penalty", c.soft_penalty || 0, (v) => up((x) => { x.soft_penalty = v || 0; }), { min: 0 })),
         field("Reason given", textIn(fk + ".code", c.reason_code, (v) => up((x) => { x.reason_code = v || "CONSTRAINT_BLOCKED"; }), { class: "mono" }))),
       diagList("graphs/" + g.id + "/constraints/" + c.id));
@@ -1936,6 +1965,9 @@ function inspGraph(s) {
         selectIn(fk + ".m." + j + ".outcome", m.outcome || "", outcomeOpts(g, m.node), (v) => up((x) => { x.members[j].outcome = v; })),
         h("button", { class: "ghost", title: "Remove", "data-fk": fk + ".m." + j + ".remove", onclick: () => up((x) => x.members.splice(j, 1)) }, "✕"))),
       h("button", { "data-fk": fk + ".addMember", onclick: () => up((x) => { const n = (g.nodes || [])[0] || {}; (x.members = x.members || []).push({ node: n.id || "", outcome: (outcomeOpts(g, n.id)[0] || [""])[0] }); }) }, "+ Outcome"),
+      h("div", { class: "two" }, field("Counted", selectIn(fk + ".scope", o.resolution_scope || "", [["", "in this run"], ["arc", "in each arc they are in"], ["graph", "in every run of this progression"]], (v) => up((x) => putOpt(x, "resolution_scope", v)))),
+        field("Within (ticks)", intIn(fk + ".due", o.deadline_ticks === undefined ? o.evaluation_boundary : o.deadline_ticks, (v) => up((x) => { putOpt(x, "deadline_ticks", v); delete x.evaluation_boundary; }), { min: 0 }), "Of the run's start. Empty: while one can still happen.")),
+      fallbackEditor(fk + ".fallback", "If it cannot be met", o.fallback === "record" ? "" : o.fallback, [["fail", "the run fails"]], (v) => up((x) => putOpt(x, "fallback", v)), "That it cannot is recorded either way."),
       diagList("graphs/" + g.id + "/outcome_groups/" + o.id));
   });
   const done = g.completion_condition;
@@ -1944,8 +1976,14 @@ function inspGraph(s) {
     field("Name", textIn("g.label", g.label, (v) => editGraph((x) => { x.label = v; }))),
     nestedId(g, D("graphs"), "graph"),
     h("div", { class: "two" }, field("Version", intIn("g.version", g.version, (v) => editGraph((x) => putOpt(x, "version", v)), { min: 1 })),
-      field("Arcs", textIn("g.arcs", listText(g.arcs), (v) => editGraph((x) => { x.arcs = listOf(v); }), { class: "mono" }), "Comma-separated. Each beat belongs to one.")),
+      field("Arcs", textIn("g.arcs", listText(g.arcs), (v) => editGraph((x) => {
+        x.arcs = listOf(v);
+        // An arc that is no longer listed has no control left to clear the policy it had.
+        for (const a of Object.keys(x.arc_policies || {})) if (!arcsOf(x).includes(a)) putIn(x, "arc_policies", a);
+      }), { class: "mono" }), "Comma-separated. Each beat belongs to one.")),
     field("Default control", selectIn("g.policy", g.default_policy || "", POLICIES, (v) => editGraph((x) => putOpt(x, "default_policy", v)), { missing: (v) => v + "  (not enforced by OMEN; behaves as hybrid or is refused)" }), "Inherited by beats that declare no policy of their own."),
+    (g.arcs || []).length > 1 ? (g.arcs || []).map((a) => field("Control in " + a, selectIn("g.arcpol." + a, (g.arc_policies || {})[a] || "", [["", "as the progression"]].concat(POLICIES.slice(1)), (v) => editGraph((x) => putIn(x, "arc_policies", a, v)), { missing: (v) => v + "  (not enforced by OMEN; behaves as hybrid or is refused)" }))) : null,
+    field("While it is suspended, its requests", selectIn("g.susp", g.suspension_policy || "", [["", "go on (default)"]].concat(SUSPENDED_REQUESTS.slice(1)), (v) => editGraph((x) => putOpt(x, "suspension_policy", v)))),
     checkIn("g.partial", !!g.allow_partial_binding_search, (on) => editGraph((x) => { if (on) x.allow_partial_binding_search = true; else delete x.allow_partial_binding_search; }), "Allow partial binding search when candidate combinations reach the search limit (OMEN 11.1)"),
     lateResultEditor("g.late", g.late_result_policy, (v) => editGraph((x) => { if (v === undefined) delete x.late_result_policy; else x.late_result_policy = v; })),
     h("h4", {}, "Done when"),
@@ -1960,7 +1998,8 @@ function inspGraph(s) {
     h("h4", {}, "Obligations"), (g.obligations || []).map((o) => h("div", {}, h("span", { class: "lnk mono", onclick: () => select({ kind: "oblig", id: o.id }) }, o.id))),
     h("button", { "data-fk": "g.addObligation", onclick: addObligation }, "+ Obligation"),
     h("h4", {}, "Constraints"), h("p", { class: "muted" }, "What blocks a beat, or lowers its rank, while a condition holds."),
-    constraints, h("button", { "data-fk": "g.addConstraint", onclick: () => editGraph((x) => { (x.constraints = x.constraints || []).push({ id: uniq(x.constraints, ns + ":constraint"), target_node: ((x.nodes || [])[0] || {}).id || "", condition: { op: "lit", value: "true" }, hard: true, soft_penalty: 0, reason_code: "CONSTRAINT_BLOCKED" }); }) }, "+ Constraint"),
+    fallbackEditor("g.fallback", "When two or more block one beat", g.constraint_fallback, [], (v) => editGraph((x) => putOpt(x, "constraint_fallback", v)), "The conflict is recorded either way."),
+    constraints, h("button", { "data-fk": "g.addConstraint", onclick: () => editGraph((x) => { (x.constraints = x.constraints || []).push({ id: uniq(x.constraints, ns + ":constraint"), target_node: ((x.nodes || [])[0] || {}).id || "", condition: { op: "lit", value: "true" }, severity: "hard", soft_penalty: 0, reason_code: "CONSTRAINT_BLOCKED" }); }) }, "+ Constraint"),
     h("h4", {}, "Outcome groups"), h("p", { class: "muted" }, "How many of these outcomes must have happened before the progression can be done."),
     groups, h("button", { "data-fk": "g.addGroup", onclick: () => editGraph((x) => { (x.outcome_groups = x.outcome_groups || []).push({ id: uniq(x.outcome_groups, ns + ":group"), min_count: 1, max_count: 1, members: [] }); }) }, "+ Outcome group"),
     h("h4", {}, "Execution authority"),
@@ -2022,7 +2061,7 @@ function inspBeat(s) {
   const base = "graphs/" + g.id + "/nodes/" + n.id, up = (fn) => editBeat(n.id, fn);
   const st = trialIndex().nodes[n.id];
   const outs = n.outcomes || [], rep = n.repeat, fail = n.failure_policy, failKind = fail && typeof fail === "object" ? fail.kind || "" : fail || "";
-  const inval = n.invalidation, outcomeIds = outs.map((o) => [o.id, o.id]);
+  const alt = n.alternate_disposition, inval = n.invalidation, outcomeIds = outs.map((o) => [o.id, o.id]);
   const setFail = (fn) => up((x) => { const f = x.failure_policy && typeof x.failure_policy === "object" ? x.failure_policy : { kind: x.failure_policy }; fn(f); x.failure_policy = f; });
   return [h("h3", {}, "Beat"), h("p", { class: "sub" }, NODE_HELP[n.kind] || ""),
     diagList(base),
@@ -2037,8 +2076,9 @@ function inspBeat(s) {
     st && st.leaves && st.leaves.length ? h("div", { class: "help", style: "margin-bottom:8px" }, "At the end of the last trial: ", st.leaves.map((l) => h("div", { class: "mono" }, (l.value === "true" ? "✓ " : l.value === "false" ? "✕ " : "? ") + l.predicate + (l.reason ? " — " + l.reason : "")))) : null,
     h("h4", {}, "Selection"),
     h("div", { class: "two" }, field("Control", selectIn("b.policy", n.policy || "", POLICIES, (v) => up((x) => putOpt(x, "policy", v)), { missing: (v) => v + "  (read by OMEN's loader; nothing in its runtime acts on it)" }),
-      "OMEN acts on observational (a beat that may not ask the world to act) and on hybrid, the default. A beat that names another policy keeps it, and behaves as hybrid."),
+      "OMEN acts on observational (a beat that may not ask the world to act), scripted (one that ends another way when its conditions do not hold) and hybrid, the default. A beat that names another policy keeps it."),
       field("Priority", intIn("b.pri", n.priority === undefined ? 0 : n.priority, (v) => up((x) => { x.priority = v || 0; })), "Higher is chosen first when several beats are possible.")),
+    policyOf(g, n) === "scripted" || n.alternate_disposition ? field("When its conditions do not hold, it ends with", selectIn("b.alt", alt && typeof alt === "object" && alt.outcome || (alt ? (typeof alt === "string" ? alt : "set_gate") : ""), [["", "not said"]].concat(outcomeIds), (v) => up((x) => putOpt(x, "alternate_disposition", v ? { outcome: v } : undefined)), { missing: (v) => v + "  (OMEN reads it and does nothing with it)" }), "A scripted beat must say.") : null,
     h("div", { class: "two" }, field("Cost", intIn("b.cost", n.cost, (v) => up((x) => putOpt(x, "cost", v)), { min: 0 }), "Taken from its rank: of two beats that want one key, the cheaper is chosen."),
       field("Exclusion keys", textIn("b.excl", listText(n.exclusion_keys), (v) => up((x) => putOpt(x, "exclusion_keys", listOf(v))), { class: "mono" }), "Comma-separated. One beat holds a key at a time.")),
     field("Seen only by holders of", textIn("b.vis", n.visibility_policy, (v) => up((x) => putOpt(x, "visibility_policy", v)), { class: "mono", list: "b.vis.opts" }), "An observer policy, for what the progression records of it. Empty: everyone."),
@@ -2070,6 +2110,7 @@ function inspBeat(s) {
         : failKind === "substitute" ? [field("Role", selectIn("b.fail.role", fail.role || "", [["", "any role"]].concat((g.roles || []).map((r) => [r.id, r.id])), (v) => setFail((f) => { if (v) f.role = v; else delete f.role; }))),
             field("At most (substitutions)", intIn("b.fail.subs", fail.max_substitutions, (v) => setFail((f) => { f.max_substitutions = v === null ? 1 : v; }), { min: 1 }))]
         : h("span")),
+    field("While the run is suspended, its requests", selectIn("b.susp", n.suspension_policy || "", [["", "as the progression says"]].concat(SUSPENDED_REQUESTS), (v) => up((x) => putOpt(x, "suspension_policy", v)))),
     lateResultEditor("b.late", n.late_result_policy, (v) => up((x) => { if (v === undefined) delete x.late_result_policy; else x.late_result_policy = v; })),
     h("h4", {}, "Invalidated"),
     inval ? h("div", { class: "sect" }, h("div", { class: "lbl" }, "when"), condEditor("b.inval", inval.when, (c, extra) => up((x, doc) => { x.invalidation.when = c; if (extra) extra(doc); }), g),
@@ -2084,6 +2125,7 @@ function inspBeat(s) {
           x.nodes.find((y) => y.id === n.id).outcomes[i].id = v;
           for (const e of x.edges || []) if (e.source === n.id && e.source_outcome === o.id) e.source_outcome = v;
           for (const og of x.outcome_groups || []) for (const m of og.members || []) if (m.node === n.id && m.outcome === o.id) m.outcome = v;
+          const me = x.nodes.find((y) => y.id === n.id); if (me.alternate_disposition && me.alternate_disposition.outcome === o.id) me.alternate_disposition.outcome = v;
         }), { class: "mono", title: "Outcome name" }),
         intIn("o." + i + ".order", o.order, (v) => up((x) => putOpt(x.outcomes[i], "order", v)), { title: "Order: the lowest is taken first", style: "width:64px" }),
         h("button", { class: "ghost", title: "Remove outcome", "data-fk": "o." + i + ".remove", onclick: () => up((x) => x.outcomes.splice(i, 1)) }, "✕")),
@@ -2110,22 +2152,28 @@ function inspEdge(s) {
   const g = G(), e = g && (g.edges || []).find((x) => x.id === s.id); if (!e) return null;
   const up = (fn) => editGraph((x) => fn(x.edges.find((y) => y.id === e.id)));
   const src = (g.nodes || []).find((n) => n.id === e.source);
+  const corr = e.binding_correlation && typeof e.binding_correlation === "object" ? e.binding_correlation : null, which = corr ? corr.kind || "" : e.binding_correlation || "";
   return [h("h3", {}, "Connection"), h("p", { class: "sub mono" }, e.source + " → " + e.target),
     diagList("graphs/" + g.id + "/edges/" + e.id),
     // A resolving connection disposes its obligation with the source's outcome, so it names one.
-    field("Meaning", selectIn("e.kind", e.kind, EDGE_KINDS, (v) => up((x) => { x.kind = v; if (v === "resolves" && !x.source_outcome && src && (src.outcomes || [])[0]) x.source_outcome = src.outcomes[0].id; }))),
+    field("Meaning", selectIn("e.kind", e.kind, EDGE_KINDS, (v) => up((x) => { x.kind = v; if (["escalates", "resolves"].includes(v)) delete x.binding_correlation; if (v === "resolves" && !x.source_outcome && src && (src.outcomes || [])[0]) x.source_outcome = src.outcomes[0].id; }))),
     h("div", { class: "two" }, field("From", selectIn("e.source", e.source, nodeOpts(g), (v) => up((x) => { x.source = v; delete x.source_outcome; }))),
       field("To", selectIn("e.target", e.target, nodeOpts(g), (v) => up((x) => { x.target = v; })))),
     field("From outcome", selectIn("e.out", e.source_outcome || "", [["", "any outcome"]].concat(((src && src.outcomes) || []).map((o) => [o.id, o.id])), (v) => up((x) => { if (v) x.source_outcome = v; else delete x.source_outcome; }))),
     field("Token", textIn("e.token", e.token, (v) => up((x) => putOpt(x, "token", v)), { class: "mono" }),
       e.kind === "resolves" ? "The obligation this settles; the source's outcome is its disposition." : ["suspends", "resumes"].includes(e.kind) ? "A suspension and the resumption that lifts it name the same token." : "What the connection carries, where its meaning needs one."),
+    field("Between", selectIn("e.scope", e.instance_scope || "", [["", "beats of one run"], ["graph", "beats of every run of this progression"]], (v) => up((x) => putOpt(x, "instance_scope", v)))),
+    ["escalates", "resolves"].includes(e.kind) ? null : [field("When the beat repeats, it means", selectIn("e.which", which, [["", "not said"], ["any", "any time it happened"], ["latest", "the last time"], ["same_binding_key", "the time with the same role holders"], ["occurrence", "one time, by number"]], (v) => up((x) =>
+        putOpt(x, "binding_correlation", v === "occurrence" ? { kind: v, ordinal: 1 } : v))), "Between two beats that can both happen more than once it must be said (OMEN 10)."),
+      which === "same_binding_key" ? field("Of the roles", textIn("e.which.roles", listText((corr || {}).roles), (v) => up((x) => { const roles = listOf(v); x.binding_correlation = roles.length ? { kind: which, roles } : which; }), { class: "mono" }), "Comma-separated. Empty: every role both beats have.") : null,
+      which === "occurrence" ? field("Which", intIn("e.which.nth", (corr || {}).ordinal, (v) => up((x) => { x.binding_correlation = { kind: which, ordinal: v || 1 }; }), { min: 1 }), "1 is the first.") : null],
     e.kind === "resolves" ? field("Settles it as", selectIn("e.status", e.status || "", [["", "fulfilled (default)"]].concat(TERMINAL_STATUSES.map((t) => [t, t])), (v) => up((x) => putOpt(x, "status", v)))) : null,
     e.kind === "escalates" ? field("Urgency added", intIn("e.urg", e.urgency_delta || 0, (v) => up((x) => { x.urgency_delta = v || 0; }))) : null,
     removeButton("Remove connection")];
 }
 function inspOblig(s) {
   const g = G(), o = g && (g.obligations || []).find((x) => x.id === s.id); if (!o) return null;
-  const up = (fn) => editGraph((x) => fn(x.obligations.find((y) => y.id === o.id)));
+  const up = (fn) => editGraph((x, doc) => fn(x.obligations.find((y) => y.id === o.id), doc));
   const dd = o.deadline_disposition;
   return [h("h3", {}, "Obligation"), h("p", { class: "sub" }, "Something that must be closed once it is open. An outcome closes it with the effect “Close obligation”."),
     diagList("graphs/" + g.id + "/obligations/" + o.id),
@@ -2136,11 +2184,30 @@ function inspOblig(s) {
       field("Must be closed", selectIn("ob.req", o.closure_required === false ? "no" : "yes", [["yes", "yes"], ["no", "no"]], (v) => up((x) => { x.closure_required = v === "yes"; })))),
     field("Priority", intIn("ob.pri", o.priority, (v) => up((x) => putOpt(x, "priority", v))),
       "While it is open, added to the rank of each beat that can close it (OMEN 17; 15.1, obligation_adjustment): of two beats that want one key, the one closing the weightier obligation is chosen. Empty: 0."),
-    field("Ways it can close", textIn("ob.disp", (o.permitted_dispositions || []).join(", "), (v) => up((x) => { x.permitted_dispositions = listOf(v); })), "Comma-separated names, for example: restocked, escalated"),
+    field("Ways it can close", textIn("ob.disp", (o.permitted_dispositions || []).join(", "), (v) => up((x) => {
+        x.permitted_dispositions = listOf(v);
+        // A way that is no longer listed has no control left to clear what it counted as.
+        for (const d of Object.keys(x.disposition_states || {})) if (!x.permitted_dispositions.includes(d)) putIn(x, "disposition_states", d);
+      })), "Comma-separated names, for example: restocked, escalated"),
+    (o.permitted_dispositions || []).length ? h("div", {}, h("div", { class: "lbl" }, "What each way counts as"), (o.permitted_dispositions || []).map((d) => h("div", { class: "listrow" }, h("span", { class: "mono" }, d),
+      selectIn("ob.state." + d, (o.disposition_states || {})[d] || "", [["", "said where it closes"]].concat(TERMINAL_STATUSES.map((t) => [t, t])), (v) => up((x) => putIn(x, "disposition_states", d, v))))),
+      h("p", { class: "muted" }, "Set one and everything that closes it that way must say the same status (OMEN 17); it is checked.")) : null,
     h("div", { class: "two" }, field("At its deadline it closes as", selectIn("ob.dd", dd ? dd.disposition : "", [["", "nothing: it stays open past its deadline"]].concat((o.permitted_dispositions || []).map((d) => [d, d])),
         (v) => up((x) => { if (v) x.deadline_disposition = Object.assign({}, x.deadline_disposition, { disposition: v, status: (x.deadline_disposition || {}).status || "broken" }); else delete x.deadline_disposition; })),
       "An obligation with no disposition here stays open past its deadline (OMEN 17); the validation warns when nothing escalates it."),
       dd ? field("With status", selectIn("ob.dd.status", dd.status || "broken", TERMINAL_STATUSES.map((t) => [t, t]), (v) => up((x) => { x.deadline_disposition.status = v; }))) : h("span")),
+    h("h4", {}, "Closes by itself when"), h("p", { class: "muted" }, "While it is open, the first of these that is true closes it. No beat has to happen."),
+    (o.resolution_conditions || []).map((x, i) => {
+      const fk = "rc." + i, put = (fn) => up((y, doc) => fn(y.resolution_conditions[i], doc));
+      return h("div", { class: "sect" },
+        h("div", { class: "listrow" }, selectIn(fk + ".disp", x.disposition, (o.permitted_dispositions || []).map((d) => [d, d]), (v) => put((y) => { y.disposition = v; y.status = (o.disposition_states || {})[v] || y.status; })),
+          selectIn(fk + ".status", x.status, TERMINAL_STATUSES.map((t) => [t, t]), (v) => put((y) => { y.status = v; })),
+          h("button", { class: "ghost", title: "Remove", "data-fk": fk + ".remove", onclick: () => up((y) => { y.resolution_conditions.splice(i, 1); if (!y.resolution_conditions.length) delete y.resolution_conditions; }) }, "✕")),
+        h("div", { class: "lbl" }, "when"), condEditor(fk + ".when", x.when, (c, extra) => put((y, doc) => { y.when = c; if (extra) extra(doc); }), g));
+    }),
+    (o.permitted_dispositions || []).length ? h("button", { "data-fk": "ob.addRc", onclick: () => up((x) => { const d = x.permitted_dispositions[0];
+        (x.resolution_conditions = x.resolution_conditions || []).push({ disposition: d, status: (x.disposition_states || {})[d] || "fulfilled", when: condDefault("has_assertion", g) }); }) }, "+ Condition that closes it")
+      : h("p", { class: "muted" }, "Name a way it can close first."),
     h("h4", {}, "Escalation"), h("p", { class: "muted" }, "What happens while it stays open."),
     (o.escalation || []).map((x, i) => {
       const fk = "esc." + i, put = (fn) => up((y) => fn(y.escalation[i]));

@@ -513,7 +513,17 @@ pub fn compile(doc: &Value) -> Compiled {
         for a in list(doc, "world_actions") {
             let id = text(a, "id");
             let path = format!("world_actions/{id}");
-            match p.content.add_action(&without(a, &["label", "note", "inputs"])) {
+            // Each score term is judged at its own field; EDICT refuses the whole action for one (EDICT 14.3's score).
+            let scored = crate::forms::SCORE_TERMS.iter().filter_map(|(term, _, _)| Some((term, a.get(term).filter(|v| !matches!(v, Value::Int(_) | Value::Null))?)));
+            let wrong: Vec<_> = scored.map(|(term, v)| d.error("INVALID_FIELD", &format!("{path}/{term}"), format!("{term} must be a whole number, not {}", json::encode(v)))).collect();
+            if !wrong.is_empty() {
+                continue;
+            }
+            // EDICT refuses an action that carries a field it does not know. What the author keeps for themselves (a
+            // label, a note, an `x_` field) and a field nothing reads, which is reported as that (`UNKNOWN_FIELD`), stay in
+            // the project and are not sent.
+            let ours = a.as_map().into_iter().flatten().map(|(k, _)| k.as_str()).filter(|k| !edict::rules::ACTION_KEYS.contains(k)).collect::<Vec<_>>();
+            match p.content.add_action(&without(a, &ours)) {
                 Err(e) => d.runtime(&path, e.message),
                 Ok(()) => {
                     let act = p.content.actions.iter().find(|x| x.id == id).expect("action just added").clone();
@@ -921,12 +931,6 @@ fn check_world_action(a: &edict::ActionDef, doc: &Value, ix: &Index, path: &str,
     });
     if fields.is_none() {
         d.warn("MISSING_FIELD", &format!("{path}/inputs"), "list the parameters an intent supplies, so their use can be checked");
-    }
-    // EDICT reads a score term that is not a whole number as 0 (EDICT 14.3's score), so it is caught here.
-    for (term, _, _) in crate::forms::SCORE_TERMS {
-        if let Some(v) = doc.get(term).filter(|v| !matches!(v, Value::Int(_) | Value::Null)) {
-            d.error("INVALID_FIELD", &format!("{path}/{term}"), format!("{term} must be a whole number, not {}; the world would read it as 0", json::encode(v)));
-        }
     }
     let cx = ExprCtx { fields, in_event: true, strict: false };
     if let Some(c) = &a.precondition {

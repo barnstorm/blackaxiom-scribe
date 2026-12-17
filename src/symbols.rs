@@ -712,6 +712,9 @@ pub fn narrative_uses(doc: &Value) -> Vec<Use> {
         for c in list(g, "constraints") {
             walk(c, &format!("graphs/{gid}/constraints/{}", text(c, "id")), "narrative", &mut out);
         }
+        for o in list(g, "obligations") {
+            walk(o, &format!("graphs/{gid}/obligations/{}", text(o, "id")), "narrative", &mut out);
+        }
         if let Some(c) = g.get("completion_condition") {
             walk(c, &format!("graphs/{gid}"), "narrative", &mut out);
         }
