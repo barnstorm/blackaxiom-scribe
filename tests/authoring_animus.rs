@@ -50,7 +50,7 @@ fn the_form_catalogue_covers_every_field_animus_reads() {
 
     // Sensor rules (spec 8): every key of ANIMUS's sensor rule is a field of the form, and nothing else.
     let rule = perception_from_value(&v(r#"{"id": "p", "event_type": "e", "subject": {"payload": "who"}, "predicate": {"value": "p"}, "value": {"value": true},
-        "confidence": 500, "confidence_from": "c", "recipients": {"payload": "w"}, "expires_after": 3, "evidence_fields": ["x"]}"#))
+        "confidence": 500, "confidence_from": "c", "recipients": {"payload": "w"}, "expires_after": 3, "evidence_fields": ["x"], "repeat": "ignore"}"#))
     .unwrap();
     let form = kind_form(&catalog, "perception_rule");
     let mut written = field_keys(list(form, "fields"));
