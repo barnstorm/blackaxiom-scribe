@@ -386,7 +386,16 @@ fn doc_path(doc: &Value, runtime_path: &str) -> String {
 pub fn compile(doc: &Value) -> ActorsCompiled {
     let mut diagnostics = Vec::new();
     let mut push = |severity: Severity, source: &'static str, code: &str, path: String, message: String| diagnostics.push(Diagnostic::new(severity, source, code, path, message));
-    let defined = |section: &str, id: &str| list(doc, section).iter().any(|d| text(d, "id") == id);
+    // The ids of each section, built once the first time the section is asked about (SCALE-1 part A).
+    let defined_sections: std::cell::RefCell<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>> =
+        std::cell::RefCell::new(std::collections::BTreeMap::new());
+    let defined = |section: &str, id: &str| {
+        let mut cache = defined_sections.borrow_mut();
+        let ids = cache
+            .entry(section.to_string())
+            .or_insert_with(|| list(doc, section).iter().map(|d| text(d, "id").to_string()).collect());
+        ids.contains(id)
+    };
 
     // Editor-level contracts: things the runtime has no notion of.
     for section in ["needs", "goals", "actions", "archetypes", "actors"] {
@@ -408,6 +417,15 @@ pub fn compile(doc: &Value) -> ActorsCompiled {
             }
         }
     }
+    // What the society creates, and the places among its creations, built once (SCALE-1 part A).
+    let society_ids: std::collections::BTreeSet<String> =
+        list(doc, "society").iter().filter_map(|e| e.get("params")).map(|p| text(p, "id").to_string()).collect();
+    let place_ids: std::collections::BTreeSet<String> = list(doc, "society")
+        .iter()
+        .filter(|e| text(e, "command") == "core:create_place")
+        .filter_map(|e| e.get("params"))
+        .map(|p| text(p, "id").to_string())
+        .collect();
     for actor in list(doc, "actors") {
         let path = format!("actors/{}", text(actor, "id"));
         if !defined("archetypes", text(actor, "archetype")) {
@@ -415,7 +433,7 @@ pub fn compile(doc: &Value) -> ActorsCompiled {
         }
         let entity = text(actor, "entity");
         // An actor's world body may be an entity, or an individual (or other record) the world's society creates.
-        let in_society = list(doc, "society").iter().any(|e| e.get("params").map_or(false, |p| text(p, "id") == entity));
+        let in_society = society_ids.contains(entity);
         if !entity.is_empty() && uses(doc, "world") && !defined("entities", entity) && !in_society {
             push(Severity::Warning, "editor", "UNKNOWN_REFERENCE", path.clone(), format!("{entity:?} is not an instance in the world's initial state"));
         }
@@ -514,7 +532,7 @@ pub fn compile(doc: &Value) -> ActorsCompiled {
             }
         }
         let place = text(actor, "location");
-        let places = list(doc, "society").iter().any(|e| text(e, "command") == "core:create_place" && e.get("params").map_or(false, |p| text(p, "id") == place));
+        let places = place_ids.contains(place);
         if !place.is_empty() && uses(doc, "world") && !places && !defined("entities", place) {
             push(Severity::Warning, "editor", "UNKNOWN_REFERENCE", format!("{path}/location"), format!("{place:?} is not a place the world's society creates"));
         }
