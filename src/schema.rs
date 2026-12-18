@@ -130,7 +130,7 @@ pub fn section_keys(section: &str) -> &'static [&'static str] {
         "archetypes" => &["entity_type", "capabilities", "needs", "goals", "actions", "preferences"],
         "actors" => &["archetype", "entity", "knows", "location", "needs", "preferences", "groups", "profile", "sees"],
         "actor_runs" => &["until", "steps"],
-        "perception" => &["event_type", "subject", "predicate", "value", "confidence", "confidence_from", "recipients", "expires_after", "evidence_fields"],
+        "perception" => &["event_type", "subject", "predicate", "value", "confidence", "confidence_from", "recipients", "expires_after", "evidence_fields", "repeat"],
         "inference_rules" => &["premises", "output", "confidence_factor"],
         "belief_decay" => &["predicate", "archetype", "per_tick", "forget_at"],
         "collectives" => &["group", "leader", "score", "targets", "assigns", "speaks_for", "compulsory", "interval", "lease_ticks", "max_active", "per_target", "priority_class"],

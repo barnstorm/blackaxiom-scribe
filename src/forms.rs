@@ -739,6 +739,10 @@ fn perception() -> Value {
             done(field("recipients", "Who perceives it", "recipients", "Everyone the event may reach, or only those its payload names (still bounded by what each may see).")),
             done(with(field("expires_after", "Forgotten after (ticks)", "int", "Empty: the belief does not expire."), vec![("min", 0.into()), ("blank", true.into())])),
             done(field("evidence_fields", "Kept as evidence", "list", "Comma-separated payload fields recorded with the belief.")),
+            done(with(
+                field("repeat", "When it tells an actor what the actor already believes", "select", "Ignore suits a fact the world tells over and over (where a thing is, what it offers): nothing is remembered, and the actor is not disturbed."),
+                vec![("options", options(&[("remember", "remember it: the belief's tick and evidence follow"), ("ignore", "ignore it: nothing happens")])), ("def", s("remember"))],
+            )),
         ],
     )
 }
