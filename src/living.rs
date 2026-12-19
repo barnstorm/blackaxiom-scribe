@@ -517,7 +517,13 @@ fn world_value(s: &Session, q: nexus::SharedQuery) -> Option<Value> {
 
 /// The accounts an entity holds (or the one account named).
 fn accounts_of<'a>(world: &'a edict::World, who: &str) -> Vec<&'a edict::state::Account> {
-    world.state().accounts.values().filter(|a| a.id == who || a.owner == who).collect()
+    let Some(who) = world.state().label(who) else { return Vec::new() };
+    world.state().accounts.iter().filter(|a| a.id == who || a.owner == who).collect()
+}
+
+/// What those accounts hold of a resource together: nothing of one the world has never met.
+fn held_of(world: &edict::World, accounts: &[&edict::state::Account], resource: &str) -> i64 {
+    world.state().label(resource).map_or(0, |r| accounts.iter().map(|a| a.balance(r)).sum())
 }
 
 /// The goal each actor pursues, as the agency answers its state query.
@@ -543,7 +549,7 @@ pub(crate) fn read_state(s: &Session, q: &Value) -> Result<Value, String> {
             let who = if text(q, "account").is_empty() { need("entity")? } else { text(q, "account") };
             let resource = need("resource")?;
             let world = s.edict_world().ok_or("the session has no EDICT world to read a balance from")?;
-            accounts_of(world, who).iter().map(|a| a.balance(resource)).sum::<i64>().into()
+            held_of(world, &accounts_of(world, who), resource).into()
         }
         "goal" => goals_of(s).remove(need("actor")?).unwrap_or(Value::Null),
         "plan" => {
@@ -553,7 +559,7 @@ pub(crate) fn read_state(s: &Session, q: &Value) -> Result<Value, String> {
         "belief" => {
             let actor = need("actor")?;
             let split = animus::content::split_fact(need("fact")?);
-            split.and_then(|(subject, predicate)| s.animus_kernel().and_then(|k| k.beliefs.get(actor)).and_then(|b| b.beliefs.get(&(subject.to_string(), predicate.to_string())))).map_or(Value::Null, |b| b.value.clone())
+            split.and_then(|(subject, predicate)| s.animus_kernel().and_then(|k| k.beliefs.get(actor)).and_then(|b| b.belief(subject, predicate))).map_or(Value::Null, |b| b.value)
         }
         "development" => Value::List(developments(s).0.into_iter().filter(|i| text(q, "graph").is_empty() || text(i, "graph") == text(q, "graph")).collect()),
         other => return Err(format!("UNSUPPORTED_QUERY: {other:?} is not a state query (attribute, fact, balance, goal, plan, belief, development)")),
@@ -1189,7 +1195,7 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
             m.insert("world_events".into(), report.get("world_events").cloned().unwrap_or(Value::List(vec![])));
             m.insert("routed_requests".into(), report.get("routed_requests").cloned().unwrap_or(Value::List(vec![])));
             m.insert("kernel_events".into(), Value::List(k.event_log.iter().skip(start_events).map(|x| Value::map([("tick", x.tick.into()), ("entity", x.entity.as_str().into()), ("type", x.event_type.as_str().into()), ("why", x.reason_code.as_str().into())])).collect()));
-            let beliefs: Vec<Value> = k.beliefs.iter().map(|(actor, bs)| Value::map([("actor", actor.as_str().into()), ("beliefs", Value::Map(bs.beliefs.iter().map(|((s, p), b)| (format!("{s}.{p}").into(), json::encode(&(b.value.clone())).into())).collect()))])).collect();
+            let beliefs: Vec<Value> = k.beliefs.iter().map(|(actor, bs)| Value::map([("actor", actor.as_str().into()), ("beliefs", Value::Map(bs.beliefs().iter().map(|b| (format!("{}.{}", b.subject, b.predicate).into(), json::encode(&b.value).into())).collect()))])).collect();
             m.insert("beliefs".into(), Value::List(beliefs));
         }
         ticks.push(tick_row);
@@ -1440,16 +1446,16 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
             "belief" => {
                 // What an actor believes about fact (subject.predicate) at the end of the run.
                 let split = animus::content::split_fact(text(e, "fact"));
-                let belief = split.and_then(|(s, p)| kernel.and_then(|k| k.beliefs.get(text(e, "actor"))).and_then(|b| b.beliefs.get(&(s.to_string(), p.to_string()))));
-                let held = belief.map(|b| b.value.clone());
+                let belief = split.and_then(|(s, p)| kernel.and_then(|k| k.beliefs.get(text(e, "actor"))).and_then(|b| b.belief(s, p)));
+                let held = belief.as_ref().map(|b| b.value.clone());
                 let (expected, words) = wanted(e);
                 // What the belief was learned from: the world events its evidence names, else the world's changes of
                 // that attribute, else the tick the belief was last set.
-                let mut trace = belief.map(|b| named_events(&[&b.evidence])).unwrap_or_default();
+                let mut trace = belief.as_ref().map(|b| named_events(&[&b.evidence])).unwrap_or_default();
                 if let (true, Some((subject, predicate))) = (trace.is_empty(), split) {
                     trace = causes.events_where(|x| x.event_type == "entity.attribute_set" && pay(x, "entity").as_deref() == Some(subject) && pay(x, "key").as_deref() == Some(predicate));
                 }
-                if let (true, Some(b)) = (trace.is_empty(), belief) {
+                if let (true, Some(b)) = (trace.is_empty(), &belief) {
                     trace.push(reference(b.updated_tick, None, None, None));
                 }
                 Verdict { passed: holds(e, held.as_ref()), observed: held.unwrap_or(Value::Null), component: "agency", condition: format!("belief of {} about {} {words}", text(e, "actor"), text(e, "fact")), expected, trace }
@@ -1510,7 +1516,7 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
             "record_count" => {
                 // Records in one of the world's tables whose fields equal those in where.
                 let wanted = e.get("where").and_then(Value::as_map).cloned().unwrap_or_default();
-                let hits: Vec<&String> = world.state().recs(text(e, "table")).filter(|(_, r)| wanted.iter().all(|(k, v)| r.get(k) == Some(v))).map(|(id, _)| id).collect();
+                let hits: Vec<&str> = world.state().recs(text(e, "table")).filter(|(_, r)| wanted.iter().all(|(k, v)| r.get(k) == Some(v))).map(|(id, _)| id).collect();
                 let n = hits.len() as i64;
                 let said: Vec<String> = wanted.iter().map(|(k, v)| format!("{k} {}", v.as_str().map_or_else(|| json::encode(v), str::to_string))).collect();
                 let condition = format!("count of records in {}{} is {count_words}", text(e, "table"), if said.is_empty() { String::new() } else { format!(" where {}", said.join(", ")) });
@@ -1547,20 +1553,20 @@ fn run_session(doc: &Value, spec: &Value, folder: &str, world_id: &str, graphs: 
                 let held = ask(nexus::SharedQuery::WorldFact { predicate: predicate.into(), subject: Some(subject.into()) });
                 let (expected, words) = wanted(e);
                 // The world's events about the fact records of that subject and predicate (corrections included).
-                let records: Vec<&String> = world.state().recs("facts").filter(|(_, f)| text(f, "subject") == subject && text(f, "predicate") == predicate).map(|(id, _)| id).collect();
+                let records: Vec<&str> = world.state().recs("facts").filter(|(_, f)| text(f, "subject") == subject && text(f, "predicate") == predicate).map(|(id, _)| id).collect();
                 Verdict { passed: holds(e, held.as_ref()), observed: held.unwrap_or(Value::Null), component: "world", condition: format!("fact {subject} {predicate} {words}"), expected, trace: causes.events_where(|x| records.iter().any(|id| Causes::about(x, id))) }
             }
             "balance" => {
                 // What an entity holds of a resource over its accounts (or one account holds), as the world keeps it.
                 let (who, resource) = (if text(e, "account").is_empty() { text(e, "entity") } else { text(e, "account") }, text(e, "resource"));
                 let accounts = accounts_of(world, who);
-                let n: i64 = accounts.iter().map(|a| a.balance(resource)).sum();
+                let n = held_of(world, &accounts, resource);
                 let (expected, words) = match e.get("equals") {
                     Some(v) => (v.clone(), format!("equals {}", json::encode(v))),
                     None => (count, format!("is {count_words}")),
                 };
                 // The world's movements of that resource into and out of those accounts.
-                let trace = causes.events_where(|x| x.event_type.starts_with("resource.") && pay(x, "resource").as_deref() == Some(resource) && ["from", "to", "account"].iter().any(|k| pay(x, k).map_or(false, |a| accounts.iter().any(|acc| acc.id == a))));
+                let trace = causes.events_where(|x| x.event_type.starts_with("resource.") && pay(x, "resource").as_deref() == Some(resource) && ["from", "to", "account"].iter().any(|k| pay(x, k).and_then(|a| world.state().label(&a)).map_or(false, |a| accounts.iter().any(|acc| acc.id == a))));
                 Verdict { passed: e.get("equals").map_or(true, |w| *w == Value::Int(n)) && count_ok(e, n), observed: n.into(), component: "world", condition: format!("balance of {resource} held by {who} {words}"), expected, trace }
             }
             "goal" => {

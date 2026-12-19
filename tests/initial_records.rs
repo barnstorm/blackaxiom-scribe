@@ -177,8 +177,9 @@ fn the_receipts_are_the_only_difference_between_two_command_lists() {
     assert_ne!(a.state_hash(), b.state_hash(), "the receipts hold the command ids");
     assert_eq!(state_without_receipts(&a), state_without_receipts(&b));
     assert_eq!(history(&a), history(&b));
-    assert_eq!(a.state().accounts, b.state().accounts);
-    assert_eq!(a.state().records, b.state().records);
+    let accounts = |w: &edict::World| w.state().to_value().get("accounts").cloned().expect("the state holds its accounts");
+    assert_eq!(accounts(&a), accounts(&b));
+    assert_eq!(a.state().records_value(), b.state().records_value());
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -220,7 +221,7 @@ fn what_only_a_command_can_say_stays_in_setup() {
     let ids: Vec<String> = p.commands().into_iter().map(|i| i.operation_id).collect();
     assert_eq!(ids, ["initial:places:place:yard", "initial:individuals:individual:cal", "setup:society:setup:swear", "setup:society:setup:shout", "setup:society:setup:nameless"]);
     let w = p.instantiate(false).unwrap();
-    assert_eq!(w.state().entities["individual:cal"].attrs.get("sworn"), Some(&Value::Bool(true)));
+    assert_eq!(w.state().attr("individual:cal", "sworn"), Some(Value::Bool(true)));
     assert!(w.events().iter().any(|e| e.event_type == "example:opened"));
     assert!(w.state().rec("places", "place:1").is_some(), "the nameless place got an id from the world");
 }

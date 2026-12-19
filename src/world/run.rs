@@ -28,28 +28,30 @@ struct Snapshot {
 fn snapshot(w: &World) -> Snapshot {
     let st = w.state();
     let mut balances = BTreeMap::new();
-    for a in st.accounts.values() {
-        for r in a.balances.keys().chain(a.reserved.keys()) {
-            balances.insert((a.id.clone(), r.clone()), (a.balance(r), a.reserved.get(r).copied().unwrap_or(0)));
+    let name = |l| st.name(l).to_string();
+    for a in st.accounts.iter() {
+        for line in &a.lines {
+            balances.insert((name(a.id), name(line.resource)), (line.balance.unwrap_or(0), line.reserved.unwrap_or(0)));
         }
     }
     let mut attrs = BTreeMap::new();
-    for e in st.entities.values() {
-        for (k, v) in &e.attrs {
-            attrs.insert((e.id.clone(), k.to_string()), v.clone());
+    for e in st.entities.iter() {
+        let id = name(e.id);
+        for (k, v) in st.attrs(&id).unwrap_or_default() {
+            attrs.insert((id.clone(), k.to_string()), v);
         }
     }
     Snapshot {
         balances,
         attrs,
-        entities: st.entities.values().map(|e| (e.id.clone(), e.active)).collect(),
-        relationships: st.relationships.values().map(|r| (r.id.clone(), format!("{} {} → {}", r.kind, r.from, r.to))).collect(),
+        entities: st.entities.iter().map(|e| (name(e.id), e.active)).collect(),
+        relationships: st.relationships.iter().map(|r| (name(r.id), format!("{} {} → {}", name(r.kind), name(r.from), name(r.to)))).collect(),
     }
 }
 
 fn changes(before: &Snapshot, after: &Snapshot, w: &World) -> Vec<Value> {
     let mut out = Vec::new();
-    let owner = |acct: &str| w.state().accounts.get(acct).map_or(String::new(), |a| a.owner.clone());
+    let owner = |acct: &str| w.state().account(acct).map_or(String::new(), |a| w.state().name(a.owner).to_string());
     let keys: std::collections::BTreeSet<_> = before.balances.keys().chain(after.balances.keys()).cloned().collect();
     for k in keys {
         let (b, a) = (before.balances.get(&k).copied().unwrap_or((0, 0)), after.balances.get(&k).copied().unwrap_or((0, 0)));
@@ -137,7 +139,7 @@ fn conservation(w: &World) -> (Vec<Value>, bool) {
     let mut all = true;
     let mut out = Vec::new();
     for res in &w.content().resources {
-        let held: i64 = w.state().accounts.values().map(|a| a.balance(res)).sum();
+        let held: i64 = w.state().label(res).map_or(0, |r| w.state().accounts.unordered().map(|a| a.balance(r)).sum());
         let (p, c) = (produced.get(res).copied().unwrap_or(0), consumed.get(res).copied().unwrap_or(0));
         let ok = held == p - c;
         all &= ok;
@@ -148,14 +150,15 @@ fn conservation(w: &World) -> (Vec<Value>, bool) {
 
 fn final_state(w: &World) -> Value {
     let st = w.state();
-    let ints = |m: &BTreeMap<String, i64>| Value::Map(m.iter().map(|(k, v)| (k.into(), Value::Int(*v))).collect());
+    let name = |l| Value::from(&*st.name(l));
+    let ints = |a: &edict::state::Account, of: fn(&edict::state::Line) -> Option<i64>| Value::Map(a.lines.iter().filter_map(|l| Some(((&*st.name(l.resource)).into(), Value::Int(of(l)?)))).collect());
     Value::map([
         (
             "entities",
             Value::List(
                 st.entities
-                    .values()
-                    .map(|e| Value::map([("id", e.id.as_str().into()), ("type", e.etype.as_str().into()), ("active", e.active.into()), ("attrs", Value::Map(e.attrs.clone().into()))]))
+                    .iter()
+                    .map(|e| Value::map([("id", name(e.id)), ("type", name(e.etype)), ("active", e.active.into()), ("attrs", Value::Map(st.attrs(&st.name(e.id)).unwrap_or_default().into()))]))
                     .collect(),
             ),
         ),
@@ -163,8 +166,8 @@ fn final_state(w: &World) -> Value {
             "accounts",
             Value::List(
                 st.accounts
-                    .values()
-                    .map(|a| Value::map([("id", a.id.as_str().into()), ("owner", a.owner.as_str().into()), ("balances", ints(&a.balances)), ("held", ints(&a.reserved))]))
+                    .iter()
+                    .map(|a| Value::map([("id", name(a.id)), ("owner", name(a.owner)), ("balances", ints(a, |l| l.balance)), ("held", ints(a, |l| l.reserved))]))
                     .collect(),
             ),
         ),
@@ -172,8 +175,8 @@ fn final_state(w: &World) -> Value {
             "relationships",
             Value::List(
                 st.relationships
-                    .values()
-                    .map(|r| Value::map([("id", r.id.as_str().into()), ("kind", r.kind.as_str().into()), ("from", r.from.as_str().into()), ("to", r.to.as_str().into())]))
+                    .iter()
+                    .map(|r| Value::map([("id", name(r.id)), ("kind", name(r.kind)), ("from", name(r.from)), ("to", name(r.to))]))
                     .collect(),
             ),
         ),

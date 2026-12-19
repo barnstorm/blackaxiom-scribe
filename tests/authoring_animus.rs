@@ -359,7 +359,7 @@ impl animus::WorldProvider for TestWorld {
 
 /// What `actor` believes of `subject.predicate`: (value, confidence, expiry tick).
 fn belief(k: &animus::AnimusKernel, actor: &str, subject: &str, predicate: &str) -> Option<(Value, i64, Option<i64>)> {
-    k.beliefs[actor].beliefs.get(&(subject.to_string(), predicate.to_string())).map(|b| (b.value.clone(), b.confidence, b.expiry_tick))
+    k.beliefs[actor].belief(subject, predicate).map(|b| (b.value, b.confidence, b.expiry_tick))
 }
 
 /// SC-01.T1 and T2 for sensor rules and inference rules (ANIMUS spec 8: "Implement sensor providers"; "An inference
@@ -425,7 +425,7 @@ fn sensor_and_inference_rules_are_made_in_the_page_and_run_on_animus_alone() {
     };
     let k = run(&pkg);
     assert_eq!(belief(&k, "agent:a", "agent:b", "insulted_me"), Some((Value::Bool(true), 700, Some(7))), "perceived at the rule's confidence, forgotten 6 ticks on");
-    let evidence = &k.beliefs["agent:a"].beliefs[&("agent:b".to_string(), "insulted_me".to_string())].evidence;
+    let evidence = k.beliefs["agent:a"].belief("agent:b", "insulted_me").expect("perceived").evidence;
     assert_eq!((evidence.get("rule"), evidence.get("by")), (Some(&Value::from("perception:insult")), Some(&Value::from("agent:b"))), "{evidence:?}");
     assert_eq!(belief(&k, "agent:b", "agent:b", "insulted_me"), None, "the payload does not name agent:b, so it perceives nothing");
     assert_eq!(belief(&k, "agent:a", "agent:b", "enemy"), Some((Value::Bool(true), 560, None)), "concluded at 700 x 800 / 1000");

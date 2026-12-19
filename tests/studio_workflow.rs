@@ -133,7 +133,7 @@ fn exported_package_loads_with_the_runtime_alone() {
     let raw = std::fs::read_to_string(&files[0]).unwrap();
     let pkg = WorldPackage::from_value(&json::parse(&raw).unwrap()).unwrap();
     let w = pkg.instantiate(false).unwrap();
-    assert_eq!(w.state().accounts["account:store:north"].balance("example:widget"), 12);
+    assert_eq!(w.state().balance("account:store:north", "example:widget"), 12);
     assert_eq!(w.state().relationships.len(), 2);
     assert_eq!(pkg.package_hash(), compile(&p.doc).package.unwrap().package_hash());
     let symbols = json::parse(&std::fs::read_to_string(&files[1]).unwrap()).unwrap();

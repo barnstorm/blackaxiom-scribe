@@ -39,7 +39,7 @@ fn a_world_starts_with_its_society() {
     let st = w.state();
     assert_eq!(st.rec("offices", "office:reeve").and_then(|o| o.get("holder")).cloned(), Some("individual:reeve".into()));
     assert!(st.rec("beliefs", "belief:individual:clerk:fact:key").is_some());
-    assert_eq!(st.entities["individual:reeve"].attrs.get("sworn"), Some(&Value::Bool(true)), "core commands work too");
+    assert_eq!(st.attr("individual:reeve", "sworn"), Some(Value::Bool(true)), "core commands work too");
     let page = w.query(&Value::map([("kind", "records".into()), ("collection", "individuals".into())]), &Observer::unrestricted("t")).unwrap();
     assert_eq!(page.items.len(), 2);
 }

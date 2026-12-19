@@ -276,9 +276,9 @@ fn an_individual_shows_its_record_beside_its_attributes() {
     a.step_tick(2, 1000).unwrap();
     let world = a.edict_world().unwrap();
     let st = world.state();
-    let e = st.entities.get("individual:ana").expect("the individual is an entity");
-    assert_eq!(e.attrs.get("trade"), Some(&"net-mender".into()), "{:?}", e.attrs);
-    let rec = st.records.iter().find_map(|(_, recs)| recs.get("individual:ana")).expect("its society record");
+    let attrs = st.attrs("individual:ana").expect("the individual is an entity");
+    assert_eq!(attrs.get("trade"), Some(&"net-mender".into()), "{attrs:?}");
+    let rec = st.rec("individuals", "individual:ana").expect("its society record");
     assert_eq!(rec.get("display_name"), Some(&"Ana Holt".into()), "{rec:?}");
     assert_eq!(rec.get("status"), Some(&"active".into()), "{rec:?}");
     let _ = std::fs::remove_dir_all(&dir);

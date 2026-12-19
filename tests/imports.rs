@@ -315,7 +315,7 @@ fn a_project_imports_two_packages_with_shared_dependencies_and_exports_a_locked_
 
     // The world package holds what the imported definitions say exists: EDICT alone gives the farm its grain.
     let world = edict::WorldPackage::from_value(&read(&dist.join("farm.edictpack.json"))).unwrap().instantiate(false).unwrap();
-    assert_eq!(world.state().accounts["account:farm:north"].balance("shared:grain"), 5);
+    assert_eq!(world.state().balance("account:farm:north", "shared:grain"), 5);
 
     // The same through the command line, which is how a project is built without the studio: `scribe validate`,
     // `scribe export` and `scribe lock` on the same document and import folders in another place give the same
@@ -635,7 +635,7 @@ fn rebuilding_from_identical_content_and_lock_produces_identical_hashes_and_load
     // The farmer gathers (an imported capability, an imported event type), the rule sells two sacks of the imported
     // resource each time, and nothing is made or lost.
     let st = s.edict_world().unwrap().state();
-    let (farm, stall) = (st.accounts["account:farm:north"].balance("shared:grain"), st.accounts["account:stall:one"].balance("shared:grain"));
+    let (farm, stall) = (st.balance("account:farm:north", "shared:grain"), st.balance("account:stall:one", "shared:grain"));
     assert!(stall >= 2 && stall % 2 == 0 && farm + stall == 5, "the farmer gathered and the rule sold it: farm {farm}, stall {stall}");
     let narrative = s.query("narrative", &Value::map([])).unwrap();
     let instances = list(&narrative, "items")[0].get("instances").and_then(Value::as_map).cloned().unwrap();

@@ -1283,10 +1283,10 @@ fn duel(wp: &edict::WorldPackage) -> (bool, Vec<String>, Vec<String>, i64, Strin
         assert_eq!(rc.status, nexus::Status::Completed, "{} {:?}: {}", rc.operation_id, rc.code, rc.message);
     }
     let status = w.state().rec("pending_ops", "op:1").and_then(|o| o.get("status")).and_then(Value::as_str).unwrap_or("").to_string();
-    let sparks = w.state().accounts["account:player:a"].balance("duel:spark");
+    let sparks = w.state().balance("account:player:a", "duel:spark");
     w.submit_command(&intent("cap", "core:set_attr", Value::map([("entity", "creature:y".into()), ("key", "endurance".into()), ("value", 11.into())]))).unwrap();
     w.step().unwrap();
-    let cap_refused = w.command_status("cap").unwrap().status != nexus::Status::Completed && w.state().entities["creature:y"].attrs["endurance"] == Value::Int(5);
+    let cap_refused = w.command_status("cap").unwrap().status != nexus::Status::Completed && w.state().attr_of("creature:y", "endurance") == Value::Int(5);
     (shuffle_refused, items(&w, "field:1"), items(&w, "discard:1"), sparks, status, cap_refused, hand)
 }
 
@@ -1520,8 +1520,8 @@ fn strike(id: &str, target: &str, amount: i64) -> nexus::Intent {
 
 /// (balance, reserved, available) of player a's sparks.
 fn sparks(w: &edict::World) -> (i64, i64, i64) {
-    let a = &w.state().accounts["account:player:a"];
-    (a.balance("duel:spark"), a.reserved.get("duel:spark").copied().unwrap_or(0), a.available("duel:spark"))
+    let (st, a, spark) = (w.state(), "account:player:a", "duel:spark");
+    (st.balance(a, spark), st.reserved(a, spark).unwrap_or(0), st.available(a, spark))
 }
 
 fn completed(w: &mut edict::World, intents: &[nexus::Intent]) {
@@ -1595,7 +1595,7 @@ fn an_operation_class_that_reserves_its_cost_is_made_in_the_page_and_run_on_edic
     assert_eq!(op_status(&w, "op:1"), "completed");
     assert_eq!(sparks(&w), (3, 0, 3), "the completed strike is settled from its reservation");
     assert_eq!((items(&w, "field:1"), items(&w, "discard:1")), (vec!["creature:y".to_string()], vec!["creature:x".to_string()]), "the strike resolved and the fallen creature was moved");
-    assert_eq!(w.state().entities["creature:y"].attrs["endurance"], Value::Int(5), "the cancelled strike did nothing");
+    assert_eq!(w.state().attr_of("creature:y", "endurance"), Value::Int(5), "the cancelled strike did nothing");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

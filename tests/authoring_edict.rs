@@ -363,9 +363,9 @@ fn world_actions_are_made_and_edited_in_the_page_and_run_on_edict_alone() {
     assert!(ada.event_refs.len() >= 3, "the command's event and both effects' are the decision's: {:?}", ada.event_refs);
     let ben = w.command_status("auto:1:individual:2:local:sell").unwrap();
     assert_eq!((ben.status, ben.code), (nexus::Status::Failed, Some(nexus::ErrorCode::PreconditionFailed)), "{ben:?}");
-    assert_eq!(w.state().entities["individual:1"].attrs.get("sold"), Some(&Value::Bool(true)), "the action's own effect committed with it");
-    assert_eq!(w.state().entities["individual:3"].attrs.get("bought"), Some(&Value::Bool(true)), "its second effect too");
-    assert_eq!(w.state().entities["individual:2"].attrs.get("sold"), Some(&Value::Bool(false)), "nothing of the refused sale");
+    assert_eq!(w.state().attr("individual:1", "sold"), Some(Value::Bool(true)), "the action's own effect committed with it");
+    assert_eq!(w.state().attr("individual:3", "bought"), Some(Value::Bool(true)), "its second effect too");
+    assert_eq!(w.state().attr("individual:2", "sold"), Some(Value::Bool(false)), "nothing of the refused sale");
     assert_eq!(w.projection("local:ada_sold"), Value::Bool(true), "the projection reads the individual's attribute");
     // The buyer gone, sell is not permitted to anyone: from tick 2 both actors haggle, by its default event type.
     w.step().unwrap();
@@ -380,7 +380,7 @@ fn world_actions_are_made_and_edited_in_the_page_and_run_on_edict_alone() {
     let refused = w.command_status("host:sell:2").unwrap();
     assert_eq!((refused.status, refused.code), (nexus::Status::Failed, Some(nexus::ErrorCode::PreconditionFailed)), "{refused:?}");
     assert_eq!(at(&w, 3), [pair("local:haggle", "individual:1"), pair("local:haggle", "individual:2")], "only the two decisions: {:?}", &w.events()[events..]);
-    assert_eq!(w.state().entities["individual:2"].attrs.get("sold"), Some(&Value::Bool(false)));
+    assert_eq!(w.state().attr("individual:2", "sold"), Some(Value::Bool(false)));
 
     // An edit in the page: haggle is worth more, and equal intents rotate.
     let steps = vec![view("Behaviour"), pick("world_action", "local:haggle"), set("fm.expected_benefit", "10"), package(), set("pk.intent_order", "rotating")];
@@ -593,7 +593,7 @@ fn society_records_and_setup_commands_are_made_in_the_page_and_reached_by_edict_
     assert_eq!((field(&grant, "subject"), field(&grant, "action"), field(&grant, "effect"), field(&grant, "scope")), (Value::from("office:1"), Value::from("core:transfer"), Value::from("allow"), Value::from("market")));
     assert_eq!((field(&rec("channels", "channel:1"), "delay"), field(&rec("channels", "channel:1"), "reliability")), (Value::Int(2), Value::Int(1000)));
     assert_eq!(field(&rec("external_tasks", "external_task:1"), "kind"), Value::from("inspect"));
-    assert_eq!(st.entities["individual:2"].attrs.get("mood"), Some(&Value::from("calm")), "the setup command ran");
+    assert_eq!(st.attr("individual:2", "mood"), Some(Value::from("calm")), "the setup command ran");
 
     // The world runs on them: Ada tells Ben what she knows over the channel at tick 2; it reaches him two ticks on.
     let tell = host_command("host:tell", "core:transmit_information", json::parse(r#"{"channel": "channel:1", "sender": "individual:1", "recipient": "individual:2", "fact": "fact:1", "confidence": 600}"#).unwrap());
@@ -1078,16 +1078,16 @@ fn every_society_parameter_control_writes_what_edict_reads() {
     assert_eq!(ada.get("tags"), Some(&parse(r#"["trader", "local"]"#)));
     assert_eq!(ada.get("capabilities"), Some(&parse(r#"["ordering"]"#)));
     // The entity of the project's own type, with its attributes; the new relationship and the removed one.
-    let east = &st.entities["store:east"];
-    assert_eq!((east.etype.as_str(), east.attrs.get("region"), east.attrs.get("reorder_point")), ("example:store", Some(&Value::from("east")), Some(&Value::Int(4))));
-    let rel = &st.relationships["rel:acme_east"];
-    assert_eq!((rel.kind.as_str(), rel.from.as_str(), rel.to.as_str()), ("example:supplies", "supplier:acme", "store:east"));
-    assert!(!st.relationships.contains_key("rel:acme_south"), "the unrelate setup command removed it");
-    assert!(st.relationships.contains_key("rel:acme_north"));
+    let east = st.entity("store:east").expect("the store");
+    assert_eq!((&*st.name(east.etype), st.attr("store:east", "region"), st.attr("store:east", "reorder_point")), ("example:store", Some(Value::from("east")), Some(Value::Int(4))));
+    let rel = st.relationship("rel:acme_east").expect("the new relationship");
+    assert_eq!((&*st.name(rel.kind), &*st.name(rel.from), &*st.name(rel.to)), ("example:supplies", "supplier:acme", "store:east"));
+    assert!(st.relationship("rel:acme_south").is_none(), "the unrelate setup command removed it");
+    assert!(st.relationship("rel:acme_north").is_some());
     // The transfer between accounts, and the reservation the task holds.
-    assert_eq!(st.accounts["account:store:south"].balance("example:widget"), 10);
-    assert_eq!(st.accounts["account:supplier:acme"].balance("example:widget"), 93);
-    assert_eq!((st.accounts["account:store:north"].balance("example:widget"), st.accounts["account:store:north"].available("example:widget")), (12, 10));
+    assert_eq!(st.balance("account:store:south", "example:widget"), 10);
+    assert_eq!(st.balance("account:supplier:acme", "example:widget"), 93);
+    assert_eq!((st.balance("account:store:north", "example:widget"), st.available("account:store:north", "example:widget")), (12, 10));
     assert_eq!(rec("external_tasks", "external_task:1").get("reservations"), Some(&parse(r#"[{"account": "account:store:north", "resource": "example:widget", "quantity": 2}]"#)));
     // The event the setup emitted, with its subjects.
     let restocked: Vec<Vec<String>> = w.events().iter().filter(|e| e.event_type == "example:restocked").map(|e| e.subject_ids.clone()).collect();
@@ -1120,7 +1120,7 @@ fn every_society_parameter_control_writes_what_edict_reads() {
     // Tick 3: the task expires and its reservation is released.
     w.step().unwrap();
     assert_eq!(w.state().rec("external_tasks", "external_task:1").and_then(|t| t.get("status")).cloned(), Some(Value::from("expired")));
-    assert_eq!(w.state().accounts["account:store:north"].available("example:widget"), 12);
+    assert_eq!(w.state().available("account:store:north", "example:widget"), 12);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1210,7 +1210,7 @@ fn an_expiry_authored_in_the_page_runs_on_edict_alone() {
 
     let mut w = pkg.instantiate(false).unwrap();
     let start = w.tick();
-    let bal = |w: &edict::World, holder: &str| w.state().accounts[&format!("account:{holder}")].balance("example:widget");
+    let bal = |w: &edict::World, holder: &str| w.state().balance(&format!("account:{holder}"), "example:widget");
     // Tick start+1: the host moves 10 from the supplier to the south store; that quantity is a fresh credit there.
     w.submit_command(&host_command("host:refill", "core:transfer", parse_v(r#"{"from": "account:supplier:acme", "to": "account:store:south", "resource": "example:widget", "quantity": 10}"#))).unwrap();
     let mut seen = vec![(w.tick(), bal(&w, "supplier:acme"), bal(&w, "store:north"), bal(&w, "store:south"))];
