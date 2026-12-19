@@ -1,6 +1,7 @@
 [package]
 name = "blackaxiom-scribe"
 version = "0.1.0"
+license = "MIT"
 edition = "2021"
 description = "SCRIBE: Conditional Narrative Graph Authoring Studio (authoring core, schema service, deterministic compiler, binary IR, analysis, scenario runner, debugger, and cng CLI)"
 
