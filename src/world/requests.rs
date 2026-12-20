@@ -1,0 +1,247 @@
+//! What a project asks its world to do, read against what that world accepts: a scenario's and a living run's steps,
+//! the commands a living run's stand-in host submits, and the world action an actor's action performs.
+//!
+//! The world looks a command up among its own compiled actions first and among the built-in commands second (EDICT
+//! `World::admit`). So does this check, with the same definitions: the compiled [`ActionDef`] and its declared
+//! parameter types, or `Op::parse`. It asks only what can be known before the run. Whether a precondition holds is the
+//! world's to say when the step runs, so a well-formed request that will be refused gives no finding.
+
+use super::compile::{Diagnostic, Severity, ENGINE_REFUSED};
+use crate::workspace::{list, text, uses};
+use edict::{ops::Op, schema, ActionDef, Content};
+use nexus::{json, ErrorCode, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The one parameter every command may carry that its definition does not name: the event that led to it (EDICT 20).
+const CAUSE: &str = "cause_event_id";
+
+/// Something wrong with a request, at a field of it (`command`, `params`, `params/<name>`).
+struct Fault {
+    field: String,
+    /// The world refuses the request as it is written. Otherwise the world takes it, and nothing reads the part named.
+    refused: bool,
+    code: &'static str,
+    message: String,
+    repair: Option<String>,
+}
+
+pub(super) struct Requests<'a> {
+    actions: BTreeMap<&'a str, &'a ActionDef>,
+    /// The actions as the author wrote them: `inputs` is the author's list, which EDICT does not keep.
+    authored: BTreeMap<&'a str, &'a Value>,
+    /// Actions an imported package defines: a signature here, with nothing to carry it out (`imports`).
+    imported: BTreeSet<&'a str>,
+}
+
+impl<'a> Requests<'a> {
+    pub(super) fn new(doc: &'a Value, content: Option<&'a Content>) -> Self {
+        Requests {
+            actions: content.into_iter().flat_map(|c| &c.actions).map(|a| (a.id.as_str(), &**a)).collect(),
+            authored: list(doc, "world_actions").iter().map(|a| (text(a, "id"), a)).collect(),
+            imported: crate::imports::resolved_files(doc).iter().flat_map(|f| list(f, "symbols")).filter(|s| text(s, "kind") == "action").map(|s| text(s, "id")).collect(),
+        }
+    }
+
+    /// `filled`: the parameters are a template whose `$actor` and `{name}` values are filled in when it is used.
+    fn faults(&self, command: &str, params: &Value, filled: bool) -> Vec<Fault> {
+        if let Some(a) = self.actions.get(command) {
+            return self.action_faults(a, params, filled);
+        }
+        // An action that did not compile is reported at its definition.
+        if self.authored.contains_key(command) {
+            return Vec::new();
+        }
+        let built_in = schema::command(command);
+        if filled && built_in.is_some() {
+            let missing = |name: &str| params.get(name).is_none();
+            return built_in.into_iter().flat_map(|c| c.params).filter(|p| p.required && missing(p.name)).map(|p| Fault {
+                field: format!("params/{}", p.name),
+                refused: true,
+                code: "MISSING_FIELD",
+                message: format!("{command} needs {:?}", p.name),
+                repair: None,
+            }).collect();
+        }
+        let Err(e) = Op::parse(command, params) else { return Vec::new() };
+        let Some(spec) = built_in else {
+            let (message, repair) = if self.imported.contains(command) {
+                (
+                    format!("{command} is defined by an imported package, which brings its name and parameters and not what carries it out, so this project's world cannot run it"),
+                    Some("test it in the package that owns it, or define a world action here".to_string()),
+                )
+            } else {
+                let known = self.actions.keys().copied().chain(schema::CORE_COMMANDS.iter().chain(schema::SOCIETY_COMMANDS).chain(schema::GENERAL_COMMANDS).map(|c| c.command));
+                (
+                    format!("the world has no command {command:?}: it is neither a world action of this project nor a built-in command"),
+                    Some(closest(command, known).map_or("define it under world_actions".to_string(), |c| format!("write {c:?}, or define {command:?} under world_actions"))),
+                )
+            };
+            return vec![Fault { field: "command".into(), refused: true, code: "UNKNOWN_COMMAND", message, repair }];
+        };
+        // The built-in's own parser names the parameter it refuses in its message.
+        let field = spec.params.iter().find(|p| e.message.contains(&format!("{:?}", p.name))).map_or("params".to_string(), |p| format!("params/{}", p.name));
+        vec![Fault { field, refused: true, code: ENGINE_REFUSED, message: format!("the world refuses this as written: {}", e.message), repair: None }]
+    }
+
+    fn action_faults(&self, a: &ActionDef, params: &Value, filled: bool) -> Vec<Fault> {
+        let id = &a.id;
+        let mut out = Vec::new();
+        let Value::Map(given) = params else {
+            return vec![Fault { field: "params".into(), refused: true, code: "INVALID_PARAMS", message: format!("the parameters of {id} are an object, not {}", json::encode(params)), repair: None }];
+        };
+        let authored = self.authored.get(id.as_str()).copied().unwrap_or(&Value::Null);
+        let inputs: BTreeSet<&str> = list(authored, "inputs").iter().filter_map(Value::as_str).collect();
+        let known: BTreeSet<&str> = inputs.iter().copied().chain(a.parameter_types.keys().map(String::as_str)).chain(a.targets.iter().map(|t| t.parameter.as_str())).chain(["actor_id", CAUSE]).collect();
+        let mut extra: Vec<&str> = given.iter().map(|(k, _)| k.as_str()).filter(|k| !known.contains(k)).collect();
+        // Work out of the world's own declaration, as it does when the request runs (EDICT 14.2 "Parameter types").
+        for (name, kind) in &a.parameter_types {
+            let field = format!("params/{name}");
+            match given.get(name.as_str()) {
+                Some(v) if kind.holds(v) || filled && is_template(v) => {}
+                Some(v) => out.push(Fault {
+                    field,
+                    refused: true,
+                    code: "INVALID_PARAMS",
+                    message: format!("{name} of {id} is declared {}, and {} is not", text(authored.get("parameter_types").unwrap_or(&Value::Null), name), json::encode(v)),
+                    repair: None,
+                }),
+                None if a.parameters.contains_key(name) => {}
+                None => out.push(missing(id, name, true, &mut extra)),
+            }
+        }
+        // What the author says an intent supplies and gave no type: the world does not refuse its absence, it reads it
+        // as unknown.
+        for name in inputs.iter().filter(|n| **n != "actor_id" && !a.parameter_types.contains_key(**n) && !a.parameters.contains_key(**n) && given.get(**n).is_none()) {
+            out.push(missing(id, name, false, &mut extra));
+        }
+        if authored.get("inputs").is_some() {
+            for name in extra {
+                out.push(Fault { field: format!("params/{name}"), refused: false, code: "UNKNOWN_REFERENCE", message: format!("{id} has no parameter {name:?}"), repair: None });
+            }
+        }
+        out
+    }
+}
+
+/// A parameter that is not there. When one is there under nearly its name, that is the one mistake, and the finding is
+/// at it.
+fn missing(id: &str, name: &str, refused: bool, extra: &mut Vec<&str>) -> Fault {
+    let effect = if refused { "so the world refuses it" } else { "which the world then reads as unknown" };
+    match closest(name, extra.iter().copied()).map(str::to_string) {
+        Some(misspelt) => {
+            extra.retain(|k| *k != misspelt);
+            Fault {
+                field: format!("params/{misspelt}"),
+                refused,
+                code: "UNKNOWN_REFERENCE",
+                message: format!("{id} has no parameter {misspelt:?} and does not get {name:?}, {effect}"),
+                repair: Some(format!("write {name:?}")),
+            }
+        }
+        None => Fault { field: format!("params/{name}"), refused, code: "MISSING_FIELD", message: format!("{id} does not get {name:?}, {effect}"), repair: None },
+    }
+}
+
+fn is_template(v: &Value) -> bool {
+    v.as_str().is_some_and(|s| s.starts_with('$') || s.contains('{'))
+}
+
+/// The name an author most likely meant: the nearest, when it is near.
+fn closest<'n>(name: &str, known: impl Iterator<Item = &'n str>) -> Option<&'n str> {
+    known.map(|k| (distance(name, k), k)).filter(|(d, _)| *d <= (name.chars().count() / 4).clamp(1, 3)).min().map(|(_, k)| k)
+}
+
+/// The edits between two names: a letter added, dropped or changed, or two neighbours swapped.
+fn distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut d = vec![vec![0; b.len() + 1]; a.len() + 1];
+    for i in 0..=a.len() {
+        for j in 0..=b.len() {
+            d[i][j] = if i == 0 || j == 0 {
+                i + j
+            } else {
+                let mut least = (d[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1])).min(d[i - 1][j] + 1).min(d[i][j - 1] + 1);
+                if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                    least = least.min(d[i - 2][j - 2] + 1);
+                }
+                least
+            };
+        }
+    }
+    d[a.len()][b.len()]
+}
+
+fn params_of(request: &Value) -> Value {
+    request.get("params").cloned().unwrap_or_else(|| Value::map([]))
+}
+
+impl Requests<'_> {
+    /// A scenario step. One that expects the world to refuse a malformed request says so by its code
+    /// (`"expect_code": "INVALID_SCHEMA"`), and the run proves it: that is no mistake. One that expects any refusal at
+    /// all is warned, because a misspelling would meet it too. `true` when the request is one the world can read.
+    pub(super) fn step(&self, step: &Value, path: &str, out: &mut Vec<Diagnostic>) -> bool {
+        let faults = self.faults(text(step, "command"), &params_of(step), false);
+        let readable = !faults.iter().any(|f| f.refused);
+        let refusal_expected = matches!(text(step, "expect"), "failed" | "rejected");
+        let code = text(step, "expect_code");
+        for mut f in faults {
+            let mut severity = if f.refused { Severity::Error } else { Severity::Warning };
+            if f.refused && refusal_expected && code == ErrorCode::InvalidSchema.as_str() {
+                continue;
+            }
+            if f.refused && refusal_expected && code.is_empty() {
+                severity = Severity::Warning;
+                f.message += ". The step expects any refusal, so this mistake would pass for the one it tests";
+                f.repair = Some(match f.repair {
+                    Some(r) => format!("{r}; or, if a malformed request is the test, give it \"expect_code\": \"INVALID_SCHEMA\""),
+                    None => "correct it, or, if a malformed request is the test, give the step \"expect_code\": \"INVALID_SCHEMA\"".into(),
+                });
+            }
+            out.push(f.at(path, severity));
+        }
+        readable
+    }
+
+    /// The living runs' requests, and the world action each actor's action performs. None of them can say it expects to
+    /// be malformed: a refused step ends a living run, and an actor's malformed intent is refused every time.
+    pub(super) fn rest(&self, doc: &Value, out: &mut Vec<Diagnostic>) {
+        let mut wrong_kind = Vec::new();
+        let mut check = |request: &Value, filled: bool, path: &str| {
+            for f in self.faults(text(request, "command"), &params_of(request), filled) {
+                let severity = if f.refused { Severity::Error } else { Severity::Warning };
+                out.push(f.at(path, severity));
+            }
+        };
+        for run in list(doc, "living_runs") {
+            let path = format!("living_runs/{}", text(run, "id"));
+            for (i, step) in list(run, "steps").iter().enumerate() {
+                let path = format!("{path}/steps/#{i}");
+                match text(step, "kind") {
+                    "" | "command" => check(step, false, &path),
+                    "claim" | "release" | "demand" => {}
+                    other => wrong_kind.push(Diagnostic::new(Severity::Error, "editor", "INVALID_FIELD", format!("{path}/kind"), format!("a step is a command, claim, release or demand, not {other:?}"))),
+                }
+            }
+            for (action, how) in run.get("host").and_then(|h| h.get("actions")).and_then(Value::as_map).into_iter().flatten() {
+                for (i, command) in list(how, "commands").iter().enumerate() {
+                    check(command, true, &format!("{path}/host/actions/{action}/commands/#{i}"));
+                }
+            }
+        }
+        if uses(doc, "actors") {
+            for a in list(doc, "actions") {
+                // Only a project's own action: the actors' view reports an unknown command and a built-in's parameters.
+                if let Some(p) = a.get("performs").filter(|p| self.actions.contains_key(text(p, "command"))) {
+                    check(p, true, &format!("actions/{}/performs", text(a, "id")));
+                }
+            }
+        }
+        out.append(&mut wrong_kind);
+    }
+}
+
+impl Fault {
+    fn at(self, path: &str, severity: Severity) -> Diagnostic {
+        Diagnostic { repair: self.repair, ..Diagnostic::new(severity, "editor", self.code, format!("{path}/{}", self.field), self.message) }
+    }
+}

@@ -937,7 +937,7 @@ function selectIn(fk, value, options, onchange, attrs) {
   if (value !== undefined && value !== null && value !== "" && !opts.some((o) => o[0] === value)) opts.push([value, (attrs && attrs.missing ? attrs.missing(value) : value + "  (not defined)")]);
   return h("select", Object.assign({ "data-fk": fk, onchange: (e) => onchange(e.target.value) }, attrs || {}), opts.map((o) => h("option", { value: o[0], selected: o[0] === value }, o[1])));
 }
-function diagList(prefix) { return diagsFor(prefix).map((d) => h("div", { class: "diag " + d.severity, title: "Reported by the " + d.source }, d.message, h("span", { class: "muted" }, "  · " + d.source))); }
+function diagList(prefix) { return diagsFor(prefix).map((d) => h("div", { class: "diag " + d.severity, title: "Reported by the " + d.source }, d.message, d.repair ? h("span", { class: "muted" }, "  Repair: " + d.repair) : null, h("span", { class: "muted" }, "  · " + d.source))); }
 function removeButton(text) { return h("button", { onclick: removeSelected, style: "margin-top:6px" }, text); }
 
 // Updates one definition found by id; `rename` rewrites references when the id changes.
@@ -1328,7 +1328,7 @@ function drawerProblems() {
   if (!S.diagnostics.length) return h("p", { class: "muted" }, "No problems. Everything compiled and was checked on the engine runtimes.");
   return h("table", {}, h("tr", {}, h("th", {}, ""), h("th", {}, "Where"), h("th", {}, "Problem"), h("th", {}, "Reported by")),
     S.diagnostics.map((d) => h("tr", {}, h("td", {}, h("span", { class: "chip " + (d.severity === "error" ? "err" : ""), style: d.severity === "error" ? "" : "background:var(--warn-bg);color:var(--warn)" }, d.severity)),
-      h("td", {}, h("span", { class: "lnk mono", onclick: () => goTo(d.path) }, d.path)), h("td", {}, d.message),
+      h("td", {}, h("span", { class: "lnk mono", onclick: () => goTo(d.path) }, d.path)), h("td", {}, d.message, d.repair ? h("div", { class: "muted" }, "Repair: " + d.repair) : null),
       h("td", { class: "muted" }, d.source === "runtime" ? (d.path.startsWith("graphs") ? "OMEN runtime" : /^(needs|goals|actions|actors)/.test(d.path) ? "ANIMUS runtime" : "EDICT runtime") : "editor check"))));
 }
 function drawerInstances() {

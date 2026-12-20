@@ -235,6 +235,7 @@ fn a_project_imports_two_packages_with_shared_dependencies_and_exports_a_locked_
     let doc = farm();
     let b = scribe::build_in(Some(&dir), &doc);
     assert_eq!(b.errors(), 0, "{:?}", b.diagnostics());
+    assert!(!b.diagnostics().iter().any(|d| d.path.starts_with("imports/")), "an import's own fields are read: {:?}", b.diagnostics());
     assert!(b.unresolved.is_empty(), "every name the three engines use resolves: {:?}", b.unresolved);
     assert!(b.imports.findings.is_empty(), "{:?}", b.imports.findings);
     // NEXUS's registry resolved the set: the shared dependency once, before the two packages that need it.
@@ -845,4 +846,41 @@ fn clearing_all_imports_of_a_locked_project_reports_lock_mismatch_until_relocked
     assert_eq!(changed_pkgs, ["shared:base", "shared:harvest", "shared:market"], "{relocked:?}");
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// An imported action is a signature (its effects stay with its owner), so the world of the project that imports it
+/// cannot run it, and the step that asks for it says so. The package that owns it runs it.
+#[test]
+fn a_step_that_names_an_imported_action_is_told_where_the_action_runs() {
+    let root = temp_dir("action");
+    let owner = parse(
+        r#"{"format": "scribe.project", "format_version": 1,
+            "project": {"id": "shared:bells", "version": "1.0.0", "label": "Bells", "world_id": "bells", "seed": 1, "profile": "minimal"},
+            "modules": {"world": true, "narrative": false, "actors": false},
+            "event_types": [{"id": "bells:ring", "label": "Rung", "fields": [{"name": "times", "kind": "integer"}]}],
+            "world_actions": [{"id": "bells:ring", "label": "Ring", "command": "core:emit", "inputs": ["times"], "parameter_types": {"times": "integer"},
+                               "precondition": {"op": "gt", "args": [{"event_field": "times"}, 0]}}],
+            "scenarios": [{"id": "bells:once", "until": 2, "steps": [{"id": "ring", "tick": 2, "command": "bells:ring", "params": {"times": 1}, "expect": "completed"}]}]}"#,
+    );
+    let dist = exported(&root.join("bells"), &owner);
+    let (code, out, _) = scribe_cli(&["run", root.join("bells").to_str().unwrap()]);
+    assert!(code == Some(0) && out.contains("PASS bells:once"), "{out}");
+
+    let town = root.join("town");
+    copy_dir(&dist, &town.join("packages/bells"));
+    let mut doc = owner.clone();
+    set(&mut doc, &["project", "id"], "local:town".into());
+    set(&mut doc, &["project", "world_id"], "town".into());
+    set(&mut doc, &["imports"], parse(r#"[{"package": "shared:bells", "version": "1.0.0", "path": "packages/bells"}]"#));
+    for section in ["event_types", "world_actions"] {
+        set(&mut doc, &[section], Value::List(vec![]));
+    }
+    write_project(&town, &doc);
+    let b = scribe::build_in(Some(&town), &doc);
+    let found: Vec<_> = b.diagnostics().into_iter().filter(|d| d.path.starts_with("scenarios/")).collect();
+    assert!(
+        matches!(&found[..], [d] if d.path == "scenarios/bells:once/steps/ring/command" && d.code == "UNKNOWN_COMMAND" && d.message.contains("defined by an imported package")),
+        "{found:?}"
+    );
+    assert!(scribe::export(&town, &doc).is_err());
 }

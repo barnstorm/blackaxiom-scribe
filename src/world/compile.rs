@@ -17,6 +17,7 @@
 //! Every diagnostic carries a path (`rules/<id>/condition`, `society/<id>`) so the studio can show it on the
 //! definition.
 
+use super::requests::Requests;
 use crate::workspace::{account_id, list, text};
 use edict::rules::{Expr, ResourceDef, Rule, RuleTrigger};
 use edict::{schema, InitialRecords, INITIAL_COLLECTIONS, DomainProfile, WorldPackage};
@@ -124,7 +125,8 @@ impl Diagnostic {
             _ if !self.code.is_empty() => format!(" ([{}])", self.code),
             _ => String::new(),
         };
-        format!("{} [{}] {}: {}{at}", self.severity.as_str(), self.source, self.path, self.message)
+        let repair = self.repair.as_ref().map_or(String::new(), |r| format!("; {r}"));
+        format!("{} [{}] {}: {}{repair}{at}", self.severity.as_str(), self.source, self.path, self.message)
     }
 }
 
@@ -600,7 +602,9 @@ pub fn compile(doc: &Value) -> Compiled {
             Ok(x) => check_expr(&x, &ExprCtx { fields: None, in_event: false, strict: true }, &ix, &format!("{path}/expr"), &mut d),
         }
     }
-    check_scenarios(doc, &ix, profile.unwrap_or_default(), &mut d);
+    let requests = Requests::new(doc, package.as_ref().map(|p| &p.content));
+    check_scenarios(doc, &ix, profile.unwrap_or_default(), &requests, &mut d);
+    requests.rest(doc, &mut d.0);
 
     let rule_order = package.as_ref().map(|p| p.content.rules.iter().map(|r| r.id.clone()).collect()).unwrap_or_default();
     let mut out_package = None;
@@ -975,7 +979,7 @@ fn check_effects(effects: &[edict::rules::Effect], cx: &ExprCtx, ix: &Index, pat
     }
 }
 
-fn check_scenarios(doc: &Value, ix: &Index, profile: DomainProfile, d: &mut Diags) {
+fn check_scenarios(doc: &Value, ix: &Index, profile: DomainProfile, requests: &Requests, d: &mut Diags) {
     for s in list(doc, "scenarios") {
         let spath = format!("scenarios/{}", text(s, "id"));
         let until = s.get("until").and_then(Value::as_int).unwrap_or(0);
@@ -1006,11 +1010,10 @@ fn check_scenarios(doc: &Value, ix: &Index, profile: DomainProfile, d: &mut Diag
             if edict::domain::is_command(cmd) && !profile.supports_society() {
                 d.warn("UNSUPPORTED_COMMAND", &path, format!("profile {} does not activate {cmd}; the runtime will reject it", profile.as_str()));
             }
-            // A step may be meant to be refused, so unresolved references are warnings, never errors.
-            if let Err(e) = edict::ops::Op::parse(cmd, &params) {
-                d.warn("ENGINE_REFUSED", &path, format!("the runtime will reject this as written: {}", e.message));
+            if !requests.step(st, &path, &mut d.0) {
                 continue;
             }
+            // A step may be meant to be refused for what it names, so unresolved references are warnings, never errors.
             let Some(spec) = schema::command(cmd) else { continue };
             for p in spec.params {
                 let Some(v) = params.get(p.name).and_then(Value::as_str) else { continue };
