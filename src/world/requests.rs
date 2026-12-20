@@ -1,5 +1,5 @@
 //! What a project asks its world to do, read against what that world accepts: a scenario's and a living run's steps,
-//! the commands a living run's stand-in host submits, and the world action an actor's action performs.
+//! the commands a living run's stand-in host submits, actor actions and narrative requests.
 //!
 //! The world looks a command up among its own compiled actions first and among the built-in commands second (EDICT
 //! `World::admit`). So does this check, with the same definitions: the compiled [`ActionDef`] and its declared
@@ -265,6 +265,39 @@ impl Requests<'_> {
             }
         }
         out.append(&mut wrong_kind);
+        if uses(doc, "narrative") {
+            for graph in list(doc, "graphs") {
+                for node in list(graph, "nodes") {
+                    for (outcome, i, request) in crate::authority::world_requests(node) {
+                        let command = text(request, "action");
+                        // Registration and choice of executor belong to the authority
+                        // check. A game-provided operation can have its own schema.
+                        if !self.actions.contains_key(command) && schema::command(command).is_none() {
+                            continue;
+                        }
+                        let mut params = request.get("parameters").cloned().unwrap_or_else(|| Value::map([]));
+                        // OMEN passes literals unchanged except for the bound role's
+                        // actor_id. Its exact identity is dynamic, its type is text.
+                        let role = text(request, "actor");
+                        if let Value::Map(m) = &mut params {
+                            if !role.is_empty() {
+                                m.insert("actor_id".into(), role.into());
+                            }
+                        }
+                        for mut fault in self.faults(command, &params, Binding::Literal) {
+                            let at = match outcome {
+                                None => format!("start_effects/#{i}"),
+                                Some(j) => format!("outcomes/#{j}/effects/#{i}"),
+                            };
+                            let path = format!("graphs/{}/nodes/{}/{at}", text(graph, "id"), text(node, "id"));
+                            let severity = if fault.refused { Severity::Error } else { Severity::Warning };
+                            fault.field = fault.field.replacen("params", "parameters", 1);
+                            out.push(fault.at(&path, severity));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

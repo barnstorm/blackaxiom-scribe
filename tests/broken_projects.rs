@@ -165,3 +165,72 @@ fn a_rule_changes_the_package_that_owns_it_and_a_label_or_the_layout_changes_non
     assert!(export(&with("rules/0/effects/0/args/value", "true")) != first, "what the rule does");
     assert!(export(&good()) == first, "and back");
 }
+
+fn story_request(params: &str, outcome: bool) -> Value {
+    let request = format!(r#"{{"type":"request_world_action","action":"depot:ship"{params}}}"#);
+    let graphs = r#"[{"id":"depot:orders","version":1,"arcs":["orders"],"obligations":[],"edges":[],
+        "nodes":[{"id":"depot:order","arc_id":"orders","kind":"world_action",
+        "eligibility":{"op":"lit","value":"true"},"start_effects":[START],
+        "outcomes":[{"id":"ordered","order":1,"when":{"op":"lit","value":"true"},"effects":[END]}]}]}]"#
+        .replace("START", if outcome { "" } else { &request })
+        .replace("END", if outcome { &request } else { "" });
+    let mut d = with("graphs", &graphs);
+    if let Value::Map(m) = &mut d {
+        m.insert("modules".into(), json::parse(r#"{"world":true,"actors":false,"narrative":true}"#).unwrap());
+    }
+    d
+}
+
+#[test]
+fn story_requests_check_actual_parameters_before_export() {
+    for outcome in [false, true] {
+        let good = story_request(r#","parameters":{"to":"place:north"}"#, outcome);
+        let dir = project(if outcome { "outcome" } else { "start" }, &good);
+        assert_eq!(by_cli(&dir), (0, vec![]));
+        assert_eq!(scribe(&["export"], &dir).0, 0);
+        let exported = files(&dir.join("dist"));
+        let at = if outcome { "outcomes/#0/effects/#0" } else { "start_effects/#0" };
+        for (params, field, code) in [
+            (r#","parameters":{"to":7}"#, "/to", "INVALID_PARAMS"),
+            (r#","parameters":{"ot":"place:north"}"#, "/ot", "UNKNOWN_REFERENCE"),
+            ("", "/to", "MISSING_FIELD"),
+            (r#","parameters":false"#, "", "INVALID_PARAMS"),
+        ] {
+            write(&dir, &story_request(params, outcome));
+            let (status, findings) = by_cli(&dir);
+            let path = format!("graphs/depot:orders/nodes/depot:order/{at}/parameters{field}");
+            assert_eq!(status, 1, "{path} {findings:?}");
+            assert_eq!(findings, by_studio(&dir));
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            let (severity, diagnostic, actual, line, repair) = &findings[0];
+            assert_eq!((severity.as_str(), diagnostic.as_str(), actual), ("error", code, &path));
+            assert!(*line > 1);
+            if !field.is_empty() && !params.is_empty() {
+                let source = std::fs::read_to_string(dir.join("project.json")).unwrap();
+                assert!(source.lines().nth(*line as usize - 1).unwrap().contains(&format!("\"{}\"", &field[1..])));
+            }
+            if field == "/ot" {
+                assert!(repair.contains("\"to\""));
+            }
+            assert_eq!(scribe(&["export"], &dir).0, 2);
+            assert_eq!(files(&dir.join("dist")), exported);
+        }
+        write(&dir, &good);
+        assert_eq!(by_cli(&dir), (0, vec![]));
+    }
+}
+
+#[test]
+fn built_in_story_requests_use_the_real_operation_parser_only_with_a_world() {
+    let d = story_request("", false);
+    let mut doc = json::encode(&d).replace(r#""action":"depot:ship""#, r#""action":"core:emit""#);
+    let at = "graphs/depot:orders/nodes/depot:order/start_effects/#0/parameters/event_type";
+    let check = |doc: &str| {
+        let b = scribe::build(&json::parse(doc).unwrap());
+        b.diagnostics().into_iter().any(|d| d.path == at && d.code == "ENGINE_REFUSED")
+    };
+    assert!(check(&doc));
+    assert!(!check(&doc.replace(r#""world":true"#, r#""world":false"#)));
+    doc = doc.replace(r#""action":"core:emit""#, r#""action":"core:emit","parameters":{"event_type":"depot:ship"}"#);
+    assert!(!check(&doc));
+}

@@ -59,6 +59,16 @@ fn assigns(s: &nexus::Symbol) -> bool {
 /// The code of the finding on a request for an action the world does not register.
 pub const UNREGISTERED_ACTION: &str = "UNREGISTERED_ACTION";
 
+/// Both authority and argument checks see the same requests. Preserve the source
+/// indices even when other effects are interleaved with the requests.
+pub(crate) fn world_requests(node: &Value) -> impl Iterator<Item = (Option<usize>, usize, &Value)> {
+    let start = list(node, "start_effects").iter().enumerate().map(|(i, e)| (None, i, e));
+    let outcomes = list(node, "outcomes").iter().enumerate().flat_map(|(j, o)| {
+        list(o, "effects").iter().enumerate().map(move |(i, e)| (Some(j), i, e))
+    });
+    start.chain(outcomes).filter(|(_, _, e)| text(e, "type") == "request_world_action")
+}
+
 /// Checks the assignments the vocabulary declares and the requests of the document's progressions against them.
 /// `vocab` is the composed vocabulary (NEXUS's built-ins, the enabled engines', the project's and its imports').
 /// `registered` is what the project's world declares as its action schemas, when the project has one (EDICT's own
@@ -115,14 +125,11 @@ pub fn check(doc: &Value, vocab: &Vocabulary, registered: &[String]) -> Check {
         let graph = text(g, "id");
         for n in list(g, "nodes") {
             let node = text(n, "id");
-            let mut effects: Vec<(String, &Value)> = list(n, "start_effects").iter().enumerate().map(|(i, e)| (format!("start_effects/{i}"), e)).collect();
-            for (j, o) in list(n, "outcomes").iter().enumerate() {
-                effects.extend(list(o, "effects").iter().enumerate().map(|(k, e)| (format!("outcomes/{j}/effects/{k}"), e)));
-            }
-            for (at, e) in effects {
-                if text(e, "type") != "request_world_action" {
-                    continue;
-                }
+            for (outcome, i, e) in world_requests(n) {
+                let at = match outcome {
+                    None => format!("start_effects/{i}"),
+                    Some(j) => format!("outcomes/{j}/effects/{i}"),
+                };
                 let action = text(e, "action");
                 if !registered.is_empty() && !action.is_empty() && !registered.iter().any(|r| r == action) {
                     out.diagnostics.push(Diagnostic {
@@ -138,9 +145,11 @@ pub fn check(doc: &Value, vocab: &Vocabulary, registered: &[String]) -> Check {
                         ..Default::default()
                     });
                 }
+                // OMEN writes the bound entity over a literal actor_id. A scope
+                // covering only that literal cannot authorize a dynamic role.
                 let named = match (e.get("parameters").and_then(|p| p.get("actor_id")).and_then(Value::as_str), e.get("actor").and_then(Value::as_str)) {
-                    (Some(a), _) if !a.is_empty() => Named::Actor(a.to_string()),
                     (_, Some(r)) if !r.is_empty() => Named::Role(r.to_string()),
+                    (Some(a), _) if !a.is_empty() => Named::Actor(a.to_string()),
                     _ => continue,
                 };
                 // One actor, two names: its agent id and its world entity (the symbol file's `bindings`, which the host

@@ -418,7 +418,7 @@ fn node_policy_cost_exclusion_visibility_order_repeat_timeout_failure_and_invali
     steps.extend(cond("o.0.when", "request_result_is", &[("value", "completed")]));
     // A summons the world may refuse: retried once.
     steps.extend(new_beat("story:summons", "world_action"));
-    steps.extend(effect("b.start", 0, "request_world_action", &[("action", "core:emit")]));
+    steps.extend(effect("b.start", 0, "request_world_action", &[("action", "core:emit"), ("parameters", r#"{"event_type":"story:begin"}"#)]));
     steps.extend([set("b.fail", "retry"), set("b.fail.attempts", "2"), click("o.0.when.add")]);
     steps.extend(cond("o.0.when", "request_result_is", &[("value", "completed")]));
     // An appeal, invalidated while it is under way once the court closes.
@@ -555,7 +555,7 @@ fn every_condition_operator_is_built_in_the_page_and_evaluated_by_omen_alone() {
     steps.extend(effect("b.start", 0, "request_disclosure", &[("audience", "story:crowd"), ("content", "story:tale")]));
     steps.extend(new_beat("story:ask", "world_action"));
     steps.extend(cond("b.when", "event_occurred", &[("event_type", "story:begin")]));
-    steps.extend(effect("b.start", 0, "request_world_action", &[("action", "core:emit")]));
+    steps.extend(effect("b.start", 0, "request_world_action", &[("action", "core:emit"), ("parameters", r#"{"event_type":"story:begin"}"#)]));
     steps.extend([click("o.0.when.add")]);
     steps.extend(cond("o.0.when", "request_result_is", &[("value", "completed")]));
     steps.extend(new_beat("story:repay", "narrative"));
@@ -1809,7 +1809,7 @@ fn the_narrative_forms_write_every_key_omens_loader_reads() {
     s.extend(effect("o.0.fx", 0, "set_gate", &[("gate", "story:g")]));
     // Beats b and c: a request each, retried and resolved on failure.
     s.extend(new_beat("story:b", "world_action"));
-    s.extend(effect("b.start", 0, "request_world_action", &[("action", "core:emit")]));
+    s.extend(effect("b.start", 0, "request_world_action", &[("action", "core:emit"), ("parameters", r#"{"event_type":"story:begin"}"#)]));
     s.extend([set("b.fail", "retry"), set("b.fail.attempts", "2"), set("b.role.story:who", "1"), set("b.susp", "cancel"), set("b.policy", "scripted"), set("b.alt", "done"), click("o.0.when.add")]);
     s.extend(cond("o.0.when", "request_result_is", &[("value", "completed")]));
     s.extend(new_beat("story:c", "host_task"));

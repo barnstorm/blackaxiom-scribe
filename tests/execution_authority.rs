@@ -431,6 +431,26 @@ fn nexus_refusals_of_an_assignment_are_errors_at_the_scope_and_every_unassigned_
         }
     }
 
+    // A bound role supplies the actor as text and supersedes an explicit fallback.
+    // An assignment for the fallback alone cannot cover whoever fills the role.
+    let scopes = r#"[{"id":"example:scope","authority":"execution","holder":"example:gallows","operations":["example:hang"],"actors":["person:a"]}]"#;
+    for fallback in ["", r#", "parameters": {"actor_id":"person:a"}"#] {
+        let graph = role_graph.replace(r#""actor": "example:hangman""#, &format!(r#""actor":"example:hangman"{fallback}"#));
+        let typed = |kind: &str| {
+            let mut d = doc(&format!(r#"{graph}, "authority_scopes": {scopes}}}"#));
+            let Value::Map(root) = &mut d else { unreachable!() };
+            let Some(Value::List(actions)) = root.get_mut("world_actions") else { unreachable!() };
+            let Value::Map(action) = &mut actions[0] else { unreachable!() };
+            action.insert("parameter_types".into(), Value::map([("actor_id", kind.into())]));
+            scribe::build(&d)
+        };
+        let b = typed("string");
+        assert!(!b.diagnostics().iter().any(|d| d.path.ends_with("/parameters/actor_id")), "{:?}", b.diagnostics());
+        assert!(b.diagnostics().iter().any(|d| d.path == BEAT && d.message.contains("role example:hangman")), "{:?}", b.diagnostics());
+        let b = typed("integer");
+        assert!(b.diagnostics().iter().any(|d| d.code == "INVALID_PARAMS" && d.path.ends_with("/parameters/actor_id")), "{:?}", b.diagnostics());
+    }
+
     // A project without the actors module: no agency answers for anyone.
     let b = scribe::build(&doc(r#"{"modules": {"world": true, "narrative": true, "actors": false}}"#));
     let d = b.diagnostics().into_iter().find(|d| d.path == BEAT && d.message.contains(CODE)).expect("reported");
