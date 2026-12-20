@@ -410,7 +410,7 @@ pub(crate) fn resume(record: &Value, folder: &str, checkpoint: &Value, spec: &Va
     };
     let manifest = record.get("manifest").cloned().unwrap_or(Value::Null);
     let seed = manifest.get("seed").and_then(Value::as_int).unwrap_or(1).max(0) as u64;
-    let graphs: Vec<String> = list(record, "graphs").iter().filter_map(|g| g.as_str().map(str::to_string)).collect();
+    let graphs = graph_ids(record).map_err(|d| format!("{}: {}", d.path, d.message))?;
     // A run carried on may stop where it starts: the state at the checkpoint itself is read that way.
     let until = spec.get("until").and_then(Value::as_int).unwrap_or(1).max(0);
     let host = record.get("host").cloned().unwrap_or(Value::Null);
@@ -423,7 +423,7 @@ pub(crate) fn resume(record: &Value, folder: &str, checkpoint: &Value, spec: &Va
 pub(crate) fn rerun(record: &Value, folder: &str, spec: &Value, read: &mut dyn FnMut(&Session)) -> Result<Value, String> {
     let manifest = record.get("manifest").cloned().unwrap_or(Value::Null);
     let seed = manifest.get("seed").and_then(Value::as_int).unwrap_or(1).max(0) as u64;
-    let graphs: Vec<String> = list(record, "graphs").iter().filter_map(|g| g.as_str().map(str::to_string)).collect();
+    let graphs = graph_ids(record).map_err(|d| format!("{}: {}", d.path, d.message))?;
     let until = spec.get("until").and_then(Value::as_int).unwrap_or(1).max(0);
     let host = record.get("host").cloned().unwrap_or(Value::Null);
     run_session(&host, spec, folder, text(record, "world_id"), graphs, seed, until, manifest, Plan { keep: None, from: None, read: Some(read) }).map(|(report, _)| report)
@@ -609,13 +609,57 @@ pub(crate) fn developments_state(s: &Session) -> Value {
     Value::List(developments(s).0)
 }
 
+/// A command pasted among graph IDs used to disappear before execution. Validate
+/// the list and each ID at the same boundary for projects and recorded runs.
+fn graph_ids(spec: &Value) -> Result<Vec<String>, crate::world::Diagnostic> {
+    use crate::world::{Diagnostic, Severity};
+    let Some(graphs) = spec.get("graphs") else { return Ok(Vec::new()) };
+    let path = match text(spec, "id") {
+        "" => "graphs".to_string(),
+        id => format!("living_runs/{id}/graphs"),
+    };
+    let Value::List(graphs) = graphs else {
+        return Err(Diagnostic::new(Severity::Error, "editor", "INVALID_FIELD", path, "graphs must be a list of graph IDs"));
+    };
+    graphs.iter().enumerate().map(|(i, g)| {
+        g.as_str().filter(|id| !id.trim().is_empty()).map(str::to_owned).ok_or_else(|| Diagnostic {
+            repair: Some("put commands in steps and only graph IDs in graphs".into()),
+            ..Diagnostic::new(Severity::Error, "editor", "INVALID_FIELD", format!("{path}/#{i}"), "expected a nonempty graph ID")
+        })
+    }).collect()
+}
+
+pub(crate) fn check_lists(doc: &Value) -> Vec<crate::world::Diagnostic> {
+    use crate::world::{Diagnostic, Severity};
+    let mut out = Vec::new();
+    if doc.get("living_runs").is_some_and(|v| v.as_list().is_none()) {
+        return vec![Diagnostic::new(Severity::Error, "editor", "INVALID_FIELD", "living_runs", "living_runs must be a list of runs")];
+    }
+    for (i, run) in list(doc, "living_runs").iter().enumerate() {
+        if run.as_map().is_none() {
+            out.push(Diagnostic::new(Severity::Error, "editor", "INVALID_FIELD", format!("living_runs/#{i}"), "expected a living run object"));
+            continue;
+        }
+        if let Err(error) = graph_ids(run) {
+            out.push(error);
+        }
+        for field in ["steps", "expect"] {
+            if run.get(field).is_some_and(|v| v.as_list().is_none()) {
+                out.push(Diagnostic::new(Severity::Error, "editor", "INVALID_FIELD",
+                    format!("living_runs/{}/{field}", text(run, "id")), format!("{field} must be a list of objects")));
+            }
+        }
+    }
+    out
+}
+
 /// The project as a host loads it, exported to a folder of its own for the length of a run.
 fn prepare(build: &Build, doc: &Value, spec: &Value, seed: Option<u64>) -> Result<Prepared, String> {
     if !uses(doc, "world") {
         return Err("a living run needs the world module".into());
     }
     let until = spec.get("until").and_then(Value::as_int).unwrap_or(1).max(1);
-    let graphs: Vec<String> = list(spec, "graphs").iter().filter_map(|g| g.as_str().map(str::to_string)).collect();
+    let graphs = graph_ids(spec).map_err(|d| format!("{}: {}", d.path, d.message))?;
     if !graphs.is_empty() && !uses(doc, "narrative") {
         return Err("a living run with graphs needs the narrative module".into());
     }

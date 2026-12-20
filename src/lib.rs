@@ -155,7 +155,8 @@ pub fn build_in(dir: Option<&Path>, local: &Value) -> Build {
     let world = uses(doc, "world").then(|| world::compile(doc));
     let narrative = uses(doc, "narrative").then(|| narrative::compile(doc));
     let actors = uses(doc, "actors").then(|| actors::compile(doc));
-    let joins = calibration::check(doc);
+    let mut joins = calibration::check(doc);
+    joins.extend(living::check_lists(doc));
 
     let (full_vocab, mut vocabulary) = symbols::full_vocabulary(doc);
     let mut unresolved = Vec::new();

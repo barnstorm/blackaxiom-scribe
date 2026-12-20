@@ -40,6 +40,24 @@ fn print_diagnostics(diagnostics: &[scribe::world::Diagnostic]) {
 fn run() -> Result<bool, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(String::as_str).unwrap_or("");
+    if matches!(cmd, "--help" | "-h" | "help") || matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) {
+        println!("scribe new <dir> [--template blank]
+scribe validate <dir> [--json]
+scribe run <dir> [id] [--json]
+scribe run <dir> <living-run-id> --record <file> [--seed N] [--checkpoint-every N]
+scribe inspect <file> [summary|history|checkpoints] [--json]
+scribe export <dir>
+scribe bundle <dir> <file>
+scribe lock <dir>
+scribe generate <dir> <design.json> [--out <file>]
+scribe generate <dir> --accept <file>
+scribe studio <dir> [--port N]
+scribe catalog
+
+The directory contains project.json. With no ID, run executes the project's tests.
+For a living run, graphs lists graph IDs, steps supplies external inputs, and expect lists assertions.");
+        return Ok(true);
+    }
     let dir = || args.get(1).filter(|a| !a.starts_with("--")).map(|s| Path::new(s).to_path_buf()).ok_or("missing project directory");
     match cmd {
         "new" => {

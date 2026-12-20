@@ -124,6 +124,12 @@ fn each_mistake_is_refused_at_its_field_by_both_tools_and_never_exported() {
         ("form", "world_actions/0/precondition", r#"{"op": "sorta", "args": [1, 2]}"#, "world_actions/depot:ship"),
         ("declared", "world_actions/0/parameter_types/to", r#""entity""#, "world_actions/depot:ship"),
         ("step", "living_runs", r#"[{"id": "run:a", "until": 3, "steps": [{"tick": 2, "kind": "comand"}]}]"#, "living_runs/run:a/steps/#0/kind"),
+        ("misplaced", "living_runs", r#"[{"id":"run:a","until":3,"graphs":[{"tick":2,"command":"depot:ship","params":{"to":"place:north"}}]}]"#, "living_runs/run:a/graphs/#0"),
+        ("graph_list", "living_runs", r#"[{"id":"run:a","graphs":"story:start"}]"#, "living_runs/run:a/graphs"),
+        ("run_list", "living_runs", r#"{"id":"run:a"}"#, "living_runs"),
+        ("run_entry", "living_runs", r#"["run:a"]"#, "living_runs/#0"),
+        ("steps_list", "living_runs", r#"[{"id":"run:a","steps":{"tick":2,"command":"depot:ship"}}]"#, "living_runs/run:a/steps"),
+        ("expect_list", "living_runs", r#"[{"id":"run:a","expect":{"kind":"event_count","min":2}}]"#, "living_runs/run:a/expect"),
     ];
     for (tag, at, wrong, reported) in cases {
         let dir = project(tag, &good());
@@ -233,4 +239,30 @@ fn built_in_story_requests_use_the_real_operation_parser_only_with_a_world() {
     assert!(!check(&doc.replace(r#""world":true"#, r#""world":false"#)));
     doc = doc.replace(r#""action":"core:emit""#, r#""action":"core:emit","parameters":{"event_type":"depot:ship"}"#);
     assert!(!check(&doc));
+}
+
+#[test]
+fn a_command_misplaced_after_a_valid_graph_id_cannot_be_a_passing_run() {
+    let mut doc = story_request(r#","parameters":{"to":"place:north"}"#, false);
+    let Value::Map(root) = &mut doc else { unreachable!() };
+    root.insert("living_runs".into(), json::parse(r#"[{"id":"run:a","until":3,
+        "graphs":["depot:orders",{"tick":2,"command":"depot:ship","params":{"to":"place:north"}}]}]"#).unwrap());
+    let dir = project("mixed_graphs", &doc);
+    let (rc, findings) = by_cli(&dir);
+    assert_eq!(rc, 1);
+    assert_eq!(findings, by_studio(&dir));
+    assert_eq!(findings[0].2, "living_runs/run:a/graphs/#1");
+    assert!(findings[0].4.contains("steps"));
+    let (rc, output) = scribe(&["run"], &dir);
+    assert_ne!(rc, 0, "{output}");
+    assert!(!output.contains("PASS run:a"));
+    let build = scribe::build(&doc);
+    assert!(scribe::living::run(&build, &doc, &list(&doc, "living_runs")[0]).is_err());
+}
+
+#[test]
+fn run_help_identifies_the_directory_and_the_run_without_opening_a_project() {
+    let (rc, help) = scribe(&["run"], Path::new("--help"));
+    assert_eq!(rc, 0, "{help}");
+    assert!(help.contains("scribe run <dir>") && help.contains("--json") && help.contains("--record"));
 }
