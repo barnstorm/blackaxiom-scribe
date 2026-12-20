@@ -291,6 +291,10 @@ fn package_value(doc: &Value, diagnostics: &mut Vec<Diagnostic>) -> Value {
         if !perception.is_empty() {
             m.insert("perception_rules".into(), Value::List(perception));
         }
+        // What moves an estimate an actor holds (addendum A8).
+        if !list(doc, "learning").is_empty() {
+            m.insert("learning_rules".into(), Value::List(plain("learning")));
+        }
         // What an actor concludes from what it believes (spec 8 inference rules), how beliefs fade, which actors
         // get how much detail, the groups that hand out work, and persistent activities and their routines
         // (addendum A4.1, A4.4).
@@ -349,6 +353,7 @@ fn doc_path(doc: &Value, runtime_path: &str) -> String {
     let section = match parts[0].as_str() {
         "agents" => "actors",
         "perception_rules" => "perception",
+        "learning_rules" => "learning",
         "profiles" => "archetypes",
         "need_rules" => "needs",
         other => other,

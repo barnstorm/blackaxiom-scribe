@@ -77,6 +77,7 @@ pub const SECTIONS: &[(&str, &str)] = &[
     ("actor_runs", "actors: actors runs"),
     ("perception", "actors: sensor rules (ANIMUS perception rules)"),
     ("inference_rules", "actors: inference rules (ANIMUS 8)"),
+    ("learning", "actors: learning rules, which move what an actor estimates (ANIMUS A8)"),
     ("belief_decay", "actors: how beliefs fade"),
     ("collectives", "actors: collectives (ANIMUS A4.4)"),
     ("promotions", "actors: promotion rules (the host session's PromotionRule)"),
@@ -131,6 +132,7 @@ pub fn section_keys(section: &str) -> &'static [&'static str] {
         "actors" => &["archetype", "entity", "knows", "location", "needs", "preferences", "groups", "profile", "sees"],
         "actor_runs" => &["until", "steps"],
         "perception" => &["event_type", "subject", "predicate", "value", "confidence", "confidence_from", "recipients", "expires_after", "evidence_fields", "repeat"],
+        "learning" => &["event_type", "recipients", "subject", "predicate", "value", "given", "otherwise", "rate", "min", "max", "initial", "keep_evidence_ticks", "evidence_fields"],
         "inference_rules" => &["premises", "output", "confidence_factor"],
         "belief_decay" => &["predicate", "archetype", "per_tick", "forget_at"],
         "collectives" => &["group", "leader", "score", "targets", "assigns", "speaks_for", "compulsory", "interval", "lease_ticks", "max_active", "per_target", "priority_class"],
@@ -238,7 +240,7 @@ fn thing(section: &str) -> String {
 fn reader(section: &str) -> &'static str {
     match section {
         "graphs" | "trials" => "OMEN",
-        "needs" | "goals" | "actions" | "archetypes" | "actors" | "actor_runs" | "perception" | "inference_rules" | "belief_decay" | "collectives" | "promotions" | "activities" | "routines" | "decision_profiles" => "ANIMUS",
+        "needs" | "goals" | "actions" | "archetypes" | "actors" | "actor_runs" | "perception" | "learning" | "inference_rules" | "belief_decay" | "collectives" | "promotions" | "activities" | "routines" | "decision_profiles" => "ANIMUS",
         "living_runs" | "calibrations" => "the host session",
         _ => "EDICT",
     }

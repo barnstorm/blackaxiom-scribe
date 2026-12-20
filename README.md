@@ -216,6 +216,7 @@ living runs and its calibration. Each section has a form in the studio. What eac
 | `perception_presets: ["affordances"]`, `perceive_setup` | Actors: Life, Perception and detail | actor package; bindings |
 | `promotions` | Actors: Promotions | bindings |
 | `perception` | Actors: Sensor rules (and the `affordances` preset) | actor package (`perception_rules`) |
+| `learning` | Actors: Learning rules (knobs for rate and start, association, and a picture of what the numbers come to) | actor package (`learning_rules`) |
 | `inference_rules` | Actors: Inference rules | actor package |
 | `activities`, `routines` | Actors: Activities, Routines | actor package |
 | `decision_profiles` | Actors: Decision profiles | actor package |
