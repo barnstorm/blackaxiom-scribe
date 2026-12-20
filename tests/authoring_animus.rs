@@ -406,7 +406,7 @@ fn a_learning_rule_is_made_in_the_page_and_runs_on_animus_alone() {
     assert_eq!(
         pkg.learning_rules.iter().map(|r| r.to_value()).collect::<Vec<_>>(),
         [v(r#"{"id": "learning:bell", "event_type": "local:fed", "subject": {"payload": "near"}, "predicate": {"value": "means_food"}, "value": {"value": true}, "recipients": "visible",
-            "given": {"{subject}.ringing": true}, "otherwise": 0, "rate": 300, "min": 0, "max": 1000, "initial": 100, "keep_evidence_ticks": 1000, "evidence_fields": []}"#)]
+            "given": {"{subject}.ringing": true}, "otherwise": 0, "rate": 300, "min": 0, "max": 1000, "initial": 100, "keep_evidence_ticks": 100, "evidence_fields": []}"#)]
     );
     let rule = pkg.learning_rules[0].arithmetic();
     let ups: Vec<i64> = std::iter::successors(Some(100), |x| rule.step(*x, 1000).ok()).take(400).collect();

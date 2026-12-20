@@ -781,7 +781,7 @@ fn learning_rule() -> Value {
             done(knob("initial", "Starts at", "The estimate before the first lesson. Until then the actor holds no belief of it.", vec![("min", s("min")), ("max", s("max")), ("start", s("min"))])),
             done(with(field("min", "Lowest", "int", ""), vec![("def", 0.into()), ("group", s("How it learns"))])),
             done(with(field("max", "Highest", "int", ""), vec![("def", 1000.into()), ("group", s("How it learns"))])),
-            done(with(field("keep_evidence_ticks", "Remembers which events it learned from for (ticks)", "int", "An event teaches an actor once. Empty: 1000."), vec![("min", 1.into()), ("blank", true.into()), ("group", s("Evidence"))])),
+            done(with(field("keep_evidence_ticks", "Remembers which events it learned from for (ticks)", "int", "An event teaches an actor once. Empty: 100."), vec![("min", 1.into()), ("blank", true.into()), ("group", s("Evidence"))])),
             done(with(field("evidence_fields", "Kept as evidence", "list", "Comma-separated payload fields recorded with the estimate."), vec![("group", s("Evidence"))])),
         ],
     )
