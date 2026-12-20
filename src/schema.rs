@@ -132,7 +132,7 @@ pub fn section_keys(section: &str) -> &'static [&'static str] {
         "actor_runs" => &["until", "steps"],
         "perception" => &["event_type", "subject", "predicate", "value", "confidence", "confidence_from", "recipients", "expires_after", "evidence_fields", "repeat"],
         "inference_rules" => &["premises", "output", "confidence_factor"],
-        "belief_decay" => &["predicate", "archetype", "per_tick", "forget_at"],
+        "belief_decay" => &["predicate", "archetype", "per_tick", "interval_ticks", "forget_at"],
         "collectives" => &["group", "leader", "score", "targets", "assigns", "speaks_for", "compulsory", "interval", "lease_ticks", "max_active", "per_target", "priority_class"],
         "promotions" => &["event_type", "individual", "archetype", "agent_prefix", "capabilities", "needs", "policies", "beliefs", "cap", "when_full"],
         "activities" => &["version", "subject_archetypes", "required_capabilities", "goals", "progress_units", "conflict_scope", "interruptible"],
