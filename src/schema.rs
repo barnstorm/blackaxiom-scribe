@@ -140,6 +140,9 @@ pub fn section_keys(section: &str) -> &'static [&'static str] {
         "decision_profiles" => &["version", "archetype", "agent", "group", "fidelity", "goal", "plan"],
         "living_runs" => &["until", "graphs", "steps", "host", "expect", "save_load_at"],
         "calibrations" => &["run", "seeds", "seed_count", "recorded", "recorded_records", "checks"],
+        "imports" => &["package", "version", "path"],
+        // What accepting a proposal records (`generate::apply`; SCRIBE 31, CG-016).
+        "generated" => &["proposal", "generator", "generator_version", "input_hash", "source", "accepted", "left", "assumptions"],
         _ => &[],
     }
 }

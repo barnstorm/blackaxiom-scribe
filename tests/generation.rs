@@ -101,6 +101,11 @@ fn push(v: &mut Value, section: &str, entry: &str) {
     }
 }
 
+/// The fields of a section that the project's check says nothing reads.
+fn unread(doc: &Value, section: &str) -> Vec<String> {
+    scribe::schema::unknown_fields(doc).into_iter().map(|d| d.path).filter(|p| p.starts_with(section)).collect()
+}
+
 fn change_ids(p: &generate::GenerationProposal) -> Vec<String> {
     p.changes.iter().map(|c| text(c, "id").to_string()).collect()
 }
@@ -398,6 +403,7 @@ fn proposal_can_be_reviewed_rejected_or_accepted_and_runs_without_generator() {
     assert_eq!(record.get("source"), design.get("source"));
     assert_eq!(list(record, "accepted").len(), 4);
     assert_eq!(list(record, "left").len(), p.changes.len() - 4);
+    assert_eq!(unread(&part.doc, "generated"), Vec::<String>::new(), "SCRIBE does not complain of the record it writes");
     assert!(list(record, "assumptions").iter().all(|a| list(a, "about").iter().any(|c| part.applied.iter().any(|x| Some(x.as_str()) == c.as_str()))), "the assumptions kept are those about what was accepted");
     // A change is not accepted without what it needs, and nothing is accepted that was not proposed.
     let refused = generate::apply(&base, &p, &Decision::Accept(vec!["entities/warehouse:north".into()])).unwrap_err();
