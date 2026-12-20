@@ -162,3 +162,12 @@ fn an_action_that_did_not_compile_is_reported_where_it_is_defined_and_not_again_
     assert_eq!(errors, ["world_actions/example:book"]);
     assert!(c.package.is_none());
 }
+
+#[test]
+fn only_a_whole_parameter_can_supply_a_non_text_value() {
+    for value in ["$actor", "$account", "$missing", "{actor}", "number:{n}", "{a}{b}", "left{"] {
+        let doc = asking("actions", &format!(r#"[{{"id":"action:book","performs":{{"command":"example:book","params":{{"count":"{value}","note":"aisle"}}}}}}]"#));
+        let findings = asked(&doc);
+        assert!(findings.iter().any(|(p, s, _)| p == "actions/action:book/performs/params/count" && *s == Severity::Error), "{value}: {findings:?}");
+    }
+}
