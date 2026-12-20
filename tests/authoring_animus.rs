@@ -1672,7 +1672,7 @@ fn the_page_forms_for_fading_beliefs_and_collectives_write_every_field_animus_re
     };
 
     // Fading beliefs (spec 8: confidence decay), every optional field set.
-    let decay = animus::BeliefDecayRule::from_value(&v(r#"{"id": "d", "predicate": "rumour", "archetype": "x", "per_tick": 5, "forget_at": 100}"#)).unwrap();
+    let decay = animus::BeliefDecayRule::from_value(&v(r#"{"id": "d", "predicate": "rumour", "archetype": "x", "per_tick": 5, "interval_ticks": 30, "forget_at": 100}"#)).unwrap();
     assert_eq!(form_keys("belief_decay"), keys_of(&decay.to_value()), "fading belief");
     assert_eq!(text(life.get("belief_decay").unwrap(), "section"), "belief_decay");
 
