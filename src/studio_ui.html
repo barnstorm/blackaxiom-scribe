@@ -143,6 +143,11 @@
   .expr .lbl { font-size: 11px; color: var(--muted); margin: 3px 0 2px; }
 
   #drawer { background: var(--panel); border-top: 1px solid var(--border); display: grid; grid-template-rows: auto 1fr; height: 300px; min-height: 0; }
+  #drawer.sigil { height: min(63vh, 640px); }
+  #drawer.sigil .dbody table { width: 100%; }
+  #drawer.sigil .dbody input { min-width: 7em; }
+  #drawer.sigil .dbody td:has([data-fk="cat.new.i"]) { display:flex; gap:4px; }
+  #drawer.sigil .dbody td:has([data-fk="cat.new.i"]) input { width: 9em; }
   #drawer.closed { height: auto; } #drawer.closed .dbody { display: none; }
   .dtabs { display: flex; align-items: center; gap: 2px; padding: 0 10px; border-bottom: 1px solid var(--border); }
   .dtabs button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; padding: 7px 12px; color: var(--muted); font-weight: 600; }
@@ -253,6 +258,7 @@ let S = null;                 // server state: doc, layout, diagnostics, package
 const UI = { dropAt: null, view: "structure", sel: { kind: "package" }, drawer: "instances", open: true, typeId: null, scenario: null,
              report: null, runError: null, autorun: false, graph: null, trial: null, trialReport: null, trialError: null, autotrial: false, reach: null,
              actorRun: null, actorReport: null, actorError: null, autoactors: false, actor: null,
+             cat: { kind: "mark", symbol: "", ref: "", scope: "", findKind: "mark", findId: "", newI: "", newN: "", newL: "", newScope: "", newLabel: "" },
              zoom: { structure: [0, 0, 1], behaviour: [0, 0, 1], narrative: [0, 0, 1], actors: [0, 0, 1] } };
 const $ = (id) => document.getElementById(id);
 const SVGNS = "http://www.w3.org/2000/svg";
@@ -1310,13 +1316,79 @@ function inspCheck(s) {
 }
 
 // ---------------------------------------------------------------------------------------------- drawer
+// ------------------------------------------------------------------------------ catalog (SIGIL S08)
+async function catalogEdit(edit) {
+  try { setState(await api("/api/sigil", { edit })); } catch (e) { toast(e.message); }
+  render();
+}
+function refKey(r) { return r.instance_id + "/" + r.namespace + ":" + r.local_id; }
+function refValue(r) { return JSON.stringify({instance_id:r.instance_id,namespace:r.namespace,local_id:r.local_id}); }
+function drawerCatalog() {
+  const c = S.sigil || { counts: { marks: 0, references: 0, associations: 0 } };
+  const cat = UI.cat, refs = c.references || [], symbols = c.symbols || [];
+  const kinds = [...new Set(symbols.map((s) => s.kind))].sort();
+  if (!kinds.includes("mark")) kinds.unshift("mark");
+  const idsOf = (kind) => symbols.filter((s) => s.kind === kind).map((s) => [s.id, label(s) + (s.imported ? "  · from " + s.owner : "")]);
+  const attachable = refs.filter((r) => !r.retired);
+  if (cat.ref && !attachable.some((r) => refValue(r) === cat.ref)) cat.ref = "";
+  if (!cat.ref && attachable.length) cat.ref = refValue(attachable[0]);
+  if (cat.symbol && !symbols.some((s) => s.kind === cat.kind && s.id === cat.symbol)) cat.symbol = "";
+  if (!cat.symbol && idsOf(cat.kind).length) cat.symbol = idsOf(cat.kind)[0][0];
+  if (cat.findId && !symbols.some((s) => s.kind === cat.findKind && s.id === cat.findId)) cat.findId = "";
+  if (!cat.findId && idsOf(cat.findKind).length) cat.findId = idsOf(cat.findKind)[0][0];
+  const count = (n,word) => n + " " + word + (n === 1 ? "" : "s");
+  const carrying = (kind, id) => refs.filter((r) => !r.retired && (r.symbols || []).some((s) => s.kind === kind && s.id === id)).map(refKey);
+  return [h("div", { style: "display:flex;gap:8px;align-items:center;margin-bottom:8px" },
+      h("strong", {}, [count(c.counts.marks,"mark"),count(c.counts.references,"reference"),count(c.counts.associations,"association")].join(" · ")),
+      h("span", { class: "muted" }, "Export includes only public references and contributions."),
+      h("span", { class: "spacer" }),
+      textIn("cat.mark", cat.mark, (v) => { cat.mark = v; }, { placeholder: "coast:net_repair" }),
+      h("button", { onclick: () => catalogEdit({ op: "mark", id: cat.mark || "" }) }, "+ Mark")),
+    h("table", {}, h("tr", {}, h("th", {}, "Mark"), h("th", {}, "Label"), h("th", {}, "Owner"), h("th", {}, "Uses"), h("th", {}, "")),
+      (c.marks || []).map((m) => h("tr", {},
+        h("td", { class: "mono" }, m.id),
+        h("td", {}, m.imported ? h("span", { class: "muted" }, m.label || "—") : textIn("cat.m." + m.id, m.label, (v) => mutate((doc) => { const x = (doc.marks || []).find((y) => typeof y !== "string" && y.id === m.id); if (x) { if (v) x.label = v; else delete x.label; } }))),
+        h("td", {}, m.imported ? h("span", { class: "badge", title: "Declared by " + m.owner }, "imported") : h("span", { class: "muted" }, "this project")),
+        h("td", { class: "num" }, String(m.uses || 0)),
+        h("td", {}, m.imported ? null : h("button", { class: "ghost", title: "Remove an unused mark", onclick: () => catalogEdit({ op: "unmark", id: m.id }) }, "✕"))))),
+    h("h4", { style: "margin:14px 0 4px;font-size:12px" }, "References",
+      h("button", { style: "margin-left:10px", disabled: !cat.newI || !cat.newN || !cat.newL, title: "The identity a source supplies: instance, namespace and local id", onclick: () => catalogEdit({ op: "register", reference: { instance_id: cat.newI, namespace: cat.newN, local_id: cat.newL }, scope: cat.newScope || undefined, label: cat.newLabel || undefined }) }, "+ Register")),
+    h("table", {}, h("tr", {}, h("th", {}, "Reference"), h("th", {}, "Scope"), h("th", {}, "Symbols"), h("th", {}, "")),
+      refs.map((r) => h("tr", {},
+        h("td", { class: "mono" }, refKey(r), r.label ? h("span", { class: "muted" }, "  " + r.label) : null),
+        h("td", {}, r.scope, " ", r.retired ? h("span", { class: "badge", title: "Its ID stays reserved; its associations are suppressed" }, "retired") : null, r.private ? h("span", { class: "badge", title: "Withheld from public views" }, "private") : null),
+        h("td", {}, (r.symbols || []).map((s) => h("span", { class: "chip", title: s.owner ? "Declared by " + s.owner : "" }, s.kind + " " + s.id))),
+        h("td", {}, h("button", { class: "ghost", onclick: () => catalogEdit({ op: r.retired ? "reinstate" : "retire", reference: r }) }, r.retired ? "reinstate" : "retire"),
+          " ", h("button", { class: "ghost", title: r.private ? "Show this scope in the public export" : "Withhold this scope from the public export", onclick: () => catalogEdit({ op: "scope", scope: r.scope, private: !r.private }) }, r.private ? "publish" : "withhold")))),
+      h("tr", {}, h("td", {}, textIn("cat.new.i", cat.newI, (v) => { cat.newI = v; render(); }, { placeholder: "instance" }), " ", textIn("cat.new.n", cat.newN, (v) => { cat.newN = v; render(); }, { placeholder: "namespace" }), " ", textIn("cat.new.l", cat.newL, (v) => { cat.newL = v; render(); }, { placeholder: "local id" })),
+        h("td", {}, textIn("cat.new.scope", cat.newScope, (v) => { cat.newScope = v; render(); }, { placeholder: "scope" })),
+        h("td", {}, textIn("cat.new.label", cat.newLabel, (v) => { cat.newLabel = v; render(); }, { placeholder: "label" })), null)),
+    h("h4", { style: "margin:14px 0 4px;font-size:12px" }, "Associations",
+      h("button", { style: "margin-left:10px", disabled: !cat.ref || !cat.symbol, title: "Attach a symbol to a reference as one contribution of a scope", onclick: () => catalogEdit({ op: "attach", reference: JSON.parse(cat.ref), symbol: { kind: cat.kind, id: cat.symbol }, scope: cat.scope || undefined }) }, "+ Attach")),
+    h("table", {}, h("tr", {}, h("th", {}, "Reference"), h("th", {}, "Symbol"), h("th", {}, "Scope"), h("th", {}, "")),
+      (c.associations || []).map((a) => h("tr", {},
+        h("td", { class: "mono" }, refKey(a.reference)),
+        h("td", {}, h("span", { class: "chip" + (a.resolved === false ? " err" : ""), title: a.resolved === false ? "Not defined by the project or its imports" : (a.owner ? "Declared by " + a.owner : "") }, a.kind + " " + a.id)),
+        h("td", { class: "mono" }, a.scope),
+        h("td", {}, h("button", { class: "ghost", title: "Remove this contribution", onclick: () => catalogEdit({ op: "detach", reference: a.reference, symbol: { kind: a.kind, id: a.id }, scope: a.scope }) }, "✕")))),
+      h("tr", {}, h("td", {}, selectIn("cat.a.ref", cat.ref, attachable.map((r) => [refValue(r), refKey(r)]), (v) => { cat.ref = v; render(); })),
+        h("td", {}, selectIn("cat.a.kind", cat.kind, kinds.map((k) => [k, k]), (v) => { cat.kind = v; cat.symbol = ""; render(); }), " ",
+          selectIn("cat.a.id", cat.symbol, idsOf(cat.kind), (v) => { cat.symbol = v; })),
+        h("td", {}, textIn("cat.a.scope", cat.scope, (v) => { cat.scope = v; }, { placeholder: "scope" })), null)),
+    (c.private_scopes || []).length ? h("p", { class: "muted", style: "margin:10px 0 0" }, "Private scopes (omitted from the export): " + (c.private_scopes || []).join(", ")) : null,
+    h("h4", { style: "margin:14px 0 4px;font-size:12px" }, "Find"),
+    h("div", { style: "display:flex;gap:8px;align-items:center;flex-wrap:wrap" },
+      selectIn("cat.find.kind", cat.findKind, kinds.map((k) => [k, k]), (v) => { cat.findKind = v; cat.findId = ""; render(); }),
+      selectIn("cat.find.id", cat.findId, idsOf(cat.findKind), (v) => { cat.findId = v; render(); }),
+      cat.findId ? h("span", { class: "muted" }, carrying(cat.findKind, cat.findId).map((k) => h("span", { class: "chip mono", style: "margin-left:4px" }, k))) : null)];
+}
 function renderDrawer() {
   const dr = $("drawer");
-  dr.className = UI.open ? "" : "closed";
+  dr.className = UI.open ? (UI.drawer === "sigil" ? "sigil" : "") : "closed";
   const errs = S.diagnostics.length;
   const tabs = [uses("world") ? ["instances", "World · Instances", drawerInstances] : null, uses("world") ? ["run", "World · Run", drawerRun] : null,
     uses("narrative") ? ["trial", "Narrative · Trial", drawerTrial] : null,
-    uses("actors") ? ["actorrun", "Actors · Run", drawerActorRun] : null, ["symbols", "Shared symbols", drawerSymbols], ["problems", "Problems" + (errs ? " (" + errs + ")" : ""), drawerProblems]].filter(Boolean);
+    uses("actors") ? ["actorrun", "Actors · Run", drawerActorRun] : null, ["symbols", "Shared symbols", drawerSymbols], ["sigil", "Catalog", drawerCatalog], ["problems", "Problems" + (errs ? " (" + errs + ")" : ""), drawerProblems]].filter(Boolean);
   if (!tabs.some((t) => t[0] === UI.drawer)) UI.drawer = "symbols";
   const tab = (t) => h("button", { class: UI.drawer === t[0] && UI.open ? "on" : "", onclick: () => openDrawer(t[0]) }, t[1]);
   const body = UI.open ? tabs.find((t) => t[0] === UI.drawer)[2]() : null;

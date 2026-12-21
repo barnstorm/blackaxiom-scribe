@@ -550,3 +550,10 @@ records).
 
 - CG-020: Acceptance tests S-31, S-32 and S-33 shall pass. Accepted content shall be exported and loaded by the host
   session with the engines alone, with no call to the generator.
+
+## 32. Optional association catalogs
+
+* SC-001. A project may declare marks, registered references, scoped associations and private scopes. Projects with no catalog retain their existing outputs. A catalog-only project requires no world, narrative or actors. NEXUS §25 governs symbol identity and versions. SCRIBE consumes the public data contract with no SIGIL runtime dependency.
+* SC-002. The CLI and Studio shall use the same validation and document edit operations. Show imported ownership and resolve endpoints by kind and id. Preserve unresolved symbols in drafts with diagnostics at the association. Refuse export until repaired. Reject unknown registrations, conflicting owners, duplicate contributions, redeclarations of imported marks and edits to retired references. Preserve an identity and its draft annotations when retired. Only explicit reinstatement restores them.
+* SC-003. Studio shall support undo and redo per edit. Treat Studio and the CLI as trusted project tools. Export only public active references and contributions. Hidden associations shall affect neither the public catalog nor its counts. Symbols are public vocabulary.
+* SC-004. Export a standalone blackaxiom.sigil v1 catalog alongside the symbol file. Embed the pinned symbol definitions needed by the reader. Local plain marks are declared once in the catalog. Pin its file and schema in the project manifest and include the catalog in a requested host bundle. Verify with a separate consumer. Never infer world eligibility from a match.

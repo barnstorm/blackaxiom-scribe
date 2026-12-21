@@ -1,7 +1,7 @@
 //! The shared vocabulary of a SCRIBE project (NEXUS specification 15; authoring guidance section 6).
 //!
 //! One builder turns the project document into a `nexus::Vocabulary` covering all twelve authoring kinds
-//! (plus `observer_policy` and `transition`) and writes one `blackaxiom.symbols` v2 file for any project,
+//! (plus `observer_policy` and `transition`) and writes a v3 symbol file for marks, v2 otherwise,
 //! with or without the world module. Each enabled engine checks its compiled package's references against
 //! the composed vocabulary (NEXUS + enabled engine built-ins + project symbols).
 //!
@@ -15,11 +15,12 @@ use crate::world::{Diagnostic, Severity};
 use nexus::{FieldType, Reference, Symbol, SymbolKind, Value, Vocabulary};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const KINDS: [(&str, &str); 4] = [
+pub const KINDS: [(&str, &str); 5] = [
     ("entity_types", "entity_type"),
     ("resources", "resource"),
     ("event_types", "event_type"),
     ("relationship_kinds", "relationship_kind"),
+    ("marks", "mark"),
 ];
 
 /// Normalizes a project field type word to NEXUS's fixed `FieldType` list.
@@ -395,6 +396,18 @@ pub(crate) fn project_vocabulary_detailed(doc: &Value) -> (Vocabulary, Vec<Diagn
         add(SymbolKind::Transition, id, text(tr, "label"), def, format!("transitions/{id}"));
     }
 
+    // 15. marks: plain declarations, a qualified name and an empty definition (SIGIL SG01). A mark is public
+    // vocabulary: any view may use it, and the catalog's associations are its uses. An imported mark is already
+    // in the vocabulary from its file, and a local redeclaration of one is reported by the catalog at the mark.
+    for m in list(doc, "marks") {
+        let id = match m {
+            Value::Str(s) => s.as_str(),
+            _ => text(m, "id"),
+        };
+        let label = if m.as_map().is_some() { text(m, "label") } else { "" };
+        add(SymbolKind::Mark, id, label, Value::Map(BTreeMap::new().into()), format!("marks/{id}"));
+    }
+
     (vocab, diags, conflicts)
 }
 
@@ -563,6 +576,7 @@ fn sections_of(kind: &str) -> &'static [&'static str] {
         "time_type" => &["time_types"],
         "observer_policy" => &["observer_policies"],
         "transition" => &["transitions"],
+        "mark" => &["marks"],
         _ => &[],
     }
 }
@@ -731,6 +745,20 @@ pub fn narrative_uses(doc: &Value) -> Vec<Use> {
     out
 }
 
+/// The symbols the catalog's associations attach: each association is a use of the symbol it names, in the
+/// catalog's view (SIGIL S08; the catalog module).
+fn catalog_uses(doc: &Value) -> Vec<Use> {
+    let mut out = Vec::new();
+    for (i, a) in list(doc, "associations").iter().enumerate() {
+        let symbol = a.get("symbol").unwrap_or(&Value::Null);
+        if let Some(kind) = symbol.get("kind").and_then(Value::as_str).and_then(SymbolKind::parse) {
+            let id = symbol.get("id").and_then(Value::as_str).unwrap_or("");
+            push(&mut out, kind.as_str(), id, &format!("associations/{i}"), "catalog");
+        }
+    }
+    out
+}
+
 pub fn actor_uses(doc: &Value) -> Vec<Use> {
     let mut out = Vec::new();
     for a in list(doc, "archetypes") {
@@ -757,17 +785,22 @@ pub fn index(doc: &Value) -> Value {
     let mut uses = world_uses(doc);
     uses.extend(narrative_uses(doc));
     uses.extend(actor_uses(doc));
+    uses.extend(catalog_uses(doc));
     let (project, _) = project_owner_version(doc);
     let symbol_kind = |kind: &str| match kind {
         "entity_type" => SymbolKind::EntityType,
         "resource" => SymbolKind::Resource,
         "event_type" => SymbolKind::Event,
+        "mark" => SymbolKind::Mark,
         _ => SymbolKind::Relationship,
     };
     let mut defined = Vec::new();
     for (section, kind) in KINDS {
         for def in list(doc, section) {
-            let id = text(def, "id");
+            let id = match def {
+                Value::Str(s) => s.as_str(),
+                _ => text(def, "id"),
+            };
             // Who owns the definition, and whether it is the project's own or an imported one (AA-021, AA-022).
             let owner = vocab.get(symbol_kind(kind), id).map_or(project.as_str(), |s| s.owner.as_str());
             defined.push(Value::map([
@@ -785,6 +818,7 @@ pub fn index(doc: &Value) -> Value {
         "entity_type" => vocab.contains(SymbolKind::EntityType, &u.id),
         "relationship_kind" => vocab.contains(SymbolKind::Relationship, &u.id),
         "resource" => vocab.contains(SymbolKind::Resource, &u.id),
+        "mark" => vocab.contains(SymbolKind::Mark, &u.id),
         _ => true,
     };
     let undeclared = uses

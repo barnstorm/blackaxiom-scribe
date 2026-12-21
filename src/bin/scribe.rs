@@ -20,6 +20,15 @@
 //! scribe generate <dir> --accept <proposal.json> [--only id,id]   accept a reviewed proposal, all of it or the changes named
 //! scribe generate <dir> --reject <proposal.json>            reject it: the project is unchanged
 //! scribe studio <dir> [--port N] [--template T] open the local web studio (creates the project if absent)
+//! scribe sigil mark <dir> <id> [--label L]                          declare a plain mark (SIGIL)
+//! scribe sigil register <dir> <instance> <namespace> <local> [--scope S] [--label L]   register a reference
+//! scribe sigil retire|reinstate <dir> <instance> <namespace> <local>
+//! scribe sigil attach|detach <dir> <instance> <namespace> <local> <kind> <symbol> [--scope S]
+//! scribe sigil labels <dir> <instance> <namespace> <local> [--json]       the symbols on a reference
+//! scribe sigil find <dir> <kind> <symbol> [--json]                        the references carrying a symbol
+//! scribe sigil validate <dir> [--json]                                    the catalog's own diagnostics
+//! scribe sigil export <dir>                                               write dist/ (sigil.json among the files)
+//! scribe sigil read <file>                                                reopen and validate an exported catalog
 //! scribe catalog                                print the EDICT command and event catalog
 
 use scribe::workspace::{list, pretty, text, Project, PROJECT_FILE};
@@ -462,12 +471,232 @@ fn run() -> Result<bool, String> {
             scribe::studio::serve(port, project, arg(&args, "--ui"))?;
             Ok(true)
         }
+        "sigil" => {
+            // The project's semantic marks and associations (SIGIL S08): author, inspect, validate and export from
+            // the command line; the studio's Catalog panel does the same through one endpoint. Every edit is one
+            // operation on project.json, refused whole when it is not valid against the project as it stands.
+            use scribe::catalog;
+            let sub = args.get(1).map(String::as_str).unwrap_or("");
+            let dir = || args.get(2).filter(|a| !a.starts_with("--")).map(|s| Path::new(s).to_path_buf()).ok_or("missing project directory");
+            let word = |i: usize, what: &str| -> Result<String, String> {
+                args.get(i).filter(|a| !a.starts_with("--")).cloned().ok_or(format!("missing {what}"))
+            };
+            let triple = || -> Result<(String, String, String), String> { Ok((word(3, "instance id")?, word(4, "namespace")?, word(5, "local id")?)) };
+            let json_out = args.iter().any(|a| a == "--json");
+            let apply_edit = |op: catalog::Edit| -> Result<bool, String> {
+                let dir = dir()?;
+                let mut p = Project::load(&dir)?;
+                let before = pretty(&p.doc);
+                let doc = catalog::apply(Some(&p.dir), &p.doc, &op).map_err(|r| catalog::refusal_text(&r))?;
+                if pretty(&doc) == before {
+                    return Ok(false);
+                }
+                p.doc = doc;
+                p.save_doc()?;
+                Ok(true)
+            };
+            match sub {
+                "mark" => {
+                    let id = word(3, "mark id (namespace:name)")?;
+                    let label = arg(&args, "--label").unwrap_or_default();
+                    if apply_edit(catalog::Edit::Mark { id: id.clone(), label })? {
+                        println!("declared mark {id}");
+                    } else {
+                        println!("the mark {id} is already declared");
+                    }
+                    Ok(true)
+                }
+                "unmark" => {
+                    let id = word(3, "mark id")?;
+                    if apply_edit(catalog::Edit::Unmark { id: id.clone() })? {
+                        println!("removed mark {id} and the associations that used it");
+                    } else {
+                        println!("the mark {id} is not declared");
+                    }
+                    Ok(true)
+                }
+                "register" => {
+                    let (instance_id, namespace, local_id) = triple()?;
+                    let scope = arg(&args, "--scope");
+                    let label = arg(&args, "--label").unwrap_or_default();
+                    if apply_edit(catalog::Edit::Register { instance_id: instance_id.clone(), namespace: namespace.clone(), local_id: local_id.clone(), scope, label })? {
+                        println!("registered {instance_id}/{namespace}:{local_id}");
+                    } else {
+                        println!("{instance_id}/{namespace}:{local_id} is already registered");
+                    }
+                    Ok(true)
+                }
+                "retire" | "reinstate" => {
+                    let (instance_id, namespace, local_id) = triple()?;
+                    let retiring = sub == "retire";
+                    let op = if retiring {
+                        catalog::Edit::Retire { instance_id: instance_id.clone(), namespace: namespace.clone(), local_id: local_id.clone() }
+                    } else {
+                        catalog::Edit::Reinstate { instance_id: instance_id.clone(), namespace: namespace.clone(), local_id: local_id.clone() }
+                    };
+                    if apply_edit(op)? {
+                        println!("{} {instance_id}/{namespace}:{local_id}", if retiring { "retired" } else { "reinstated" });
+                    } else {
+                        println!("{instance_id}/{namespace}:{local_id} was already {}", if retiring { "retired" } else { "active" });
+                    }
+                    Ok(true)
+                }
+                "attach" | "detach" => {
+                    let (instance_id, namespace, local_id) = triple()?;
+                    let kind = word(6, "symbol kind (for example mark)")?;
+                    let symbol = word(7, "symbol id")?;
+                    let scope = arg(&args, "--scope");
+                    let attaching = sub == "attach";
+                    let op = if attaching {
+                        catalog::Edit::Attach { instance_id: instance_id.clone(), namespace: namespace.clone(), local_id: local_id.clone(), kind: kind.clone(), symbol: symbol.clone(), scope }
+                    } else {
+                        catalog::Edit::Detach { instance_id: instance_id.clone(), namespace: namespace.clone(), local_id: local_id.clone(), kind: kind.clone(), symbol: symbol.clone(), scope }
+                    };
+                    if apply_edit(op)? {
+                        println!("{} the {kind} {symbol} {instance_id}/{namespace}:{local_id}", if attaching { "attached" } else { "detached" });
+                    } else {
+                        println!("already so: nothing changed");
+                    }
+                    Ok(true)
+                }
+                "labels" => {
+                    let p = Project::load(&dir()?)?;
+                    let (instance_id, namespace, local_id) = triple()?;
+                    let b = p.build();
+                    let Some(c) = b.catalog.as_ref() else { return Err("this project declares no marks, references or associations".into()) };
+                    let found = c.labels((&instance_id, &namespace, &local_id));
+                    if json_out {
+                        print!(
+                            "{}",
+                            pretty(&Value::map([(
+                                "labels",
+                                Value::List(found.iter().map(|(k, id)| Value::map([("kind", k.as_str().into()), ("id", id.as_str().into())])).collect()),
+                            )]))
+                        );
+                    } else {
+                        for (k, id) in &found {
+                            println!("{} {}", k.as_str(), id);
+                        }
+                        if found.is_empty() {
+                            println!("(no symbols: the reference is unknown, retired or unmarked)");
+                        }
+                    }
+                    Ok(true)
+                }
+                "find" => {
+                    let p = Project::load(&dir()?)?;
+                    let kind = word(3, "symbol kind (for example mark)")?;
+                    let symbol = word(4, "symbol id")?;
+                    let kind = nexus::SymbolKind::parse(&kind).ok_or_else(|| format!("unknown symbol kind {kind:?}"))?;
+                    let b = p.build();
+                    let Some(c) = b.catalog.as_ref() else { return Err("this project declares no marks, references or associations".into()) };
+                    let found = c.find(kind, &symbol);
+                    if json_out {
+                        print!("{}", pretty(&Value::map([("references", Value::List(found.iter().map(|r| r.to_value()).collect()))])));
+                    } else {
+                        for r in &found {
+                            println!("{}  (scope {})", r.name(), r.scope);
+                        }
+                        if found.is_empty() {
+                            println!("(no references carry the {} {})", kind.as_str(), symbol);
+                        }
+                    }
+                    Ok(true)
+                }
+                "validate" => {
+                    let p = Project::load(&dir()?)?;
+                    let b = p.build();
+                    let Some(c) = b.catalog.as_ref() else {
+                        println!("no catalog: the project declares no marks, references or associations");
+                        return Ok(true);
+                    };
+                    for d in &c.diagnostics {
+                        println!("{}", d.render());
+                    }
+                    let errors = c.diagnostics.iter().filter(|d| d.severity == scribe::world::Severity::Error).count();
+                    if json_out {
+                        print!(
+                            "{}",
+                            pretty(&Value::map([
+                                ("ok", (errors == 0).into()),
+                                ("errors", (errors as i64).into()),
+                                ("diagnostics", Value::List(c.diagnostics.iter().map(|d| d.to_value()).collect())),
+                                ("counts", Value::map([
+                                    ("marks", (c.marks.len() as i64).into()),
+                                    ("references", (c.references.len() as i64).into()),
+                                    ("associations", (c.associations.len() as i64).into()),
+                                    ("private_scopes", (c.private_scopes.len() as i64).into()),
+                                ])),
+                            ]))
+                        );
+                    } else if errors == 0 {
+                        println!(
+                            "the catalog is valid: {} mark(s), {} reference(s), {} association(s), {} private scope(s)",
+                            c.marks.len(),
+                            c.references.len(),
+                            c.associations.len(),
+                            c.private_scopes.len()
+                        );
+                    } else {
+                        println!("{} error(s)", errors);
+                    }
+                    Ok(errors == 0)
+                }
+                "export" => {
+                    let p = Project::load(&dir()?)?;
+                    for f in scribe::export(&p.dir, &p.doc)? {
+                        println!("wrote {}", f.display());
+                    }
+                    Ok(true)
+                }
+                "read" => {
+                    let file = args.get(2).filter(|a| !a.starts_with("--")).ok_or("missing catalog file (scribe sigil read <file>)")?;
+                    let raw = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+                    let v = nexus::json::parse(&raw).map_err(|e| format!("{file}: {}", e.message))?;
+                    match catalog::read_file(&v) {
+                        Ok(read) => {
+                            if json_out {
+                                print!(
+                                    "{}",
+                                    pretty(&Value::map([
+                                        ("ok", true.into()),
+                                        ("marks", (read.catalog.marks.len() as i64).into()),
+                                        ("references", (read.catalog.references.len() as i64).into()),
+                                        ("associations", (read.catalog.associations.len() as i64).into()),
+                                        ("imports", (read.imports.len() as i64).into()),
+                                    ]))
+                                );
+                            } else {
+                                println!(
+                                    "valid: {} mark(s), {} reference(s), {} association(s), {} import(s)",
+                                    read.catalog.marks.len(),
+                                    read.catalog.references.len(),
+                                    read.catalog.associations.len(),
+                                    read.imports.len()
+                                );
+                            }
+                            Ok(true)
+                        }
+                        Err(problems) => {
+                            for problem in &problems {
+                                println!("{problem}");
+                            }
+                            Err(format!("{} problem(s) in {file}", problems.len()))
+                        }
+                    }
+                }
+                _ => {
+                    println!("usage: scribe sigil <mark|unmark|register|retire|reinstate|attach|detach|labels|find|validate|export> <dir> ...  |  scribe sigil read <file>");
+                    Ok(false)
+                }
+            }
+        }
         "catalog" => {
             print!("{}", pretty(&edict::schema::catalog()));
             Ok(true)
         }
         _ => {
-            println!("usage: scribe new|validate|run|inspect|export|bundle|lock|generate|studio <dir> ...  |  scribe catalog");
+            println!("usage: scribe new|validate|run|inspect|export|bundle|lock|generate|studio|sigil <dir> ...  |  scribe catalog");
             Ok(false)
         }
     }

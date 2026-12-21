@@ -188,6 +188,9 @@ fn section_of(s: &Symbol) -> Option<&'static str> {
         SymbolKind::TimeType => "time_types",
         SymbolKind::ObserverPolicy => "observer_policies",
         SymbolKind::Transition => "transitions",
+        // A plain mark is public vocabulary (SIGIL SG01): it is placed in the marks section so the studio and the
+        // catalog read it as a definition, and no engine compiles it.
+        SymbolKind::Mark => "marks",
     })
 }
 
@@ -534,6 +537,11 @@ pub fn export_documents(b: &Build, doc: &Value) -> Result<Vec<(String, Value)>, 
         out.push((format!("{name}.animuspack.json"), a.package.as_ref().ok_or("the actors did not compile")?.to_value()));
         out.push((format!("{name}.actorbindings.json"), crate::actors::bindings(doc)));
     }
+    if let Some(c) = &b.catalog {
+        // The standalone public catalog (SIGIL S08): what the project declares, with the vocabulary its endpoints
+        // resolve against pinned inside it, so a reader needs NEXUS alone.
+        out.push((format!("{name}.sigil.json"), c.export_value(&crate::catalog::pinned_symbols(&b.composed))));
+    }
     Ok(out)
 }
 
@@ -584,6 +592,20 @@ pub fn manifest(b: &Build, doc: &Value) -> Result<ContentManifest, String> {
                 ("schema_version", schema_version.into()),
                 ("binary", format!("{name}.cngb").as_str().into()),
                 ("binary_hash", json::sha256_hex(&binary).into()),
+            ]),
+        );
+    }
+    if let Some(c) = &b.catalog {
+        let file = format!("{name}.sigil.json");
+        let value = documents.iter().find(|(f, _)| *f == file).map(|(_, v)| v.clone()).unwrap_or(Value::Null);
+        m.add_engine_section(
+            "sigil",
+            Value::map([
+                ("catalog", file.as_str().into()),
+                ("catalog_hash", json::hash(&value).into()),
+                ("marks", (c.marks.len() as i64).into()),
+                ("references", (c.references.iter().filter(|r| !r.retired && !c.private_scopes.contains(&r.scope)).count() as i64).into()),
+                ("associations", (value.get("associations").and_then(Value::as_list).unwrap_or_default().len() as i64).into()),
             ]),
         );
     }

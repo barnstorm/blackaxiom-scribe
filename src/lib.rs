@@ -19,6 +19,7 @@ pub mod authority;
 pub mod compiler;
 pub mod bundle;
 pub mod calibration;
+pub mod catalog;
 pub mod forms;
 pub mod generate;
 pub mod imports;
@@ -89,6 +90,9 @@ pub struct Build {
     pub authority: authority::Check,
     /// Fields and sections of the project document that nothing reads (`schema`): warnings, at the field.
     pub unknown: Vec<world::Diagnostic>,
+    /// The project's semantic marks and associations (SIGIL S08), when it declares any: what `export`
+    /// writes as `sigil.json`, with the diagnostics of the catalog's own checks.
+    pub catalog: Option<catalog::Catalog>,
 }
 
 impl Build {
@@ -101,6 +105,7 @@ impl Build {
         out.extend(self.imports.diagnostics.iter().cloned());
         out.extend(self.authority.diagnostics.iter().cloned());
         out.extend(self.unknown.iter().cloned());
+        out.extend(self.catalog.iter().flat_map(|c| c.diagnostics.iter().cloned()));
         out
     }
 
@@ -123,6 +128,7 @@ impl Build {
         all.extend(self.joins.iter_mut());
         all.extend(self.vocabulary.iter_mut());
         all.extend(self.unknown.iter_mut());
+        all.extend(self.catalog.iter_mut().flat_map(|c| c.diagnostics.iter_mut()));
         all.extend(self.imports.diagnostics.iter_mut());
         all.extend(self.authority.diagnostics.iter_mut());
         all
@@ -198,7 +204,17 @@ pub fn build_in(dir: Option<&Path>, local: &Value) -> Build {
     // reads is reported at the field).
     let unknown = schema::unknown_fields(local);
 
-    let mut build = Build { world, narrative, actors, joins, vocabulary, unresolved, symbols: symbols::symbol_file(doc), imports, composed, authority, unknown };
+    // The catalog (SIGIL S08): present when the project declares any mark, reference, association or private
+    // scope. Its unresolved endpoints are warnings in a draft and refuse the export, like the engines' own
+    // unresolved references (AA-026); every other catalog finding is an error.
+    let catalog = catalog::present(doc).then(|| {
+        let mut c = catalog::of(doc);
+        c.check(doc, &full_vocab);
+        unresolved.extend(c.unresolved.iter().map(|(kind, id, at)| nexus::Reference::new(*kind, id.as_str(), at.as_str())));
+        c
+    });
+
+    let mut build = Build { world, narrative, actors, joins, vocabulary, unresolved, symbols: symbols::symbol_file(doc), imports, composed, authority, unknown, catalog };
     locate(&mut build, dir, local);
     build
 }

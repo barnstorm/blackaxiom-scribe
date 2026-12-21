@@ -313,3 +313,21 @@ BlackAxiom shall provide composable authoring environments that correspond to co
 EDICT is concerned with state and consequence. ANIMUS is concerned with persistent agency. OMEN is concerned with conditional development. ORACLE is concerned with decision computation. NEXUS is concerned with interoperability.
 
 Each application shall preserve the ergonomics of its mission. Each application shall permit its work to participate in the others. Neither shared symbols nor shared infrastructure shall erase the distinction between the problems these applications solve.
+
+## Authoring an optional catalog
+
+The existing twelve authoring kinds remain available. A mark is an additional plain classification in the shared vocabulary. Reuse existing typed symbols for resources, events or actions. Use a mark when a name needs no definition beyond its identity. Use the Catalog tab in Studio to inspect which source owns a mark, register a stable reference, attach a symbol and inspect matches. Save filenames and transforms in the source tool. Supply each placement's labels explicitly.
+
+For an existing project in `coast`, these commands declare and use a mark.
+
+```text
+scribe sigil mark coast coast:net_repair --label "Net repair"
+scribe sigil register coast port placement p1 --scope coast:scene
+scribe sigil attach coast port placement p1 mark coast:net_repair --scope coast:scene
+scribe sigil labels coast port placement p1
+scribe sigil find coast mark coast:net_repair
+scribe sigil validate coast
+scribe export coast
+```
+
+Use `scribe sigil read` with the exported `dist/<world>.sigil.json` file. Keep the authoring project private. Withhold a registration scope to omit its references or an annotation scope to omit only its contributions. A mark's name remains public. Retiring a reference reserves its ID in the project and removes it from publication. Use `reinstate` only for the same source object. Remove uses before deleting a mark.

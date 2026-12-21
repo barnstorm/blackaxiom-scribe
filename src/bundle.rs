@@ -110,6 +110,9 @@ pub fn export(build: &Build, doc: &Value, graphs: Option<Vec<String>>) -> Result
         ("manifest", manifest.to_value()),
         ("lock", build.imports.lock(&manifest.pack_id)),
     ]);
+    if let (Some(catalog),Value::Map(m))=(&build.catalog,&mut b) {
+        m.insert("sigil".into(),catalog.export_value(&crate::catalog::pinned_symbols(&build.composed)));
+    }
     let h = bundle_hash(&b);
     if let Value::Map(m) = &mut b {
         m.insert("hash".into(), h.as_str().into());

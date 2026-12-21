@@ -59,6 +59,8 @@ impl StudioState {
             // local one (AA-022).
             ("symbols", crate::symbols::index(&self.built.composed)),
             ("imports", self.imports_json()),
+            // The marks and associations the project authors (SIGIL S08): the page's Catalog panel edits them.
+            ("sigil", self.built.catalog.as_ref().map_or(Value::Null, |c| c.view.clone())),
             ("catalog", edict::schema::catalog()),
             // The world view's forms, as data the page renders (`crate::forms`).
             ("forms", crate::forms::catalog()),
@@ -401,6 +403,37 @@ impl StudioState {
                 }
                 Err(e) => err(e),
             },
+            ("POST", "/api/sigil") => {
+                // One catalog edit (SIGIL S08): applied as the command line applies it, refused with a code and
+                // nothing changed. An accepted edit is one operation on the document: saved, and undone as one.
+                let Some(spec) = req.get("edit") else { return err("the request has no edit: {op, reference, kind, id, scope}") };
+                let edit = match crate::catalog::Edit::from_value(spec) {
+                    Ok(e) => e,
+                    Err(e) => return err(e),
+                };
+                match crate::catalog::apply(Some(&self.project.dir), &self.project.doc, &edit) {
+                    Ok(doc) => {
+                        if doc != self.project.doc {
+                            self.undo.push(self.project.doc.clone());
+                            if self.undo.len() > UNDO_LIMIT {
+                                self.undo.remove(0);
+                            }
+                            self.redo.clear();
+                            if let Err(e) = self.set_doc(doc) {
+                                return err(e);
+                            }
+                        }
+                        (200, self.state_json())
+                    }
+                    Err(refusal) => {
+                        let (code, mut body) = err(crate::catalog::refusal_text(&refusal));
+                        if let Value::Map(m) = &mut body {
+                            m.insert("refusal".into(), refusal.to_value());
+                        }
+                        (code, body)
+                    }
+                }
+            }
             (_, p) if p.starts_with("/api/inspect/") => self.inspect(&p["/api/inspect/".len()..], &req),
             _ => (404, Value::map([("error", "not found".into())])),
         }
