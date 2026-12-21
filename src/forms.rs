@@ -747,6 +747,46 @@ fn perception() -> Value {
     )
 }
 
+/// A learning rule (ANIMUS addendum A8; `animus::learning::LearningRule::from_value` reads these keys). A field with
+/// `knob` is drawn as a slider beside its number; `learning_curve` draws what the numbers come to.
+fn learning_rule() -> Value {
+    let knob = |key: &str, label: &str, help: &str, ends: Vec<(&'static str, Value)>| with(field(key, label, "int", help), vec![("knob", Value::map(ends)), ("group", s("How it learns"))]);
+    actor_kind(
+        "learning_rule",
+        "learning",
+        "Learning rule",
+        "Learning rules",
+        "An event that moves what an actor estimates, instead of telling it. Each time, the estimate goes part of the way toward the evidence and stays within its bounds. It is the actor's own belief: goals, targets and conditions read it like any other. An actor learns only from events it may see, and from each one once.",
+        "learning:rule",
+        "rule",
+        Value::map([
+            ("label", s("New learning rule")),
+            ("event_type", s("")),
+            ("subject", Value::map([("event_subject", true.into())])),
+            ("predicate", Value::map([("value", s("trust"))])),
+            ("value", Value::map([("value", true.into())])),
+            ("recipients", s("visible")),
+            ("rate", 250.into()),
+        ]),
+        vec![
+            done(with(field("event_type", "It learns from events of type", "pick", "A world event type, or one a host publishes."), vec![("opts", s("events"))])),
+            done(field("recipients", "Who learns", "recipients", "Everyone the event may reach, or only those its payload names (still bounded by what each may see).")),
+            source("subject", "The estimate is about", "The event's subject, a field of its payload, or a name written here. agent is the learner itself."),
+            done(field("predicate.value", "Its name", "mono", "Goals read it as subject.name. A goal can weigh what it has learned of somebody another belief names: {agent.across}.name.")),
+            source("value", "The evidence", "A whole number to move toward; true is the highest the estimate goes, false the lowest."),
+            done(with(field("given", "Only while it believes", "facts", "Things that happen together become linked: leave this empty to learn from the event alone. {subject}.name is a fact about whatever the estimate is about. A belief that is forgotten after some ticks sets how close together counts."), vec![("group", s("Association (Hebbian)"))])),
+            done(with(field("otherwise", "When it does not believe that, move toward", "int", "Empty: the event then teaches nothing. The lowest bound lets a link weaken when the two happen apart."), vec![("blank", true.into()), ("group", s("Association (Hebbian)"))])),
+            done(with(field("curve", "What that comes to", "learning_curve", ""), vec![("group", s("How it learns"))])),
+            done(with(knob("rate", "Rate", "How far each lesson goes, per thousand of what is left.", vec![("min", 1.into()), ("max", 1000.into())]), vec![("def", 250.into())])),
+            done(knob("initial", "Starts at", "The estimate before the first lesson. Until then the actor holds no belief of it.", vec![("min", s("min")), ("max", s("max")), ("start", s("min"))])),
+            done(with(field("min", "Lowest", "int", ""), vec![("def", 0.into()), ("group", s("How it learns"))])),
+            done(with(field("max", "Highest", "int", ""), vec![("def", 1000.into()), ("group", s("How it learns"))])),
+            done(with(field("keep_evidence_ticks", "Remembers which events it learned from for (ticks)", "int", "An event teaches an actor once. Empty: 100."), vec![("min", 1.into()), ("blank", true.into()), ("group", s("Evidence"))])),
+            done(with(field("evidence_fields", "Kept as evidence", "list", "Comma-separated payload fields recorded with the estimate."), vec![("group", s("Evidence"))])),
+        ],
+    )
+}
+
 /// An inference rule (ANIMUS spec 8: "An inference rule must declare its input predicates, output predicate, and
 /// confidence calculation"; `animus::InferenceRule::from_value`).
 fn inference_rule() -> Value {
@@ -966,7 +1006,7 @@ pub fn catalog() -> Value {
             m.insert("module".into(), s("world"));
         }
     }
-    kinds.extend([perception(), inference_rule(), activity(), routine(), decision_profile()]);
+    kinds.extend([perception(), learning_rule(), inference_rule(), activity(), routine(), decision_profile()]);
     Value::map([
         ("kinds", Value::List(kinds)),
         ("engine_entity_types", engine_entity_types()),

@@ -58,6 +58,14 @@ fn the_form_catalogue_covers_every_field_animus_reads() {
     assert_eq!(written, keys_of(&perception_to_value(&rule)), "sensor rule");
     assert_eq!((text(form, "section"), text(form, "view"), text(form, "module")), ("perception", "actors", "actors"));
 
+    // Learning rules (A8). The picture of what the numbers come to is drawn, not written.
+    let learning = animus::LearningRule::from_value(&v(r#"{"id": "l", "event_type": "e", "subject": {"payload": "who"}, "predicate": {"value": "p"}, "value": {"value": true}, "rate": 5}"#)).unwrap();
+    let form = kind_form(&catalog, "learning_rule");
+    let mut written = field_keys(list(form, "fields"));
+    assert!(written.remove("curve"));
+    written.insert("id".into());
+    assert_eq!(written, keys_of(&learning.to_value()), "learning rule");
+
     // Inference rules (spec 8): premises, output (subject, predicate, value) and the confidence factor.
     let inference = InferenceRule::from_value(&v(r#"{"id": "i", "premises": [{"subject": "a", "predicate": "b", "value": 1}], "output": {"subject": "a", "predicate": "c", "value": 2}, "confidence_factor": 700}"#)).unwrap();
     let form = kind_form(&catalog, "inference_rule");
@@ -155,7 +163,7 @@ fn the_form_catalogue_covers_every_field_animus_reads() {
     pkg.failure_cooldown_ticks = 9;
     let full = v(&json::encode(&pkg.to_value()));
     let mut sections = keys_of(&full);
-    for k in ["profiles", "profile_overrides", "perception_rules", "action_failure_cooldowns", "belief_decay", "fidelity", "collectives", "activities", "routines", "decision_profiles"] {
+    for k in ["profiles", "profile_overrides", "perception_rules", "learning_rules", "action_failure_cooldowns", "belief_decay", "fidelity", "collectives", "activities", "routines", "decision_profiles"] {
         sections.insert(k.into()); // written only when present
     }
     let authored_in: &[(&str, &str)] = &[
@@ -163,7 +171,7 @@ fn the_form_catalogue_covers_every_field_animus_reads() {
         ("package_id", "project"), ("version", "project"), ("seed", "project"),
         ("goal_hysteresis", "actor_settings"), ("failure_cooldown_ticks", "actor_settings"), ("max_planning_expansions", "actor_settings"),
         ("need_rules", "needs"), ("goals", "goals"), ("actions", "actions"), ("agents", "actors"),
-        ("inference_rules", "form inference_rule"), ("perception_rules", "form perception_rule"), ("activities", "form activity"), ("routines", "form routine"),
+        ("inference_rules", "form inference_rule"), ("perception_rules", "form perception_rule"), ("learning_rules", "form learning_rule"), ("activities", "form activity"), ("routines", "form routine"),
         ("decision_profiles", "form decision_profile"), ("profiles", "archetypes"), ("profile_overrides", "actors"), ("action_failure_cooldowns", "actions"),
         ("belief_decay", "life"), ("fidelity", "life"), ("collectives", "life"),
     ];
@@ -360,6 +368,81 @@ impl animus::WorldProvider for TestWorld {
 /// What `actor` believes of `subject.predicate`: (value, confidence, expiry tick).
 fn belief(k: &animus::AnimusKernel, actor: &str, subject: &str, predicate: &str) -> Option<(Value, i64, Option<i64>)> {
     k.beliefs[actor].belief(subject, predicate).map(|b| (b.value, b.confidence, b.expiry_tick))
+}
+
+#[test]
+fn malformed_learning_cannot_disappear_during_export() {
+    for bad in [r#"{"id":"learning:bell"}"#, "true", "null", r#""bell""#] {
+        let mut doc = v(r#"{"modules":{"actors":true}}"#);
+        if let Value::Map(fields) = &mut doc {
+            fields.insert("learning".into(), v(bad));
+        }
+        let result = scribe::actors::compile(&doc);
+        assert!(result.diagnostics.iter().any(|d| d.path == "learning" && d.code == "INVALID_FIELD"), "{bad}: {:?}", result.diagnostics);
+        assert!(result.errors() > 0);
+    }
+}
+
+/// Addendum A8, made in the page: the bell comes to mean food when the two happen together, and the link weakens when
+/// they happen apart. The numbers are turned on the knobs, the picture says what they come to by the arithmetic
+/// ANIMUS uses, and ANIMUS alone runs the exported package to the same numbers. A rule that could never move its
+/// estimate is refused at the rule.
+#[test]
+fn a_learning_rule_is_made_in_the_page_and_runs_on_animus_alone() {
+    let (dir, mut studio) = studio_with_names("learning", &["ringing", "means_food"], &[], &["local:rang", "local:fed"], &[]);
+    let mut steps = archetype_steps("local:dog", "", &["agent:a"]);
+    steps.extend([
+        add("Sensor rules"),
+        set("id", "perception:ring"),
+        set("fm.event_type", "local:rang"),
+        set("fm.predicate.v", "ringing"),
+        set("fm.expires_after", "2"),
+        add("Learning rules"),
+        set("id", "learning:bell"),
+        set("fm.event_type", "local:fed"),
+        set("fm.subject.k", "payload"),
+        set("fm.subject.v", "near"),
+        set("fm.predicate.value", "means_food"),
+        see("evidence against"),
+        click("fm.given.add"),
+        set("fm.given.0.k", "{subject}.ringing"),
+        see("Happening apart teaches nothing."),
+        set("fm.otherwise", "0"),
+        set("fm.rate.knob", "300"),
+        set("fm.initial.knob", "100"),
+        see("apart"),
+        see("Half way up after 2 lessons. It settles at 997"),
+        see("Without lessons it stays as it is."),
+    ]);
+    drive(&mut studio, steps);
+    let (pkg, _) = validate_and_export(&mut studio);
+    assert_eq!(
+        pkg.learning_rules.iter().map(|r| r.to_value()).collect::<Vec<_>>(),
+        [v(r#"{"id": "learning:bell", "event_type": "local:fed", "subject": {"payload": "near"}, "predicate": {"value": "means_food"}, "value": {"value": true}, "recipients": "visible",
+            "given": {"{subject}.ringing": true}, "otherwise": 0, "rate": 300, "min": 0, "max": 1000, "initial": 100, "keep_evidence_ticks": 100, "evidence_fields": []}"#)]
+    );
+    let rule = pkg.learning_rules[0].arithmetic();
+    let ups: Vec<i64> = std::iter::successors(Some(100), |x| rule.step(*x, 1000).ok()).take(400).collect();
+    assert_eq!((ups.iter().position(|x| *x >= 550), ups[399]), (Some(2), 997), "the picture and the engine agree");
+
+    let mut k = pkg.instantiate().unwrap();
+    let world = TestWorld::default();
+    k.register_provider(Box::new(world.clone())).unwrap();
+    let near = || Value::map([("near", "bell:1".into())]);
+    world.publish(1, "local:rang", "bell:1", v("{}"));
+    world.publish(1, "local:fed", "dish:1", near());
+    k.step(1, 100).unwrap();
+    assert_eq!(belief(&k, "agent:a", "bell:1", "means_food"), Some((ups[1].into(), 1000, None)), "together");
+    k.step(8, 100).unwrap();
+    world.publish(9, "local:fed", "dish:1", near());
+    k.step(9, 100).unwrap();
+    assert_eq!(belief(&k, "agent:a", "bell:1", "means_food"), Some((rule.step(ups[1], 0).unwrap().into(), 1000, None)), "apart");
+
+    // The fading knob opens or makes the fading rule of this estimate; a step too small to move it is refused.
+    drive(&mut studio, vec![view(ACTORS), pick("learning_rule", "learning:bell"), click("fm.curve.fade"), pick("learning_rule", "learning:bell"), see("Without lessons it is forgotten after 100 ticks"), set("fm.max", "3"), set("fm.initial", "0"), see("Evidence for it no longer moves it from 0.")]);
+    let (_, state) = studio.handle("GET", "/api/state", "");
+    assert!(diagnostics(&state).iter().any(|(s, path, _)| s == "error" && path == "learning/learning:bell/rate"), "{:?}", diagnostics(&state));
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// SC-01.T1 and T2 for sensor rules and inference rules (ANIMUS spec 8: "Implement sensor providers"; "An inference

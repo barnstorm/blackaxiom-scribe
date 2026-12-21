@@ -3191,13 +3191,15 @@ const LIFE_OPTS = {
   graphs: () => D("graphs").map((g) => [g.id, label(g)]),
 };
 // One control for one field. Types: text, mono, int, bool, select, pick (a select that keeps an unknown value),
-// list (comma-separated), ints, value (true, false, a number or text), json, rows; and for the actors view: source
+// learning_curve (a picture of a learning rule, writes nothing), list (comma-separated), ints, value (true, false, a number or text), json, rows; and for the actors view: source
 // (where a sensor rule reads a part), recipients, group (an optional set of fields), checks (one box per option),
 // facts (subject.predicate = value), terms (weighted inputs) and intmap (name -> whole number).
 function lifeControl(fk, f, v, set, def) {
   const opts = f.options || (f.opts ? LIFE_OPTS[f.opts]() : []);
   switch (f.type) {
-    case "int": return intIn(fk, v === undefined ? (f.blank ? "" : f.def === undefined ? 0 : f.def) : v, (n) => set(n === null ? (f.blank ? undefined : f.def || 0) : n), f.min === undefined ? {} : { min: f.min });
+    case "learning_curve": return learningCurve(fk, def);
+    case "int": if (f.knob) return knobControl(fk, f, v, set, def);
+      return intIn(fk, v === undefined ? (f.blank ? "" : f.def === undefined ? 0 : f.def) : v, (n) => set(n === null ? (f.blank ? undefined : f.def || 0) : n), f.min === undefined ? {} : { min: f.min });
     case "bool": return h("label", { style: "display:block;font-weight:400" }, h("input", { "data-fk": fk, type: "checkbox", checked: v === undefined ? !!f.def : !!v, onchange: (e) => set(e.target.checked) }), " " + (f.text || ""));
     case "select": return selectIn(fk, v === undefined ? "" : v, opts, (x) => set(x));
     case "pick": return [textIn(fk, v, (x) => set(x), { class: "mono", list: fk + ".opts" }), h("datalist", { id: fk + ".opts" }, opts.map((o) => h("option", { value: o[0] }, o[1])))];
@@ -3228,7 +3230,7 @@ function lifeFields(fk, def, fields, change) {
     const head = f.group && f.group !== group ? h("h4", {}, f.group) : null;
     group = f.group || null;
     const ctl = lifeControl(fk + "." + f.key, f, lifeGet(def, f.key), (v) => change(f.key, v), def);
-    return [head, ["rows", "effects", "params", "group", "facts", "terms"].includes(f.type) ? [h("h4", {}, f.label), f.help ? h("p", { class: "help" }, f.help) : null, ctl]
+    return [head, ["rows", "effects", "params", "group", "facts", "terms", "learning_curve"].includes(f.type) ? [h("h4", {}, f.label), f.help ? h("p", { class: "help" }, f.help) : null, ctl]
       : field(f.type === "bool" ? "" : f.label, ctl, f.help)];
   });
 }
@@ -3239,6 +3241,56 @@ function lifeRows(fk, f, rows, set) {
       h("div", { class: "sh" }, h("span", {}, r.id || r.name || f.one + " " + (i + 1)), h("span", { style: "flex:1" }), h("button", { class: "ghost", title: "Remove", "data-fk": fk + "." + i + ".remove", onclick: () => set(rows.filter((_, j) => j !== i)) }, "✕")),
       lifeFields(fk + "." + i, r, f.cols, (key, v) => put(i, key, v)))),
     h("button", { "data-fk": fk + ".add", onclick: () => set(rows.concat([typeof f.make === "function" ? f.make(rows) : clone(f.make)])) }, "+ " + f.one)];
+}
+// A whole number as a slider beside its box. An end of the slider is a number, or the name of the field that bounds
+// it. While it is dragged the learning picture follows; letting go writes the value.
+function knobControl(fk, f, v, set, def) {
+  const end = (x) => (typeof x === "string" ? learningNumbers(def)[x] : x);
+  const at = v === undefined ? (f.knob.start ? end(f.knob.start) : f.def) : v;
+  const box = intIn(fk, at, (n) => set(n === null ? undefined : n), { style: "max-width:80px" });
+  return h("div", { class: "listrow" }, h("input", { "data-fk": fk + ".knob", type: "range", min: end(f.knob.min), max: end(f.knob.max), step: 1, value: at, "aria-label": f.label, style: "padding:0",
+    oninput: (e) => { box.value = e.target.value; if (LEARNING.redraw) LEARNING.redraw(Object.assign({}, def, { [f.key]: Math.trunc(Number(e.target.value)) })); },
+    onchange: (e) => set(Math.trunc(Number(e.target.value))) }), box);
+}
+// What a learning rule's numbers come to: the engine's own arithmetic (animus AdaptationRule::step), over eight
+// lessons one way and eight the other. A rule with `given` is drawn as a link (Hebbian): together, then apart.
+const LEARNING = { redraw: null, lessons: 8 };
+function learningNumbers(def) {
+  const n = (x, d) => (Number.isInteger(x) ? x : d), min = n(def.min, 0);
+  return { min, max: n(def.max, 1000), initial: n(def.initial, min), rate: n(def.rate, 0), otherwise: n(def.otherwise, null), linked: Object.keys(def.given || {}).length > 0 };
+}
+function learningSteps(def, lessons) {
+  const r = learningNumbers(def), step = (x, to) => Math.min(r.max, Math.max(r.min, x + Math.trunc((to - x) * r.rate / 1000)));
+  const back = r.linked ? r.otherwise : r.min, out = [r.initial];
+  for (let i = 0; i < lessons; i++) out.push(step(out[out.length - 1], r.max));
+  for (let i = 0; i < lessons; i++) out.push(back === null ? out[out.length - 1] : step(out[out.length - 1], back));
+  return out;
+}
+function learningCurve(fk, def) {
+  const W = 300, H = 116, L = 34, B = 20, T = 8, box = h("div", { "data-fk": fk });
+  const draw = (d) => {
+    const r = learningNumbers(d), n = LEARNING.lessons, ys = learningSteps(d, n), span = r.max - r.min;
+    if (!(span > 0) || r.rate < 1 || r.rate > 1000) return fill(box, h("p", { class: "muted", style: "margin:0" }, "The lowest must be below the highest, and the rate from 1 to 1000."));
+    const x = (i) => L + (W - L - 6) * i / (2 * n), y = (v) => T + (H - T - B) * (1 - (v - r.min) / span);
+    const text = (px, py, t, anchor) => svg("text", { x: px, y: py, "font-size": 10, fill: "var(--muted)", "text-anchor": anchor || "middle" }, t);
+    const names = r.linked ? ["together", "apart"] : ["evidence for", "evidence against"];
+    const pic = svg("svg", { viewBox: "0 0 " + W + " " + H, width: "100%", role: "img", "aria-label": "The estimate over " + n + " lessons " + names[0] + " and " + n + " " + names[1] + ": " + ys.join(", ") });
+    for (const v of [r.min, r.max]) pic.append(svg("line", { x1: L, x2: W - 6, y1: y(v), y2: y(v), stroke: "var(--border)" }), text(L - 5, y(v) + 3, String(v), "end"));
+    pic.append(svg("line", { x1: x(n), x2: x(n), y1: T, y2: H - B, stroke: "var(--border)", "stroke-dasharray": "3 3" }), text(x(n / 2), H - 6, names[0]), text(x(n * 1.5), H - 6, names[1]),
+      svg("polyline", { points: ys.map((v, i) => x(i).toFixed(1) + "," + y(v).toFixed(1)).join(" "), fill: "none", stroke: "var(--accent)", "stroke-width": 2, "stroke-linejoin": "round" }));
+    ys.forEach((v, i) => { const dot = svg("circle", { cx: x(i), cy: y(v), r: 3, fill: "var(--accent)" }); dot.append(svg("title", {}, (i ? "After lesson " + i : "At the start") + ": " + v)); pic.append(dot); });
+    const far = learningSteps(d, 400).slice(0, 401), half = far.findIndex((v) => v >= (r.initial + r.max) / 2), top = far[400];
+    fill(box, pic, h("p", { class: "help" }, (top === r.initial ? "Evidence for it no longer moves it from " + r.initial + "." : (half > 0 ? "Half way up after " + half + (half === 1 ? " lesson" : " lessons") + ". " : "") + "It settles at " + top + (top < r.max ? ": a step of less than one is dropped." : "."))
+      + (r.linked && r.otherwise === null ? " Happening apart teaches nothing." : "")));
+  };
+  draw(def);
+  LEARNING.redraw = draw;
+  // An estimate does not fade: the actor grows less sure of it, and once it is forgotten the next lesson starts over.
+  const name = def.predicate && def.predicate.value, fade = name && (D("belief_decay").find((x) => x.predicate === name) || D("belief_decay").find((x) => x.predicate === "*"));
+  const ticks = fade && fade.per_tick > 0 ? Math.max(0, Math.ceil((1000 - (fade.forget_at || 0)) / fade.per_tick)) : null;
+  return [box, h("p", { class: "help" }, ticks === null ? "Without lessons it stays as it is. " : "Without lessons it is forgotten after " + ticks + " ticks, and starts over. ",
+    fade ? h("a", { href: "#", "data-fk": fk + ".fade", onclick: (e) => { e.preventDefault(); select({ kind: "belief_decay", id: fade.id }); } }, "Change how it fades")
+      : name ? h("button", { class: "ghost", "data-fk": fk + ".fade", onclick: () => addDef("belief_decay", { id: uniqueId("belief_decay", "decay:" + name), label: "Forgetting " + name, predicate: name, per_tick: 10, forget_at: 0 }, "belief_decay") }, "+ Let it fade") : null)];
 }
 // Where a sensor rule reads one part of the observation it makes (ANIMUS's perception source): the event's subject,
 // a field of the event's payload, or a value written here.
