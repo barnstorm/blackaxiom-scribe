@@ -600,7 +600,7 @@ pub fn compile(doc: &Value) -> Compiled {
             Ok(x) => check_expr(&x, &ExprCtx { fields: None, in_event: false, strict: true }, &ix, &format!("{path}/expr"), &mut d),
         }
     }
-    check_scenarios(doc, &ix, profile.unwrap_or_default(), &mut d);
+    check_scenarios(doc, &ix, profile.unwrap_or_default(), package.as_ref().map(|p| &p.content), &mut d);
 
     let rule_order = package.as_ref().map(|p| p.content.rules.iter().map(|r| r.id.clone()).collect()).unwrap_or_default();
     let mut out_package = None;
@@ -975,7 +975,7 @@ fn check_effects(effects: &[edict::rules::Effect], cx: &ExprCtx, ix: &Index, pat
     }
 }
 
-fn check_scenarios(doc: &Value, ix: &Index, profile: DomainProfile, d: &mut Diags) {
+fn check_scenarios(doc: &Value, ix: &Index, profile: DomainProfile, content: Option<&edict::Content>, d: &mut Diags) {
     for s in list(doc, "scenarios") {
         let spath = format!("scenarios/{}", text(s, "id"));
         let until = s.get("until").and_then(Value::as_int).unwrap_or(0);
@@ -1003,6 +1003,21 @@ fn check_scenarios(doc: &Value, ix: &Index, profile: DomainProfile, d: &mut Diag
             }
             let cmd = text(st, "command");
             let params = st.get("params").cloned().unwrap_or(Value::Map(BTreeMap::new().into()));
+            // EDICT resolves host intents against authored actions first. Only the runtime
+            // knows whether the precondition and authority checks will hold at this tick.
+            if let Some(action) = content.and_then(|c| c.action(cmd)) {
+                for (name, kind) in &action.parameter_types {
+                    let reason = match params.get(name) {
+                        Some(v) if kind.holds(v) => continue,
+                        Some(_) => "is not of its declared type",
+                        None if action.parameters.contains_key(name) => continue,
+                        None => "is required",
+                    };
+                    d.warn("ENGINE_REFUSED", &path, format!("the runtime will reject this as written: parameter {name} of {cmd} {reason}"));
+                    break;
+                }
+                continue;
+            }
             if edict::domain::is_command(cmd) && !profile.supports_society() {
                 d.warn("UNSUPPORTED_COMMAND", &path, format!("profile {} does not activate {cmd}; the runtime will reject it", profile.as_str()));
             }

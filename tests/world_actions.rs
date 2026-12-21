@@ -47,3 +47,25 @@ fn mistakes_are_reported_on_the_action() {
     );
     assert!(at("world_actions/example:open/precondition", Severity::Warning), "an action the world never refuses");
 }
+
+#[test]
+fn scenario_steps_distinguish_authored_actions_from_builtins_and_typos() {
+    let mut doc = with_actions(r#"[{"id":"example:bid","command":"core:emit","inputs":["amount"],"parameter_types":{"amount":"integer"}}]"#);
+    if let Value::Map(m) = &mut doc {
+        m.insert("scenarios".into(), json::parse(r#"[{"id":"auction","until":3,"steps":[
+            {"id":"valid","tick":2,"command":"example:bid","params":{"amount":4}},
+            {"id":"missing","tick":2,"command":"example:bid"},
+            {"id":"wrong","tick":2,"command":"example:bid","params":{"amount":false}},
+            {"id":"typo","tick":2,"command":"example:biid"},
+            {"id":"builtin","tick":3,"command":"core:set_attr","params":{}}
+        ]}]"#).unwrap());
+    }
+    let c = compile(&doc);
+    let refused = |id: &str, reason: &str| c.diagnostics.iter().any(|d|
+        d.path.ends_with(id) && d.code == "ENGINE_REFUSED" && d.message.contains(reason));
+    assert!(!refused("/valid", ""), "{:?}", c.diagnostics);
+    assert!(refused("/missing", "is required"), "{:?}", c.diagnostics);
+    assert!(refused("/wrong", "declared type"));
+    assert!(refused("/typo", "unknown command"));
+    assert!(refused("/builtin", ""));
+}
