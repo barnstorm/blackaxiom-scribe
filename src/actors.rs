@@ -18,10 +18,10 @@ use crate::workspace::{account_id, list, text, uses};
 use crate::world::{Diagnostic, Severity};
 use animus::content::{split_fact, AgentPackage};
 use animus::motivation::{plan_verdict, PlanVerdict};
-use animus::{ActionOutcome, GoalDef, IntentStatus, Observation};
+use animus::{ActionOutcome, GoalDef, IntentStatus, Observation, PerceptionSource};
 use edict::WorldPackage;
 use blackaxiom_host::session::PromotionRule;
-use nexus::{Intent, Status, Value};
+use nexus::{FieldType, Intent, Status, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const HOST_ISSUER: &str = "host:actors_run";
@@ -341,6 +341,40 @@ fn package_value(doc: &Value, diagnostics: &mut Vec<Diagnostic>) -> Value {
     pkg
 }
 
+/// What a field of type `ty` holds, in the author's words.
+fn held_by(ty: FieldType) -> &'static str {
+    match ty {
+        FieldType::Bool => "true or false",
+        FieldType::Int | FieldType::Fixed => "a whole number",
+        FieldType::String => "text",
+        FieldType::Entity | FieldType::Symbol => "a name",
+        FieldType::List => "a list",
+        FieldType::Map => "an object",
+        FieldType::Any => "anything",
+    }
+}
+
+/// What `value` is, when it is not what a field of type `ty` holds. None when it is, and when nothing can be said:
+/// a type that holds anything, and no value at all (null or unknown), which is not a value of another type.
+fn not_of_type(ty: FieldType, value: &Value) -> Option<&'static str> {
+    let fits = match (ty, value) {
+        (FieldType::Any, _) | (_, Value::Null | Value::Unknown) => true,
+        (FieldType::Bool, Value::Bool(_)) => true,
+        (FieldType::Int | FieldType::Fixed, Value::Int(_)) => true,
+        (FieldType::String | FieldType::Entity | FieldType::Symbol, Value::Str(_)) => true,
+        (FieldType::List, Value::List(_)) => true,
+        (FieldType::Map, Value::Map(_)) => true,
+        _ => false,
+    };
+    (!fits).then(|| match value {
+        Value::Bool(_) => "true or false",
+        Value::Int(_) => "a whole number",
+        Value::Str(_) => "text",
+        Value::List(_) => "a list",
+        _ => "an object",
+    })
+}
+
 /// The kernel settings an actor package carries, as the project's `actor_settings` names them.
 pub const ACTOR_SETTINGS: [&str; 3] = ["goal_hysteresis", "failure_cooldown_ticks", "max_planning_expansions"];
 
@@ -557,6 +591,34 @@ pub fn compile(doc: &Value) -> ActorsCompiled {
             let ty = text(p, "event_type");
             if !ty.is_empty() && uses(doc, "world") && !defined("event_types", ty) && edict::schema::event(ty).is_none() {
                 push(Severity::Warning, "editor", "UNKNOWN_REFERENCE", format!("{section}/{}", text(p, "id")), format!("event type {ty:?} is not declared, so only a host can publish it"));
+            }
+        }
+    }
+    // A sensor rule that teaches a fixed value of a fixed predicate gives a value of the predicate's declared type
+    // (ANIMUS spec 3: a fact is a typed assertion; NEXUS 15: a predicate's signature is in the shared names). The
+    // actor package carries no types, so the kernel takes the value as it comes: the text "true" on a true-or-false
+    // fact is believed as text, no condition that waits for true ever holds, and the actor stands idle with nothing
+    // said. A value or a predicate taken from the event is not known until the event comes. The rule is read as
+    // ANIMUS reads it; one it cannot read is reported by its loader, below.
+    if !list(doc, "perception").is_empty() {
+        let declared = crate::symbols::predicate_types(doc);
+        for p in list(doc, "perception") {
+            let Ok(rule) = animus::content::perception_from_value(p) else { continue };
+            let (PerceptionSource::Literal(Value::Str(predicate)), PerceptionSource::Literal(value)) = (&rule.predicate, &rule.value) else { continue };
+            let Some((written, ty)) = declared.get(&**predicate) else { continue };
+            if let Some(found) = not_of_type(*ty, value) {
+                push(
+                    Severity::Error,
+                    "editor",
+                    "TYPE_MISMATCH",
+                    format!("perception/{}/value", rule.id),
+                    format!(
+                        "{} teaches {predicate} = {}, which is {found}, but {predicate} is declared {written} ({}); an actor would believe the value as given, and a goal or action that waits for a {written} value would never see one",
+                        rule.id,
+                        nexus::json::encode(value),
+                        held_by(*ty)
+                    ),
+                );
             }
         }
     }

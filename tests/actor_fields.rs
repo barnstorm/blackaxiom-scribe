@@ -140,3 +140,121 @@ fn activities_and_routines_reach_the_actor_package_and_register_per_actor() {
     let d = c.diagnostics.iter().find(|d| d.path.starts_with("activities")).unwrap_or_else(|| panic!("{:?}", c.diagnostics));
     assert!(d.message.contains("goal:none"), "{}", d.message);
 }
+
+/// The document with one of its sections replaced.
+fn with_section(mut doc: Value, section: &str, entries: &str) -> Value {
+    if let Value::Map(m) = &mut doc {
+        m.insert(section.into(), json::parse(entries).unwrap());
+    }
+    doc
+}
+
+/// The document with one key of one definition set.
+fn with_field(mut doc: Value, section: &str, id: &str, key: &str, value: &str) -> Value {
+    let Value::Map(m) = &mut doc else { panic!("a document") };
+    let Some(Value::List(entries)) = m.get_mut(section) else { panic!("no {section}") };
+    let Some(Value::Map(entry)) = entries.iter_mut().find(|e| e.get("id").and_then(Value::as_str) == Some(id)) else { panic!("no {id}") };
+    entry.insert(key.into(), json::parse(value).unwrap());
+    doc
+}
+
+/// A fact is a typed assertion (ANIMUS spec 3), and its predicate's type is declared once, in the shared names
+/// (NEXUS 15). A sensor rule that teaches a fixed value of a fixed predicate must give a value of that type: the
+/// text "true" on a true-or-false fact is believed as text, which equals no `true` a goal or an action waits for, so
+/// the actor stands idle with nothing said. The actor package carries no types, so ANIMUS cannot see this; SCRIBE
+/// holds the declaration and the rule side by side, and refuses the rule at its value. A value taken from the event
+/// is not a fixed value: nothing is known of it until the event comes.
+#[test]
+fn a_sensor_rule_whose_fixed_value_is_not_of_the_predicates_declared_type_is_refused_at_its_value() {
+    use scribe::world::Severity;
+    let compiled = |declared: &str, predicate: &str, value: &str| {
+        let d = with_section(doc(), "predicates", &format!(r#"[{{"id": "insulted_me", "label": "Insulted me", "type": "{declared}"}}, "undeclared_type"]"#));
+        compile(&with_section(d, "perception", &format!(
+            r#"[{{"id": "perception:insult", "label": "Being insulted", "event_type": "example:insulted", "subject": {{"payload": "by"}},
+                "predicate": {predicate}, "value": {value}, "recipients": {{"payload": "whom"}}}}]"#
+        )))
+    };
+    let named = r#"{"value": "insulted_me"}"#;
+    let refused = |c: &scribe::actors::ActorsCompiled| c.diagnostics.iter().filter(|d| d.code == "TYPE_MISMATCH").map(|d| (d.severity, d.source, d.path.clone(), d.message.clone())).collect::<Vec<_>>();
+
+    // The mistake: the text "true" where the predicate is declared true-or-false. An error, so nothing is exported.
+    let c = compiled("bool", named, r#"{"value": "true"}"#);
+    assert_eq!(
+        refused(&c),
+        vec![(
+            Severity::Error,
+            "editor",
+            "perception/perception:insult/value".to_string(),
+            "perception:insult teaches insulted_me = \"true\", which is text, but insulted_me is declared bool (true or false); an actor would believe the value as given, and a goal or action that waits for a bool value would never see one".to_string()
+        )]
+    );
+    assert!(c.package.is_none(), "refused");
+
+    // The truth value itself is taken, and the package is made.
+    let c = compiled("bool", named, r#"{"value": true}"#);
+    assert_eq!(refused(&c), vec![]);
+    assert!(c.package.is_some(), "{:?}", c.diagnostics);
+
+    // A value taken from the event is not a fixed value, whatever the predicate's type.
+    let c = compiled("bool", named, r#"{"payload": "insulted"}"#);
+    assert_eq!(refused(&c), vec![]);
+    assert!(c.package.is_some(), "{:?}", c.diagnostics);
+    // Neither is anything known of a predicate taken from the event, or of one declared with no type.
+    assert_eq!(refused(&compiled("bool", r#"{"payload": "what"}"#, r#"{"value": "true"}"#)), vec![]);
+    assert_eq!(refused(&compiled("bool", r#"{"value": "undeclared_type"}"#, r#"{"value": "true"}"#)), vec![]);
+    assert_eq!(refused(&compiled("bool", r#"{"value": "not_declared"}"#, r#"{"value": "true"}"#)), vec![]);
+
+    // Every declared type is held to, under each word the shared names take for it.
+    for (declared, fits, does_not) in [
+        ("boolean", "false", "0"),
+        ("int", "3", "\"3\""),
+        ("quantity", "3", "true"),
+        ("string", "\"three\"", "3"),
+        ("entity", "\"place:inn\"", "true"),
+        ("list", "[\"a\"]", "\"a\""),
+        ("map", "{\"a\": 1}", "[1]"),
+    ] {
+        assert_eq!(refused(&compiled(declared, named, &format!(r#"{{"value": {fits}}}"#))), vec![], "{fits} is {declared}");
+        let found = refused(&compiled(declared, named, &format!(r#"{{"value": {does_not}}}"#)));
+        assert_eq!(found.len(), 1, "{does_not} is not {declared}: {found:?}");
+        assert!(found[0].3.contains(&format!("is declared {declared}")), "{}", found[0].3);
+    }
+    // A predicate declared to hold anything holds anything.
+    assert_eq!(refused(&compiled("any", named, r#"{"value": "true"}"#)), vec![]);
+}
+
+/// A goal pursued only on a belief about the actor itself (`only_if`: `agent.<predicate>`) that nothing supplies is
+/// never pursued. ANIMUS judges it (the actor package holds everything that can supply a belief), and SCRIBE shows
+/// the warning at the goal's `only_if`. What the actor `knows` of itself, and a sensor rule whose subject is the
+/// fixed name `agent`, each supply it.
+#[test]
+fn a_goal_that_waits_on_a_fact_about_the_actor_that_nothing_supplies_is_warned_at_only_if() {
+    use scribe::world::Severity;
+    let waiting = with_field(doc(), "goals", "goal:hunt", "only_if", r#"{"agent.sworn": true}"#);
+    let warned = |d: &Value| {
+        let c = compile(d);
+        assert!(c.package.is_some(), "a warning refuses nothing: {:?}", c.diagnostics);
+        c.diagnostics.iter().filter(|d| d.path == "goals/goal:hunt/only_if").map(|d| (d.severity, d.source, d.code.clone(), d.message.clone())).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        warned(&waiting),
+        vec![(
+            Severity::Warning,
+            "runtime",
+            "ACTOR_PACKAGE_INVALID".to_string(),
+            "nothing makes agent.sworn = true and no agent starts out believing it; the goal is pursued only after an agent is told so".to_string()
+        )]
+    );
+    // What an actor knows of itself at the start.
+    assert_eq!(warned(&with_field(waiting.clone(), "actors", "agent:a", "knows", r#"{"agent.sworn": true}"#)), vec![]);
+    assert_eq!(warned(&with_field(waiting.clone(), "actors", "agent:a", "knows", r#"{"agent.sworn": false}"#)).len(), 1, "knowing otherwise is not knowing it");
+    // A sensor rule that teaches it of the actor it reaches.
+    let sensed = |value: &str| {
+        with_section(waiting.clone(), "perception", &format!(
+            r#"[{{"id": "perception:oath", "label": "Taking the oath", "event_type": "example:oath", "subject": {{"value": "agent"}},
+                "predicate": {{"value": "sworn"}}, "value": {{"value": {value}}}, "recipients": {{"payload": "who"}}}}]"#
+        ))
+    };
+    assert_eq!(warned(&sensed("true")), vec![]);
+    assert_eq!(warned(&sensed("false")).len(), 1, "a rule that teaches otherwise does not supply it");
+}

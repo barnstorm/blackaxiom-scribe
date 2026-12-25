@@ -41,6 +41,20 @@ fn normalize_type(raw: &str) -> &str {
     }
 }
 
+/// The type each predicate of the document is declared with, by the predicate's id: the type word as the author wrote
+/// it, and NEXUS's field type for it. A predicate declared with no type, or with a word NEXUS has no type for, is not
+/// in it: nothing is known of what it holds. `doc` is the composed document, so an imported predicate is in it too.
+pub(crate) fn predicate_types(doc: &Value) -> BTreeMap<&str, (&str, FieldType)> {
+    let mut types = BTreeMap::new();
+    for p in list(doc, "predicates") {
+        let written = text(p, "type");
+        if let Some(ty) = FieldType::parse(normalize_type(written)) {
+            types.entry(text(p, "id")).or_insert((written, ty));
+        }
+    }
+    types
+}
+
 fn without(v: &Value, skip: &[&str]) -> Value {
     match v {
         Value::Map(m) => Value::Map(m.iter().filter(|(k, _)| !skip.contains(&k.as_str())).map(|(k, x)| (k.clone(), x.clone())).collect()),
