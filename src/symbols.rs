@@ -121,6 +121,29 @@ pub(crate) fn project_vocabulary_detailed(doc: &Value) -> (Vocabulary, Vec<Diagn
     let (mut diags, clashing) = action_clashes(doc);
     let mut conflicts = Vec::new();
 
+    // An entity type's attributes are symbols of their own, each naming its type, so the type's own symbol is the
+    // same whatever attributes a definition lists, and NEXUS's vocabulary cannot tell a second definition with
+    // another attribute list from the first. A local definition of an entity type an import defines is held to the
+    // attributes the imports declare for it: other attributes are a second definition under the name (AA-022; NEXUS
+    // 15), reported at the place that defines it again with both sides named. An attribute of the same name and
+    // another type is refused by the vocabulary, at the attribute, as before.
+    let imported_attributes: BTreeMap<String, BTreeSet<String>> = vocab
+        .of_kind(SymbolKind::EntityType)
+        .filter(|t| t.owner != owner)
+        .map(|t| (t.id.clone(), vocab.of_kind(SymbolKind::Attribute).filter(|a| crate::imports::is_attribute_of(a, &t.id)).map(|a| a.id.clone()).collect()))
+        .collect();
+    for et in list(doc, "entity_types") {
+        let id = text(et, "id");
+        let path = format!("entity_types/{id}");
+        let (Some(known_attributes), false) = (imported_attributes.get(id), imported.contains(&path)) else { continue };
+        let offered: BTreeSet<String> = list(et, "attributes").iter().map(attribute_key).filter(|k| !k.is_empty()).map(str::to_string).collect();
+        if let (true, Some(known)) = (offered != *known_attributes, vocab.get(SymbolKind::EntityType, id)) {
+            let (finding, message) = crate::imports::attribute_list_conflict(known, known_attributes, &owner, &version, &offered, &path);
+            conflicts.push(finding);
+            diags.push(Diagnostic { related: vec![path.clone()], ..Diagnostic::new(Severity::Error, "vocabulary", "CONFLICTING_DEFINITION", path, message) });
+        }
+    }
+
     let mut defined_attrs = BTreeSet::new();
     let mut add = |kind: SymbolKind, id: &str, label: &str, def: Value, path: String| {
         if id.is_empty() || imported.contains(&path) {
@@ -128,6 +151,12 @@ pub(crate) fn project_vocabulary_detailed(doc: &Value) -> (Vocabulary, Vec<Diagn
         }
         match Symbol::new(kind, id, &owner, &version, def) {
             Ok(sym) => {
+                // A definition an import gives, written out again here exactly, is that symbol, and it stays its
+                // owner's (AA-021: use does not transfer ownership). Offered to the vocabulary as the project's own
+                // it would take the place of a pinned copy, which is what a package holds of its imports' imports.
+                if vocab.get(kind, id).is_some_and(|known| known.owner != owner && known.hash == sym.hash) {
+                    return;
+                }
                 let sym = if label.is_empty() { sym } else { sym.with_label(label) };
                 if let Err(e) = vocab.define(sym) {
                     // Another package owns the name with another definition: both are named, and nothing is replaced.
@@ -163,13 +192,7 @@ pub(crate) fn project_vocabulary_detailed(doc: &Value) -> (Vocabulary, Vec<Diagn
             let (key, label, ty, unit) = match a {
                 Value::Str(k) => (k.as_str(), "", None, None),
                 Value::Map(_) => {
-                    let k = if !text(a, "key").is_empty() {
-                        text(a, "key")
-                    } else if !text(a, "id").is_empty() {
-                        text(a, "id")
-                    } else {
-                        text(a, "name")
-                    };
+                    let k = attribute_key(a);
                     let ty = a.get("type").or_else(|| a.get("kind")).and_then(Value::as_str).map(|s| normalize_type(s).to_string());
                     let unit = a.get("unit").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
                     (k, text(a, "label"), ty, unit)
@@ -177,6 +200,11 @@ pub(crate) fn project_vocabulary_detailed(doc: &Value) -> (Vocabulary, Vec<Diagn
                 _ => continue,
             };
             if key.is_empty() {
+                continue;
+            }
+            // What a second definition of an imported entity type adds to its attributes is not defined: the known
+            // definition stays.
+            if imported_attributes.get(id).is_some_and(|known| !known.contains(key)) {
                 continue;
             }
             attr_owners.entry(key.to_string()).or_default().insert(id.to_string());
@@ -423,6 +451,18 @@ pub(crate) fn project_vocabulary_detailed(doc: &Value) -> (Vocabulary, Vec<Diagn
     }
 
     (vocab, diags, conflicts)
+}
+
+/// The name of an attribute as an entity type lists it: the entry itself, or its `key` (its `id` or `name` when it
+/// has no `key`). Empty when the entry is neither.
+fn attribute_key(a: &Value) -> &str {
+    match a {
+        Value::Str(k) => k.as_str(),
+        Value::Map(_) if !text(a, "key").is_empty() => text(a, "key"),
+        Value::Map(_) if !text(a, "id").is_empty() => text(a, "id"),
+        Value::Map(_) => text(a, "name"),
+        _ => "",
+    }
 }
 
 /// The three sections that each define action symbols, and what a definition in each is called.

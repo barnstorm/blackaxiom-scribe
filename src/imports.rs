@@ -22,6 +22,11 @@
 //! file whole or not at all and refuses a second definition under one name. This module reads the folders, hands
 //! them over, and turns each refusal into a finding that names both sides. Nothing is ever replaced.
 //!
+//! One second definition is not NEXUS's to refuse. An entity type's attributes are symbols of their own, each
+//! naming its type, so the type's own symbol is the same whatever attributes a definition lists. A project that
+//! defines an imported entity type again with another attribute list is held to the imported list by
+//! `symbols::project_vocabulary_detailed`, with a finding of the same shape ([`attribute_list_conflict`]).
+//!
 //! What an import brings is the shared vocabulary of its package: its definitions of what exists (entity types and
 //! their attributes, resources, units, relationship kinds, event types, predicates, capabilities and the other
 //! kinds). An imported definition keeps its owner, version and hash (AA-020, AA-021), is told from a local one
@@ -113,11 +118,7 @@ impl Resolution {
         let attributes_of = |entity_type: &str| -> Vec<Value> {
             self.vocabulary
                 .of_kind(SymbolKind::Attribute)
-                .filter(|a| match a.definition.get("of") {
-                    Some(Value::Str(t)) => t == entity_type,
-                    Some(Value::List(l)) => l.iter().any(|t| t.as_str() == Some(entity_type)),
-                    _ => false,
-                })
+                .filter(|a| is_attribute_of(a, entity_type))
                 .map(|a| {
                     let mut m = BTreeMap::new();
                     field(&mut m, "key", a.id.as_str());
@@ -194,6 +195,15 @@ fn section_of(s: &Symbol) -> Option<&'static str> {
     })
 }
 
+/// Whether an attribute symbol says it belongs to `entity_type` (its `of`: one name, or a list of names).
+pub(crate) fn is_attribute_of(attribute: &Symbol, entity_type: &str) -> bool {
+    match attribute.definition.get("of") {
+        Some(Value::Str(t)) => t == entity_type,
+        Some(Value::List(l)) => l.iter().any(|t| t.as_str() == Some(entity_type)),
+        _ => false,
+    }
+}
+
 /// The symbol files a composed document's imports resolved to, in merge order.
 pub(crate) fn resolved_files(doc: &Value) -> &[Value] {
     doc.get(RESOLVED_KEY).map_or(&[], |r| list(r, "files"))
@@ -234,6 +244,42 @@ pub(crate) fn definition_conflict(e: &NexusError, path: &str) -> (Value, String)
     field(&mut m, "nexus_code", e.code.as_str());
     for k in ["kind", "id", "known_owner", "known_version", "known_hash", "offered_owner", "offered_version", "offered_hash"] {
         field(&mut m, k, d(k).as_str());
+    }
+    (Value::Map(m.into()), message)
+}
+
+/// The finding for a local definition of an entity type an imported package owns that lists other attributes than
+/// the owner's. NEXUS's vocabulary does not refuse it: an entity type's attributes are symbols of their own, each
+/// naming its type, so the type's own symbol (and its hash) is the same whatever attributes a second definition
+/// lists. The finding has the shape of [`definition_conflict`]: both owners and versions, and the hash of the known
+/// symbol. No symbol is made of the offered definition, so it has no hash; what differs is given as the two lists.
+pub(crate) fn attribute_list_conflict(known: &Symbol, known_attributes: &BTreeSet<String>, offered_owner: &str, offered_version: &str, offered_attributes: &BTreeSet<String>, path: &str) -> (Value, String) {
+    let said = |names: &BTreeSet<String>| if names.is_empty() { "(none)".to_string() } else { format!("({})", names.iter().map(String::as_str).collect::<Vec<_>>().join(", ")) };
+    let message = format!(
+        "{} {} already has a different definition (owner {}), with the attributes {} where the definition offered lists {}: known from {} version {} (hash {}), offered by {} version {}; the known definition stays",
+        known.kind.as_str(),
+        known.id,
+        known.owner,
+        said(known_attributes),
+        said(offered_attributes),
+        known.owner,
+        known.version,
+        known.hash,
+        offered_owner,
+        offered_version
+    );
+    let mut m = BTreeMap::new();
+    field(&mut m, "code", "CONFLICTING_DEFINITION");
+    field(&mut m, "severity", "error");
+    field(&mut m, "path", path);
+    field(&mut m, "message", message.as_str());
+    field(&mut m, "kind", known.kind.as_str());
+    field(&mut m, "id", known.id.as_str());
+    for (k, v) in [("known_owner", known.owner.as_str()), ("known_version", known.version.as_str()), ("known_hash", known.hash.as_str()), ("offered_owner", offered_owner), ("offered_version", offered_version), ("offered_hash", "")] {
+        field(&mut m, k, v);
+    }
+    for (k, names) in [("known_attributes", known_attributes), ("offered_attributes", offered_attributes)] {
+        field(&mut m, k, Value::List(names.iter().map(|n| Value::from(n.as_str())).collect()));
     }
     (Value::Map(m.into()), message)
 }
