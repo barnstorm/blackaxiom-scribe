@@ -483,6 +483,47 @@ fn an_imported_mark_may_not_be_redeclared_and_resolves_through_the_import() {
     let _ = (std::fs::remove_dir_all(&a), std::fs::remove_dir_all(&b));
 }
 
+/// SC-002 ("Reject ... redeclarations of imported marks") for a mark that reaches the project through an import's own
+/// import: the project holds it as the pinned copy its import carries. Declaring it again does not make the project
+/// its owner (guidance AA-021), so the redeclaration is refused at the mark as it is for a direct import.
+#[test]
+fn a_mark_imported_through_another_package_may_not_be_redeclared_either() {
+    // A declares the mark; the quay imports A; the west imports the quay only.
+    let a = temp_dir("pack-far");
+    let mut doc_a = catalog_project();
+    set(&mut doc_a, &["marks"], parse(MARK));
+    write_project(&a, &doc_a);
+    scribe::export(&a, &doc_a).unwrap();
+
+    let quay = temp_dir("quay");
+    copy_dir(&a.join("dist"), &quay.join("packages/coast"));
+    let mut doc_quay = catalog_project();
+    set(&mut doc_quay, &["project", "id"], "coast:quay".into());
+    set(&mut doc_quay, &["project", "world_id"], "quay".into());
+    set(&mut doc_quay, &["event_types"], parse(r#"[{"id": "quay:moored", "label": "Moored"}]"#));
+    set(&mut doc_quay, &["imports"], parse(r#"[{"package": "coast:pack", "version": "1", "path": "packages/coast"}]"#));
+    write_project(&quay, &doc_quay);
+    scribe::export(&quay, &doc_quay).unwrap();
+
+    let b = temp_dir("west-far");
+    copy_dir(&quay.join("dist"), &b.join("packages/quay"));
+    let mut doc = catalog_project();
+    set(&mut doc, &["project", "id"], "game:west".into());
+    set(&mut doc, &["project", "world_id"], "west".into());
+    set(&mut doc, &["event_types"], parse("[]"));
+    set(&mut doc, &["imports"], parse(r#"[{"package": "coast:quay", "version": "1", "path": "packages/quay"}]"#));
+    set(&mut doc, &["marks"], parse(MARK));
+    write_project(&b, &doc);
+    let built = Project::load(&b).unwrap().build();
+    let said: Vec<String> = built.diagnostics().iter().filter(|x| x.code == "CONFLICTING_DEFINITION" && x.path == "marks/coast:net_repair").map(|x| x.message.clone()).collect();
+    assert_eq!(said.len(), 1, "{:?}", built.diagnostics());
+    assert!(said[0].contains("declared by coast:pack") && said[0].contains("an imported mark may not be redeclared"), "{said:?}");
+    let written = built.symbols.get("symbols").and_then(Value::as_list).unwrap().iter().find(|s| text(s, "id") == "coast:net_repair").cloned().unwrap();
+    assert_eq!(text(&written, "owner"), "coast:pack", "the mark stays its owner's");
+    assert!(scribe::export(&b, &doc).is_err() && !b.join("dist").exists(), "nothing is exported");
+    let _ = (std::fs::remove_dir_all(&a), std::fs::remove_dir_all(&quay), std::fs::remove_dir_all(&b));
+}
+
 #[test]
 fn a_project_without_marks_keeps_the_v2_symbol_file_and_no_sigil_export() {
     let dir = temp_dir("v2");

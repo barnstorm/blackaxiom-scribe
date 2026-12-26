@@ -546,6 +546,124 @@ fn missing_incompatible_and_conflicting_imports_produce_diagnostics_without_repl
     let _ = std::fs::remove_dir_all(&other);
 }
 
+/// SC-05.T2 for an entity type and its attributes (guidance AA-022: "Editing an imported definition shall require an
+/// explicit operation on its owner or an explicit fork"; AA-024; NEXUS 15: "Reject conflicts and undeclared
+/// overrides"). An entity type's attributes are symbols of their own, each naming its type, so the type's own symbol
+/// is the same whatever attributes a second definition lists. A project that defines an imported entity type again
+/// with fewer attributes, or with one more, holds a second definition under the name all the same: it is refused at
+/// the place that defines it again, with both sides named, the imported definition stays and nothing is exported. The
+/// same definition again is the same symbol, the import's, and is no finding.
+#[test]
+fn a_local_definition_of_an_imported_entity_type_with_another_attribute_list_is_refused() {
+    let root = temp_dir("types");
+    let dir = farm_project(&root);
+    const CAPACITY: &str = r#"{"key": "capacity", "type": "int", "unit": "sack"}"#;
+    // The farm with `shared:holder`, which `shared:base` owns, defined again in its own entity types.
+    let redefining = |attributes: &str| {
+        let mut doc = farm();
+        set(&mut doc, &["entity_types"], parse(&format!(r#"[{{"id": "shared:holder", "label": "Holder", "holds_resources": true, "attributes": {attributes}}}]"#)));
+        doc
+    };
+    let names = |f: &Value, key: &str| -> Vec<String> { list(f, key).iter().filter_map(Value::as_str).map(str::to_string).collect() };
+    // What the build's symbol file says the holder is: the owner and hash of the type, and each attribute of it with
+    // its owner.
+    let holder = |b: &scribe::Build| {
+        let symbols = list(&b.symbols, "symbols");
+        let ty = symbols.iter().find(|s| text(s, "kind") == "entity_type" && text(s, "id") == "shared:holder").cloned().unwrap();
+        let of_holder = |s: &&Value| text(s, "kind") == "attribute" && s.get("definition").and_then(|d| d.get("of")) == Some(&"shared:holder".into());
+        let attributes: Vec<(String, String)> = symbols.iter().filter(of_holder).map(|s| (text(s, "id").to_string(), text(s, "owner").to_string())).collect();
+        (text(&ty, "owner").to_string(), text(&ty, "hash").to_string(), attributes)
+    };
+    let imported = (String::from("capacity"), String::from("shared:base"));
+
+    for (tag, why, attributes, offered) in [
+        ("fewer", "fewer attributes", "[]".to_string(), vec![]),
+        ("more", "one more attribute", format!(r#"[{CAPACITY}, {{"key": "sealed", "type": "bool"}}]"#), vec!["capacity", "sealed"]),
+    ] {
+        let doc = redefining(&attributes);
+        let b = scribe::build_in(Some(&dir), &doc);
+        let known = b.imports.vocabulary.get(SymbolKind::EntityType, "shared:holder").unwrap().clone();
+        assert_eq!(b.imports.findings.len(), 1, "{why}: {:?}", b.imports.findings);
+        let f = finding(&b, "CONFLICTING_DEFINITION");
+        assert_eq!((text(f, "kind"), text(f, "id"), text(f, "path")), ("entity_type", "shared:holder", "entity_types/shared:holder"), "{why}: {f:?}");
+        assert_eq!((text(f, "known_owner"), text(f, "known_version"), text(f, "known_hash")), ("shared:base", "1.0.0", known.hash.as_str()), "{why}: {f:?}");
+        assert_eq!((text(f, "offered_owner"), text(f, "offered_version")), ("local:farm", "0.3.0"), "{why}: {f:?}");
+        assert_eq!((names(f, "known_attributes"), names(f, "offered_attributes")), (vec!["capacity".to_string()], offered.iter().map(|s| s.to_string()).collect()), "{why}: {f:?}");
+        assert!(has_error_at(&b, "entity_types/shared:holder"), "{why}: reported at the place that defines it again: {:?}", b.diagnostics());
+        assert_eq!(b.errors(), 1, "{why}: {:?}", b.diagnostics());
+        assert_eq!(holder(&b), ("shared:base".to_string(), known.hash.clone(), vec![imported.clone()]), "{why}: the imported definition is not replaced");
+        assert!(scribe::export(&dir, &doc).is_err(), "{why}: the export is refused");
+        assert!(!dir.join("dist").exists() && !dir.join(LOCK_FILE).exists(), "{why}: nothing is written");
+        assert!(scribe::bundle::export(&b, &doc, None).is_err(), "{why}: no bundle either");
+
+        // The command line says the same at the same place, fails and writes nothing.
+        let cli = root.join(format!("cli-{tag}"));
+        copy_dir(&dir.join("packages"), &cli.join("packages"));
+        write_project(&cli, &doc);
+        let at = cli.to_str().unwrap();
+        let (code, out, err) = scribe_cli(&["validate", at]);
+        assert_eq!(code, Some(1), "{why}: {out}{err}");
+        let line = out.lines().find(|l| l.starts_with("error [vocabulary] entity_types/shared:holder: ")).unwrap_or_else(|| panic!("{why}: the finding is printed at its place: {out}"));
+        assert!(line.contains(text(f, "message")) && line.contains("[CONFLICTING_DEFINITION]"), "{why}: {line}");
+        assert!(line.contains("shared:base version 1.0.0") && line.contains("local:farm version 0.3.0") && line.contains(&known.hash), "{why}: both sides are named: {line}");
+        assert!(out.lines().any(|l| l == "1 error(s)"), "{why}: {out}");
+        let (code, out, err) = scribe_cli(&["export", at]);
+        assert!(code != Some(0) && err.starts_with("error: "), "{why}: the export is refused: {code:?} {out}{err}");
+        assert!(!cli.join("dist").exists() && !cli.join(LOCK_FILE).exists(), "{why}: nothing is written");
+    }
+
+    // An attribute of the same name and another type was refused already, at the attribute: that finding is as it
+    // was, and it is the only one (the two definitions list the same attributes).
+    let retyped = redefining(r#"[{"key": "capacity", "type": "string", "unit": "sack"}]"#);
+    let b = scribe::build_in(Some(&dir), &retyped);
+    assert_eq!(b.imports.findings.len(), 1, "{:?}", b.imports.findings);
+    let f = finding(&b, "CONFLICTING_DEFINITION");
+    assert_eq!((text(f, "kind"), text(f, "id"), text(f, "known_owner"), text(f, "offered_owner")), ("attribute", "capacity", "shared:base", "local:farm"), "{f:?}");
+    assert_eq!(holder(&b).2, vec![imported.clone()], "the imported attribute is not replaced");
+    assert!(scribe::export(&dir, &retyped).is_err() && !dir.join("dist").exists());
+
+    // The same definition again is the same symbol (NEXUS's vocabulary: "The same definition again is the same
+    // symbol"): no finding, the type and its attribute stay the import's, and the project exports.
+    let same = redefining(&format!("[{CAPACITY}]"));
+    let b = scribe::build_in(Some(&dir), &same);
+    assert_eq!(b.errors(), 0, "{:?}", b.diagnostics());
+    assert!(b.imports.findings.is_empty(), "{:?}", b.imports.findings);
+    let known = b.imports.vocabulary.get(SymbolKind::EntityType, "shared:holder").unwrap().hash.clone();
+    assert_eq!(holder(&b), ("shared:base".to_string(), known, vec![imported]));
+    scribe::export(&dir, &same).unwrap();
+    assert!(dir.join("dist").join(MANIFEST_FILE).exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Guidance AA-021: "Use of a definition by another application shall not transfer ownership"; AA-022: an imported
+/// definition is told from a local one. A project that writes out again, exactly, a definition one of its imports
+/// gives (here the unit and the resource of `shared:base`, which the farm has through the two packages it imports)
+/// has the same symbol, and the symbol stays its owner's, at its owner's version: in the symbol file the project
+/// exports and in the studio's index. The project does not become the owner by repeating the definition.
+#[test]
+fn the_same_definition_again_leaves_an_imported_symbol_with_its_owner() {
+    let root = temp_dir("same");
+    let dir = farm_project(&root);
+    let mut doc = farm();
+    set(&mut doc, &["units"], parse(r#"[{"id": "sack", "label": "Sack"}]"#));
+    set(&mut doc, &["resources"], parse(r#"[{"id": "shared:grain", "label": "Grain", "unit": "sack", "precision": 1, "allow_debt": false, "max_per_account": null}]"#));
+    let b = scribe::build_in(Some(&dir), &doc);
+    assert_eq!(b.errors(), 0, "{:?}", b.diagnostics());
+    assert!(b.imports.findings.is_empty(), "{:?}", b.imports.findings);
+    scribe::export(&dir, &doc).unwrap();
+    let symbols = read(&dir.join("dist/farm.symbols.json"));
+    assert_eq!(symbols, b.symbols);
+    for (kind, id) in [(SymbolKind::Unit, "sack"), (SymbolKind::Resource, "shared:grain")] {
+        let known = b.imports.vocabulary.get(kind, id).unwrap();
+        let written = list(&symbols, "symbols").iter().find(|s| text(s, "kind") == kind.as_str() && text(s, "id") == id).cloned().unwrap();
+        assert_eq!((text(&written, "owner"), text(&written, "version"), text(&written, "hash")), ("shared:base", "1.0.0", known.hash.as_str()), "{id} stays its owner's");
+    }
+    let index = scribe::symbols::index(&b.composed);
+    let grain = list(&index, "defined").iter().find(|d| text(d, "id") == "shared:grain").cloned().unwrap();
+    assert_eq!((grain.get("owner"), grain.get("imported")), (Some(&"shared:base".into()), Some(&Value::Bool(true))), "the studio still shows it as imported");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 // ----------------------------------------------------------------------------------------------------- SC-05.T3
 
 /// SC-05.T3: "Rebuilding from identical content and dependency locks produces equivalent package hashes. The exported
